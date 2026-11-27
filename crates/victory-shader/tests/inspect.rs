@@ -8,9 +8,8 @@ fn inspect_dump() {
     let bytes = std::fs::read(&path).expect("read shader");
     let shader = victory_shader::emit::translate(&bytes).expect("translate");
     println!(
-        "{path}: table_entries={:?} table_dynamic={:?} heap={} memory={} views={} samplers={}",
+        "{path}: table_entries={:?} heap={} memory={} views={} samplers={}",
         shader.table_entries,
-        shader.table_dynamic,
         shader.heap,
         shader.memory,
         shader.root_srvs.len() + shader.root_uavs.len() + shader.root_cbvs.len(),

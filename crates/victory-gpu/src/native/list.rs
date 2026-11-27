@@ -5,9 +5,115 @@
 //! Title addresses are kept as addresses: they resolve to GPU buffers when the list is submitted, by
 //! which time the pool observer has told us about every mapping the title made.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use victory_backend::backend::{RootLayout, RootParam};
-use victory_backend::resources::{DrawCall, DrawState, GraphicsBackend, HeapKind, Topology, Viewport};
+use victory_backend::resources::{
+    ClearRect, DrawCall, DrawState, GraphicsBackend, HeapKind, Topology, Viewport,
+};
+
+/// `(record, pool_generation, resources_epoch)` of a heap entry whose mirror attempt has not completed yet.
+type PendingMirror = ([u8; 12], u64, u64);
+
+/// Per-entry bitsets of buffer views written by `NativeHost::mirror` that have not yet materialized
+/// a backend `texture_buffer` view (`typed`: all typed and 4-, 8-, or 16-byte structured views;
+/// `explicit`: `stride == 0` typed views). Two bits per entry (~10 KiB for a 40,000-entry heap).
+#[derive(Default)]
+pub struct PendingTyped {
+    typed: Vec<u64>,
+    explicit: Vec<u64>,
+    explicit_count: usize,
+}
+
+impl PendingTyped {
+    pub fn set(&mut self, index: usize, is_typed: bool, is_explicit: bool) {
+        let word = index >> 6;
+        if !is_typed && word >= self.typed.len() {
+            return;
+        }
+        if word >= self.typed.len() {
+            self.typed.resize(word + 1, 0);
+            self.explicit.resize(word + 1, 0);
+        }
+        let bit = 1u64 << (index & 63);
+        if is_typed {
+            self.typed[word] |= bit;
+        } else {
+            self.typed[word] &= !bit;
+        }
+        let was_explicit = (self.explicit[word] & bit) != 0;
+        let now_explicit = is_typed && is_explicit;
+        if now_explicit && !was_explicit {
+            self.explicit[word] |= bit;
+            self.explicit_count += 1;
+        } else if !now_explicit && was_explicit {
+            self.explicit[word] &= !bit;
+            self.explicit_count -= 1;
+        }
+    }
+
+    pub fn contains(&self, index: usize) -> bool {
+        self.typed
+            .get(index >> 6)
+            .is_some_and(|w| (w >> (index & 63)) & 1 != 0)
+    }
+
+    pub fn count(&self) -> usize {
+        self.typed.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    pub fn has_explicit(&self) -> bool {
+        self.explicit_count > 0
+    }
+
+    pub fn drain_range(&mut self, start: usize, end: usize, out: &mut Vec<usize>) {
+        let end = end.min(self.typed.len() * 64);
+        if start >= end {
+            return;
+        }
+        let (first_w, last_w) = (start >> 6, (end - 1) >> 6);
+        for w in first_w..=last_w {
+            let lo = if w == first_w { start & 63 } else { 0 };
+            let hi = if w == last_w { ((end - 1) & 63) + 1 } else { 64 };
+            let hi_mask = if hi == 64 { u64::MAX } else { (1u64 << hi) - 1 };
+            let mask = hi_mask & !((1u64 << lo) - 1);
+            let mut bits = self.typed[w] & mask;
+            if bits == 0 {
+                continue;
+            }
+            self.typed[w] &= !mask;
+            let ex = self.explicit[w] & mask;
+            if ex != 0 {
+                self.explicit[w] &= !mask;
+                self.explicit_count -= ex.count_ones() as usize;
+            }
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                out.push(w * 64 + b);
+            }
+        }
+    }
+
+    pub fn drain_explicit(&mut self, out: &mut Vec<usize>) {
+        if self.explicit_count == 0 {
+            return;
+        }
+        self.explicit_count = 0;
+        for (w, slot) in self.explicit.iter_mut().enumerate() {
+            let mut bits = std::mem::take(slot);
+            if bits == 0 {
+                continue;
+            }
+            self.typed[w] &= !bits;
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                out.push(w * 64 + b);
+            }
+        }
+    }
+}
 
 /// A heap the title wrote views into: `start` is its descriptor memory (title addresses).
 pub struct NativeHeap<B: GraphicsBackend> {
@@ -16,31 +122,103 @@ pub struct NativeHeap<B: GraphicsBackend> {
     pub start: u64,
     pub count: usize,
     /// View pairs of the pool-offset contract ([`super::addr`]) written into the heap's reserved
-    /// entries so far.
-    pub pairs: std::cell::Cell<usize>,
+    /// entries so far, and the pairs' epoch they were written in.
+    pub pairs: std::cell::Cell<(u64, usize)>,
     /// The page table built for this heap (its view indices are the heap's own) and the pool-table
     /// generation it is current for.
     pub table: std::cell::RefCell<Option<(u64, Rc<super::addr::Pages<B>>)>>,
+    /// The view-stride table (the translator's root SRV `t255`: a dword an entry, see
+    /// `NativeHost::view_strides`), made the first time a shader needs it and kept current by
+    /// every mirrored write after that.
+    pub strides: std::cell::RefCell<Option<Rc<super::addr::Pages<B>>>>,
+    /// The view addresses (the translator's root SRV `t1` of the memory space: four dwords an
+    /// entry, see `NativeHost::view_addresses`), made the first time a shader reads them and kept
+    /// current by every mirrored write after that.
+    pub addresses: std::cell::RefCell<Option<Rc<super::addr::Pages<B>>>>,
     /// The title record (tag, view index, generation) each entry was last mirrored from.
     pub mirrored: std::cell::RefCell<std::collections::HashMap<usize, [u8; 12]>>,
-    /// The title texture key each entry names, when it names one.
-    pub keys: std::cell::RefCell<std::collections::HashMap<usize, usize>>,
-    /// Entries whose texture is not resident: they name the spare and must be
-    /// remirrored after the texture is realized again.
-    pub pending: std::cell::RefCell<std::collections::HashSet<usize>>,
-    /// Entries that name a real texture and therefore pin it.
-    pub resident: std::cell::RefCell<std::collections::HashSet<usize>>,
-    /// The last frame a draw, dispatch, descriptor write or table check named
-    /// this heap. Entries of a heap idle for many frames are candidates for
-    /// reclamation, not proof that they are dead.
-    pub last_used: std::cell::Cell<u64>,
-    /// The queue and its submitted serial when a list last used this heap:
-    /// entries may only be repointed after that serial completes.
-    pub last_queue: std::cell::Cell<usize>,
-    pub last_serial: std::cell::Cell<u64>,
-    /// Whether every key in this heap has been marked for the background
-    /// scanner since the last key change.
-    pub marked: std::cell::Cell<bool>,
+    /// Entries whose last mirror attempt could not complete yet, keyed by `(record, pool_gen, res_gen)`
+    /// so unchanged entries are retried only once the pool table or registered resources change.
+    pub pending_mirror: std::cell::RefCell<std::collections::HashMap<usize, PendingMirror>>,
+    pub images: std::cell::RefCell<Shown>,
+    /// With `VICTORY_TRACE_HEAP_SET`: the frame (+1; 0: never) each entry was last inside a table a
+    /// draw or dispatch bound (diagnostics).
+    pub used: std::cell::RefCell<Vec<u32>>,
+    /// Buffer views over title memory no pool run holds, by entry: their range and the signature
+    /// of the title's mappings under it when the entry was written ([`super::memory::PoolTable::
+    /// signature`]): `Some` for a wrap of the title's own pages, `None` for the null view a gap
+    /// left. The host mirrors such an entry again when that changes (`NativeHost::follow_title_pages`).
+    pub title_views: std::cell::RefCell<std::collections::HashMap<usize, TitleView>>,
+    /// Unmaterialized `texture_buffer` entry bits set by `NativeHost::mirror` and promoted lazily
+    /// at draw or dispatch when a bound shader uses DXIL `TypedBuffer` operations.
+    pub typed_pending: std::cell::RefCell<PendingTyped>,
+}
+
+/// A heap buffer view over title memory: its address, length and the signature of the mappings
+/// under it when written (see [`NativeHeap::title_views`]).
+pub type TitleView = (u64, u64, Option<u64>);
+
+/// The title texture each heap entry shows (`of`), and each texture's entries (`entries`; those
+/// may be stale: an entry counts only while `of` still names the texture).
+#[derive(Default)]
+pub struct Shown {
+    of: std::collections::HashMap<usize, usize>,
+    entries: std::collections::HashMap<usize, Vec<usize>>,
+    /// The entries cleared when a texture was released, by its object's address.
+    gone: std::collections::HashMap<usize, Vec<usize>>,
+}
+
+impl<B: GraphicsBackend> NativeHeap<B> {
+    /// Entry `index` now shows title texture `resource` (`None`: a buffer or a sampler).
+    pub fn shows(&self, index: usize, resource: Option<usize>) {
+        let Shown { of, entries, .. } = &mut *self.images.borrow_mut();
+        match resource {
+            Some(r) => {
+                if of.insert(index, r) != Some(r) {
+                    entries.entry(r).or_default().push(index);
+                }
+            }
+            None => {
+                of.remove(&index);
+            }
+        }
+    }
+
+    /// The entries that show title texture `resource`, which they stop showing.
+    pub fn take_entries(&self, resource: usize) -> Vec<usize> {
+        let Shown { of, entries, gone } = &mut *self.images.borrow_mut();
+        let mut listed = entries.remove(&resource).unwrap_or_default();
+        listed.retain(|i| of.get(i) == Some(&resource));
+        listed.sort_unstable();
+        listed.dedup();
+        listed.iter().for_each(|i| {
+            of.remove(i);
+        });
+        if !listed.is_empty() {
+            gone.insert(resource, listed.clone());
+        }
+        listed
+    }
+
+    /// Whether any entry of this heap shows title texture `resource` (a diagnostic and the
+    /// texture budget's test: an entry that shows it keeps it resident).
+    pub fn shows_texture(&self, resource: usize) -> bool {
+        let Shown { of, entries, .. } = &*self.images.borrow();
+        entries
+            .get(&resource)
+            .is_some_and(|listed| listed.iter().any(|i| of.get(i) == Some(&resource)))
+    }
+
+    /// Adds the title textures this heap's entries show to `out`.
+    pub fn shown_into(&self, out: &mut std::collections::HashSet<usize>) {
+        out.extend(self.images.borrow().of.values().copied());
+    }
+
+    /// The entries [`Self::take_entries`] took when the texture last at `resource` was released,
+    /// once: the title has made a texture at that address again.
+    pub fn take_gone(&self, resource: usize) -> Vec<usize> {
+        self.images.borrow_mut().gone.remove(&resource).unwrap_or_default()
+    }
 }
 
 /// How a translated title shader's arguments are laid out (`victory_shader::emit::HostShader`):
@@ -58,6 +236,9 @@ pub struct Binding {
     /// The shader finds title memory through the page table (`t0` of the memory space), which
     /// follows the views in the argument buffer, and the heap's reserved view pairs.
     pub memory: bool,
+    /// The shader reads views' title addresses or texture sizes from their descriptors: the
+    /// heap's view addresses (`t1` of the memory space) follow the page table, if any.
+    pub view_addresses: bool,
     /// The pixel stage's own arguments, when the pipeline has a pixel shader that reads any
     /// (a stage has an argument block of its own; this one is the vertex stage's).
     pub ps: Option<Rc<Binding>>,
@@ -68,12 +249,14 @@ pub struct Binding {
     pub static_samplers: Vec<[u32; 10]>,
     /// Minimum descriptor-table entries needed per `RootType::Table` root slot: `(slot, count)`.
     pub table_entries: Vec<(u8, usize)>,
-    /// Root slots whose descriptor index is computed rather than a fixed
-    /// table offset: the host must keep the whole table current.
-    pub table_dynamic: Vec<u8>,
-    /// The shader reads descriptors directly from the resource heap (root
-    /// type 5), so it can reach any entry.
-    pub heap: bool,
+    /// Whether the shader's DXIL uses `TypedBuffer` operations (`bufferLoad`, `bufferStore`, or
+    /// `getDimensions` on a `TypedBuffer` handle).
+    pub typed_buffers: bool,
+    /// Whether the shader both uses `TypedBuffer` operations and indexes
+    /// `ResourceDescriptorHeap` directly (`HostShader::heap`).
+    pub heap_typed_buffers: bool,
+    /// The pipeline's name (its shaders' hashes), for diagnostics.
+    pub name: Rc<str>,
 }
 
 /// A root view's kind.
@@ -86,6 +269,7 @@ pub enum View {
 
 impl Binding {
     pub fn of(shader: &victory_shader::emit::HostShader) -> Binding {
+        let typed_buffers = dxil_uses_typed_buffers(&shader.dxil);
         let binding = Binding {
             dwords: shader.user_data_dwords() as usize,
             user_data: shader.user_data.clone(),
@@ -97,6 +281,7 @@ impl Binding {
                 .chain(shader.root_uavs.iter().map(|&r| (r, View::Uav)))
                 .collect(),
             memory: shader.memory,
+            view_addresses: shader.view_addresses,
             ps: None,
             root_views: shader.user_data.iter().any(|u| {
                 u.root == victory_shader::RootType::Descriptor
@@ -117,14 +302,14 @@ impl Binding {
                 .iter()
                 .map(|&(slot, count)| (slot, count as usize))
                 .collect(),
-            table_dynamic: shader.table_dynamic.clone(),
-            heap: shader.heap,
+            typed_buffers,
+            heap_typed_buffers: typed_buffers && shader.heap,
+            name: "".into(),
         };
-        if std::env::var_os("VICTORY_TRACE_REALIZE").is_some() {
+        if env_set!("VICTORY_TRACE_REALIZE") {
             tracing::info!(
                 table_entries = ?binding.table_entries,
-                table_dynamic = ?binding.table_dynamic,
-                heap = binding.heap,
+                heap = shader.heap,
                 views = binding.views.len(),
                 memory = binding.memory,
                 "shader table metadata"
@@ -134,7 +319,8 @@ impl Binding {
     }
 
     /// The root signature the converter lays the argument buffer out by, in the order
-    /// `NativeHost::translated_args` fills it: the user-data block, the views, the page table.
+    /// `NativeHost::translated_args` fills it: the user-data block, the views, the page table, the
+    /// view addresses.
     /// `None` when the shader has no arguments (it takes its own signature, if it has one).
     pub fn layout(&self) -> Option<RootLayout> {
         use victory_shader::emit::{MEMORY_SPACE, ROOT_CBV_SPACE, USER_DATA_SPACE};
@@ -160,6 +346,12 @@ impl Binding {
                 space: MEMORY_SPACE,
             });
         }
+        if self.view_addresses {
+            params.push(RootParam::Srv {
+                register: 1,
+                space: MEMORY_SPACE,
+            });
+        }
         (!params.is_empty() || !self.static_samplers.is_empty()).then(|| RootLayout {
             params,
             // Memory no mapped pool holds is read through a view of size 0.
@@ -167,6 +359,260 @@ impl Binding {
             static_samplers: self.static_samplers.clone(),
         })
     }
+}
+
+/// Whether a DXBC-wrapped DXIL module emitted by `victory-shader` calls `dx.op.bufferLoad.*`,
+/// `dx.op.bufferStore.*`, or `dx.op.getDimensions` on a `TypedBuffer` (`ResourceProperties` kind
+/// `10`). Defaults conservatively to `true` on unrecognized or abbreviated bitcode.
+fn dxil_uses_typed_buffers(dxil: &[u8]) -> bool {
+    dxil_bitcode(dxil)
+        .and_then(scan_dxil_typed_buffers)
+        .unwrap_or(true)
+}
+
+fn dxil_bitcode(dxil: &[u8]) -> Option<&[u8]> {
+    if dxil.len() < 32 || &dxil[..4] != b"DXBC" {
+        return None;
+    }
+    let parts = u32::from_le_bytes(dxil[28..32].try_into().ok()?) as usize;
+    if 32usize.checked_add(parts.checked_mul(4)?)? > dxil.len() {
+        return None;
+    }
+    for i in 0..parts {
+        let off = u32::from_le_bytes(dxil[32 + i * 4..36 + i * 4].try_into().ok()?) as usize;
+        let hdr = dxil.get(off..off.checked_add(8)?)?;
+        if &hdr[..4] != b"DXIL" {
+            continue;
+        }
+        let part_len = u32::from_le_bytes(hdr[4..8].try_into().ok()?) as usize;
+        let part = dxil.get(off + 8..(off + 8).checked_add(part_len)?)?;
+        if part.len() < 24 || &part[8..12] != b"DXIL" {
+            return None;
+        }
+        let bc_off = 8usize.checked_add(u32::from_le_bytes(part[16..20].try_into().ok()?) as usize)?;
+        let bc_len = u32::from_le_bytes(part[20..24].try_into().ok()?) as usize;
+        let bc = part.get(bc_off..bc_off.checked_add(bc_len)?)?;
+        return (bc.len() >= 4 && &bc[..4] == b"BC\xC0\xDE" && bc.len().is_multiple_of(4))
+            .then(|| &bc[4..]);
+    }
+    None
+}
+
+fn scan_dxil_typed_buffers(bc: &[u8]) -> Option<bool> {
+    struct BitReader<'a> {
+        words: &'a [u8],
+        bit: usize,
+    }
+    impl BitReader<'_> {
+        fn bits(&mut self, width: u32, end: usize) -> Option<u64> {
+            let mut left = width as usize;
+            if self.bit.checked_add(left)? > end {
+                return None;
+            }
+            let (mut out, mut shift) = (0u64, 0usize);
+            while left > 0 {
+                let word_idx = self.bit >> 5;
+                let bit_in_word = self.bit & 31;
+                let bytes: [u8; 4] = self.words.get(word_idx * 4..word_idx * 4 + 4)?.try_into().ok()?;
+                let word = u32::from_le_bytes(bytes);
+                let take = left.min(32 - bit_in_word);
+                let mask = if take == 32 { u64::from(u32::MAX) } else { (1u64 << take) - 1 };
+                out |= ((u64::from(word) >> bit_in_word) & mask) << shift;
+                self.bit += take;
+                shift += take;
+                left -= take;
+            }
+            Some(out)
+        }
+        fn vbr(&mut self, width: u32, end: usize) -> Option<u64> {
+            let step = width - 1;
+            let hi = 1u64 << step;
+            let (mut out, mut shift) = (0u64, 0u32);
+            loop {
+                let chunk = self.bits(width, end)?;
+                if shift >= 64 {
+                    return None;
+                }
+                out |= (chunk & (hi - 1)) << shift;
+                if chunk & hi == 0 {
+                    return Some(out);
+                }
+                shift += step;
+            }
+        }
+        fn align32(&mut self) {
+            self.bit = (self.bit + 31) & !31;
+        }
+    }
+
+    let total_bits = bc.len().checked_mul(8)?;
+    let mut r = BitReader { words: bc, bit: 0 };
+    if r.bits(2, total_bits)? != 1 || r.vbr(8, total_bits)? != 8 {
+        return None;
+    }
+    let mod_w = r.vbr(4, total_bits)? as u32;
+    r.align32();
+    let mod_words = r.bits(32, total_bits)? as usize;
+    let mod_end = r.bit.checked_add(mod_words.checked_mul(32)?)?;
+    if mod_end > total_bits {
+        return None;
+    }
+
+    let mut props_ty: Option<u64> = None;
+    let mut value_base = 0u64;
+    let mut has_typed_props = false;
+    let mut has_get_dims = false;
+    let mut scratch = Vec::new();
+    while r.bit < mod_end {
+        match r.bits(mod_w, mod_end)? {
+            0 => break,
+            3 => {
+                let code = r.vbr(6, mod_end)?;
+                let n = r.vbr(6, mod_end)? as usize;
+                for _ in 0..n {
+                    r.vbr(6, mod_end)?;
+                }
+                if code == 7 || code == 8 {
+                    value_base += 1;
+                }
+            }
+            1 => {
+                let sub_id = r.vbr(8, mod_end)?;
+                let sub_w = r.vbr(4, mod_end)? as u32;
+                r.align32();
+                let sub_words = r.bits(32, mod_end)? as usize;
+                let sub_end = r.bit.checked_add(sub_words.checked_mul(32)?)?;
+                if sub_end > mod_end {
+                    return None;
+                }
+                match sub_id {
+                    // TYPE_BLOCK: locate `dx.types.ResourceProperties`.
+                    17 => {
+                        let (mut ty_idx, mut is_props_name) = (0u64, false);
+                        while r.bit < sub_end {
+                            match r.bits(sub_w, sub_end)? {
+                                0 => break,
+                                3 => {
+                                    let code = r.vbr(6, sub_end)?;
+                                    let n = r.vbr(6, sub_end)? as usize;
+                                    if code == 19 {
+                                        scratch.clear();
+                                        for _ in 0..n {
+                                            scratch.push(r.vbr(6, sub_end)? as u8);
+                                        }
+                                        is_props_name = scratch == b"dx.types.ResourceProperties";
+                                    } else {
+                                        for _ in 0..n {
+                                            r.vbr(6, sub_end)?;
+                                        }
+                                        if code != 1 {
+                                            if code == 20 && is_props_name {
+                                                props_ty = Some(ty_idx);
+                                            }
+                                            is_props_name = false;
+                                            ty_idx += 1;
+                                        }
+                                    }
+                                }
+                                _ => return None,
+                            }
+                        }
+                        r.bit = sub_end;
+                    }
+                    // CONSTANTS_BLOCK: check for `ResourceProperties` with resource kind 10 (`TypedBuffer`).
+                    11 => {
+                        let mut cur_ty = None;
+                        let mut int_low: Vec<Option<u8>> = Vec::new();
+                        while r.bit < sub_end {
+                            match r.bits(sub_w, sub_end)? {
+                                0 => break,
+                                3 => {
+                                    let code = r.vbr(6, sub_end)?;
+                                    let n = r.vbr(6, sub_end)? as usize;
+                                    if code == 1 && n >= 1 {
+                                        cur_ty = Some(r.vbr(6, sub_end)?);
+                                        for _ in 1..n {
+                                            r.vbr(6, sub_end)?;
+                                        }
+                                    } else if code == 4 && n >= 1 {
+                                        let raw = r.vbr(6, sub_end)?;
+                                        for _ in 1..n {
+                                            r.vbr(6, sub_end)?;
+                                        }
+                                        let val = if raw & 1 == 0 {
+                                            (raw >> 1) as i64
+                                        } else {
+                                            -((raw >> 1) as i64)
+                                        };
+                                        int_low.push(Some((val as u64 & 0xFF) as u8));
+                                    } else if code == 7
+                                        && cur_ty == props_ty
+                                        && props_ty.is_some()
+                                        && n >= 1
+                                    {
+                                        let id0 = r.vbr(6, sub_end)?;
+                                        for _ in 1..n {
+                                            r.vbr(6, sub_end)?;
+                                        }
+                                        if let Some(idx) = id0.checked_sub(value_base)
+                                            && int_low.get(idx as usize).copied().flatten()
+                                                == Some(10)
+                                        {
+                                            has_typed_props = true;
+                                        }
+                                        int_low.push(None);
+                                    } else {
+                                        for _ in 0..n {
+                                            r.vbr(6, sub_end)?;
+                                        }
+                                        int_low.push(None);
+                                    }
+                                }
+                                _ => return None,
+                            }
+                        }
+                        r.bit = sub_end;
+                    }
+                    // VALUE_SYMTAB_BLOCK: inspect kept `dx.op.*` declarations.
+                    14 => {
+                        while r.bit < sub_end {
+                            match r.bits(sub_w, sub_end)? {
+                                0 => break,
+                                3 => {
+                                    let code = r.vbr(6, sub_end)?;
+                                    let n = r.vbr(6, sub_end)? as usize;
+                                    if code == 1 && n >= 1 {
+                                        let _val_id = r.vbr(6, sub_end)?;
+                                        scratch.clear();
+                                        for _ in 1..n {
+                                            scratch.push(r.vbr(6, sub_end)? as u8);
+                                        }
+                                        if scratch.starts_with(b"dx.op.bufferLoad.")
+                                            || scratch.starts_with(b"dx.op.bufferStore.")
+                                        {
+                                            return Some(true);
+                                        }
+                                        if scratch == b"dx.op.getDimensions" {
+                                            has_get_dims = true;
+                                        }
+                                    } else {
+                                        for _ in 0..n {
+                                            r.vbr(6, sub_end)?;
+                                        }
+                                    }
+                                }
+                                _ => return None,
+                            }
+                        }
+                        r.bit = sub_end;
+                    }
+                    _ => r.bit = sub_end,
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(has_get_dims && has_typed_props)
 }
 
 /// A compute pipeline and the group size its shader was written with (`numthreads`).
@@ -227,12 +673,22 @@ impl<B: GraphicsBackend> Targets<B> {
     }
 }
 
+/// Target and independent depth/stencil clear values (`None` preserves a plane).
+type DepthClear<T> = (Rc<T>, Option<f32>, Option<u8>);
+
 pub enum Cmd<B: GraphicsBackend> {
     Dispatch {
         pso: Rc<ComputePso<B>>,
         root: Vec<Option<Root<B>>>,
         heaps: Heaps<B>,
         groups: [usize; 3],
+        /// The thread counts of a dispatch that gives them (`DispatchX` with thread dimensions),
+        /// for the pipeline's lanes to start EXEC by; `u32::MAX` for any other dispatch.
+        threads: [u32; 3],
+        /// `ExecuteIndirect`: the title address of the group counts, read on the GPU.
+        indirect: Option<u64>,
+        /// `ExecuteIndirect` with a count buffer: its title address and this record's index.
+        count: Option<(u64, u32)>,
     },
     Copy {
         dst: u64,
@@ -244,26 +700,43 @@ pub enum Cmd<B: GraphicsBackend> {
         len: usize,
         value: u8,
     },
-    /// `CopyResource` between textures.
     CopyTexture {
-        dst: usize,
-        src: usize,
+        src: Rc<B::Texture>,
+        src_mip: usize,
+        src_slice: usize,
+        src_origin: [usize; 3],
+        size: [usize; 3],
+        dst: Rc<B::Texture>,
+        dst_mip: usize,
+        dst_slice: usize,
+        dst_origin: [usize; 3],
     },
-    /// `CopyTextureRegion` between textures.
-    CopyTextureRegion {
-        dst: usize,
-        src: usize,
-        dst_slice: u32,
-        dst_level: u32,
-        dst_origin: [u32; 3],
-        src_slice: u32,
-        src_level: u32,
-        src_origin: [u32; 3],
-        size: [u32; 3],
+    CopyBufferToTexture {
+        src: u64,
+        len: usize,
+        row_pitch: usize,
+        slice_pitch: usize,
+        size: [usize; 3],
+        dst: Rc<B::Texture>,
+        dst_mip: usize,
+        dst_slice: usize,
+        dst_origin: [usize; 3],
+    },
+    CopyTextureToBuffer {
+        src: Rc<B::Texture>,
+        src_mip: usize,
+        src_slice: usize,
+        src_origin: [usize; 3],
+        size: [usize; 3],
+        dst: u64,
+        len: usize,
+        row_pitch: usize,
+        slice_pitch: usize,
     },
     Clear {
         color: Option<(Rc<B::Texture>, [f32; 4])>,
-        depth: Option<(Rc<B::Texture>, f32)>,
+        depth: Option<DepthClear<B::Texture>>,
+        rects: Option<Rc<[ClearRect]>>,
     },
     Draw {
         pso: Rc<B::RenderPipeline>,
@@ -272,10 +745,15 @@ pub enum Cmd<B: GraphicsBackend> {
         root: Vec<Option<Root<B>>>,
         heaps: Heaps<B>,
         targets: Targets<B>,
-        vertex: Vec<u64>,
+        vertex: Vec<(usize, u64)>,
         index: Option<(u64, bool)>,
         state: DrawState,
         call: DrawCall,
+        /// `ExecuteIndirect`: the title address of the argument record, read on the GPU (`call`
+        /// gives only its kind).
+        indirect: Option<u64>,
+        /// `ExecuteIndirect` with a count buffer: its title address and this record's index.
+        count: Option<(u64, u32)>,
     },
 }
 
@@ -287,11 +765,17 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 root,
                 heaps,
                 groups,
+                threads,
+                indirect,
+                count,
             } => Cmd::Dispatch {
                 pso: pso.clone(),
                 root: root.clone(),
                 heaps: heaps.clone(),
                 groups: *groups,
+                threads: *threads,
+                indirect: *indirect,
+                count: *count,
             },
             Cmd::Copy { dst, src, len } => Cmd::Copy {
                 dst: *dst,
@@ -303,34 +787,73 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 len: *len,
                 value: *value,
             },
-            Cmd::CopyTexture { dst, src } => Cmd::CopyTexture {
-                dst: *dst,
-                src: *src,
-            },
-            Cmd::CopyTextureRegion {
-                dst,
+            Cmd::CopyTexture {
                 src,
-                dst_slice,
-                dst_level,
-                dst_origin,
+                src_mip,
                 src_slice,
-                src_level,
                 src_origin,
                 size,
-            } => Cmd::CopyTextureRegion {
-                dst: *dst,
-                src: *src,
-                dst_slice: *dst_slice,
-                dst_level: *dst_level,
-                dst_origin: *dst_origin,
+                dst,
+                dst_mip,
+                dst_slice,
+                dst_origin,
+            } => Cmd::CopyTexture {
+                src: src.clone(),
+                src_mip: *src_mip,
                 src_slice: *src_slice,
-                src_level: *src_level,
                 src_origin: *src_origin,
                 size: *size,
+                dst: dst.clone(),
+                dst_mip: *dst_mip,
+                dst_slice: *dst_slice,
+                dst_origin: *dst_origin,
             },
-            Cmd::Clear { color, depth } => Cmd::Clear {
+            Cmd::CopyBufferToTexture {
+                src,
+                len,
+                row_pitch,
+                slice_pitch,
+                size,
+                dst,
+                dst_mip,
+                dst_slice,
+                dst_origin,
+            } => Cmd::CopyBufferToTexture {
+                src: *src,
+                len: *len,
+                row_pitch: *row_pitch,
+                slice_pitch: *slice_pitch,
+                size: *size,
+                dst: dst.clone(),
+                dst_mip: *dst_mip,
+                dst_slice: *dst_slice,
+                dst_origin: *dst_origin,
+            },
+            Cmd::CopyTextureToBuffer {
+                src,
+                src_mip,
+                src_slice,
+                src_origin,
+                size,
+                dst,
+                len,
+                row_pitch,
+                slice_pitch,
+            } => Cmd::CopyTextureToBuffer {
+                src: src.clone(),
+                src_mip: *src_mip,
+                src_slice: *src_slice,
+                src_origin: *src_origin,
+                size: *size,
+                dst: *dst,
+                len: *len,
+                row_pitch: *row_pitch,
+                slice_pitch: *slice_pitch,
+            },
+            Cmd::Clear { color, depth, rects } => Cmd::Clear {
                 color: color.clone(),
                 depth: depth.clone(),
+                rects: rects.clone(),
             },
             Cmd::Draw {
                 pso,
@@ -343,6 +866,8 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 index,
                 state,
                 call,
+                indirect,
+                count,
             } => Cmd::Draw {
                 pso: pso.clone(),
                 binding: binding.clone(),
@@ -354,6 +879,8 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 index: *index,
                 state: *state,
                 call: *call,
+                indirect: *indirect,
+                count: *count,
             },
         }
     }
@@ -368,13 +895,16 @@ struct State<B: GraphicsBackend> {
     graphics_root: Vec<Option<Root<B>>>,
     heaps: Heaps<B>,
     targets: Targets<B>,
-    vertex: Vec<u64>,
+    vertex: BTreeMap<usize, u64>,
     index: Option<(u64, bool)>,
     draw: DrawState,
 }
 
 pub struct NativeList<B: GraphicsBackend> {
     pub(super) cmds: Vec<Cmd<B>>,
+    /// Pass-trace lines (`VICTORY_TRACE_PASSES`), each with the command count when it was recorded;
+    /// empty unless the trace's window is open.
+    pub(super) notes: Vec<(usize, String)>,
     state: State<B>,
 }
 
@@ -409,50 +939,11 @@ fn set<B: GraphicsBackend>(root: &mut Vec<Option<Root<B>>>, slot: usize, value: 
     root[slot] = Some(value);
 }
 
-impl<B: GraphicsBackend> NativeList<B> {
-    /// `CopyResource` between textures; resolved at submission.
-    pub fn copy_texture(&mut self, dst: usize, src: usize) {
-        if std::env::var_os("VICTORY_TRACE_TEXTURE_COPIES").is_some() {
-            tracing::info!(dst = format!("{dst:#x}"), src = format!("{src:#x}"), "texture copy recorded");
-        }
-        self.cmds.push(Cmd::CopyTexture { dst, src });
-    }
-
-    /// `CopyTextureRegion` between textures; resolved at submission.
-    #[allow(clippy::too_many_arguments)]
-    pub fn copy_texture_region(
-        &mut self,
-        dst: usize,
-        src: usize,
-        dst_slice: u32,
-        dst_level: u32,
-        dst_origin: [u32; 3],
-        src_slice: u32,
-        src_level: u32,
-        src_origin: [u32; 3],
-        size: [u32; 3],
-    ) {
-        if std::env::var_os("VICTORY_TRACE_TEXTURE_COPIES").is_some() {
-            tracing::info!(dst = format!("{dst:#x}"), src = format!("{src:#x}"), ?size, "texture region copy recorded");
-        }
-        self.cmds.push(Cmd::CopyTextureRegion {
-            dst,
-            src,
-            dst_slice,
-            dst_level,
-            dst_origin,
-            src_slice,
-            src_level,
-            src_origin,
-            size,
-        });
-    }
-}
-
 impl<B: GraphicsBackend> Default for NativeList<B> {
     fn default() -> Self {
         NativeList {
             cmds: Vec::new(),
+            notes: Vec::new(),
             state: State {
                 compute: None,
                 graphics: None,
@@ -464,7 +955,7 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
                     color: Vec::new(),
                     depth: None,
                 },
-                vertex: Vec::new(),
+                vertex: BTreeMap::new(),
                 index: None,
                 draw: DrawState::default(),
             },
@@ -473,6 +964,18 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
 }
 
 impl<B: GraphicsBackend> NativeList<B> {
+    /// The graphics root parameters and binding the next draw takes (for traces).
+    #[cfg(target_os = "macos")]
+    pub(super) fn graphics_args(&self) -> (&[Option<Root<B>>], Option<&Binding>) {
+        (&self.state.graphics_root, self.state.graphics_binding.as_deref())
+    }
+
+    /// The compute root parameters the next dispatch takes (for traces).
+    #[cfg(target_os = "macos")]
+    pub(super) fn compute_args(&self) -> &[Option<Root<B>>] {
+        &self.state.compute_root
+    }
+
     /// `Reset`: forget everything recorded and set.
     pub fn reset(&mut self) {
         *self = NativeList::default();
@@ -487,6 +990,7 @@ impl<B: GraphicsBackend> NativeList<B> {
     pub fn cut(&mut self) -> NativeList<B> {
         NativeList {
             cmds: std::mem::take(&mut self.cmds),
+            notes: std::mem::take(&mut self.notes),
             ..NativeList::default()
         }
     }
@@ -495,6 +999,7 @@ impl<B: GraphicsBackend> NativeList<B> {
     pub fn snapshot(&self) -> NativeList<B> {
         NativeList {
             cmds: self.cmds.clone(),
+            notes: self.notes.clone(),
             ..NativeList::default()
         }
     }
@@ -513,13 +1018,6 @@ impl<B: GraphicsBackend> NativeList<B> {
         resource: Option<&Rc<NativeHeap<B>>>,
         sampler: Option<&Rc<NativeHeap<B>>>,
     ) {
-        let frame = crate::frame::current();
-        if let Some(h) = resource {
-            h.last_used.set(frame);
-        }
-        if let Some(h) = sampler {
-            h.last_used.set(frame);
-        }
         self.state.heaps = (resource.cloned(), sampler.cloned());
     }
 
@@ -589,9 +1087,6 @@ impl<B: GraphicsBackend> NativeList<B> {
             slot,
             Root::Table(heap.clone(), index),
         );
-        if slot < MAX_ROOT_SLOTS {
-            heap.last_used.set(crate::frame::current());
-        }
     }
 
     pub fn set_graphics_root_constants(&mut self, slot: usize, words: &[u32]) {
@@ -612,35 +1107,168 @@ impl<B: GraphicsBackend> NativeList<B> {
             slot,
             Root::Table(heap.clone(), index),
         );
-        if slot < MAX_ROOT_SLOTS {
-            heap.last_used.set(crate::frame::current());
-        }
     }
 
     /// `Dispatch`. Needs the compute pipeline set.
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) -> Result<(), String> {
+        self.dispatch_from([x as usize, y as usize, z as usize], [u32::MAX; 3], None, None)
+    }
+
+    /// `DispatchX` with thread counts, of a pipeline translated for them
+    /// (`victory_shader::emit::Options::thread_counts`): whole groups, rounded up, whose threads
+    /// past the counts start with EXEC off.
+    pub fn dispatch_threads(&mut self, threads: [u32; 3]) -> Result<(), String> {
+        let per = self.state.compute.as_ref().ok_or("dispatch without a compute pipeline")?.threads;
+        let groups = std::array::from_fn(|d| (threads[d] as usize).div_ceil(per[d]));
+        self.dispatch_from(groups, threads, None, None)
+    }
+
+    /// One dispatch of `ExecuteIndirect`: its group counts are the three words at title address
+    /// `record`, read on the GPU.
+    pub fn dispatch_indirect(&mut self, record: u64) -> Result<(), String> {
+        self.dispatch_from([0; 3], [u32::MAX; 3], Some(record), None)
+    }
+
+    /// Record `index` of an `ExecuteIndirect` of dispatches with a count buffer at title address
+    /// `count`: it runs only if `index` is below the count, read on the GPU when it runs.
+    pub fn dispatch_indirect_counted(
+        &mut self,
+        record: u64,
+        count: u64,
+        index: u32,
+    ) -> Result<(), String> {
+        self.dispatch_from([0; 3], [u32::MAX; 3], Some(record), Some((count, index)))
+    }
+
+    fn dispatch_from(
+        &mut self,
+        groups: [usize; 3],
+        threads: [u32; 3],
+        indirect: Option<u64>,
+        count: Option<(u64, u32)>,
+    ) -> Result<(), String> {
         let pso = self
             .state
             .compute
             .clone()
             .ok_or("dispatch without a compute pipeline")?;
+        if indirect.is_none() && groups.contains(&0) {
+            return Ok(());
+        }
         self.cmds.push(Cmd::Dispatch {
             pso,
             root: self.state.compute_root.clone(),
             heaps: self.state.heaps.clone(),
-            groups: [x as usize, y as usize, z as usize],
+            groups,
+            threads,
+            indirect,
+            count,
         });
         Ok(())
     }
 
     /// `CopyBufferRegion` between title addresses. Runs on the GPU, in order with the rest.
     pub fn copy_buffer_region(&mut self, dst: u64, src: u64, len: usize) {
-        self.cmds.push(Cmd::Copy { dst, src, len });
+        if len > 0 {
+            self.cmds.push(Cmd::Copy { dst, src, len });
+        }
     }
 
     /// A byte fill of title memory (the console's `FillMemoryX`).
     pub fn fill(&mut self, dst: u64, len: usize, value: u8) {
-        self.cmds.push(Cmd::Fill { dst, len, value });
+        if len > 0 {
+            self.cmds.push(Cmd::Fill { dst, len, value });
+        }
+    }
+
+    /// Texture-to-texture region copy, ordered on the GPU with the rest of the list.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_texture_region(
+        &mut self,
+        src: &Rc<B::Texture>,
+        src_mip: usize,
+        src_slice: usize,
+        src_origin: [usize; 3],
+        size: [usize; 3],
+        dst: &Rc<B::Texture>,
+        dst_mip: usize,
+        dst_slice: usize,
+        dst_origin: [usize; 3],
+    ) {
+        if size.contains(&0) {
+            return;
+        }
+        self.cmds.push(Cmd::CopyTexture {
+            src: src.clone(),
+            src_mip,
+            src_slice,
+            src_origin,
+            size,
+            dst: dst.clone(),
+            dst_mip,
+            dst_slice,
+            dst_origin,
+        });
+    }
+
+    /// Linear buffer footprint to texture region copy, ordered on the GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_buffer_to_texture(
+        &mut self,
+        src: u64,
+        len: usize,
+        row_pitch: usize,
+        slice_pitch: usize,
+        size: [usize; 3],
+        dst: &Rc<B::Texture>,
+        dst_mip: usize,
+        dst_slice: usize,
+        dst_origin: [usize; 3],
+    ) {
+        if len == 0 || size.contains(&0) {
+            return;
+        }
+        self.cmds.push(Cmd::CopyBufferToTexture {
+            src,
+            len,
+            row_pitch,
+            slice_pitch,
+            size,
+            dst: dst.clone(),
+            dst_mip,
+            dst_slice,
+            dst_origin,
+        });
+    }
+
+    /// Texture region to linear buffer footprint copy, ordered on the GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_texture_to_buffer(
+        &mut self,
+        src: &Rc<B::Texture>,
+        src_mip: usize,
+        src_slice: usize,
+        src_origin: [usize; 3],
+        size: [usize; 3],
+        dst: u64,
+        len: usize,
+        row_pitch: usize,
+        slice_pitch: usize,
+    ) {
+        if len == 0 || size.contains(&0) {
+            return;
+        }
+        self.cmds.push(Cmd::CopyTextureToBuffer {
+            src: src.clone(),
+            src_mip,
+            src_slice,
+            src_origin,
+            size,
+            dst,
+            len,
+            row_pitch,
+            slice_pitch,
+        });
     }
 
     /// `OMSetRenderTargets`.
@@ -651,20 +1279,52 @@ impl<B: GraphicsBackend> NativeList<B> {
         };
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn color_targets(&self) -> &[Rc<B::Texture>] {
+        &self.state.targets.color
+    }
+
     /// `ClearRenderTargetView`. shortcut: each clear is a render pass of its own (load action
     /// clear); folding it into the following draws' pass saves one pass per clear.
     pub fn clear_render_target(&mut self, target: &Rc<B::Texture>, color: [f32; 4]) {
         self.cmds.push(Cmd::Clear {
             color: Some((target.clone(), color)),
             depth: None,
+            rects: None,
+        });
+    }
+
+    pub fn clear_render_target_rects(
+        &mut self,
+        target: &Rc<B::Texture>,
+        color: [f32; 4],
+        rects: &[ClearRect],
+    ) {
+        self.cmds.push(Cmd::Clear {
+            color: Some((target.clone(), color)),
+            depth: None,
+            rects: Some(Rc::from(rects)),
         });
     }
 
     pub fn clear_depth(&mut self, target: &Rc<B::Texture>, depth: f32) {
-        self.cmds.push(Cmd::Clear {
-            color: None,
-            depth: Some((target.clone(), depth)),
-        });
+        self.clear_depth_stencil(target, Some(depth), None);
+    }
+
+    /// Clear only the requested planes; absent values preserve their contents.
+    pub fn clear_depth_stencil(
+        &mut self,
+        target: &Rc<B::Texture>,
+        depth: Option<f32>,
+        stencil: Option<u8>,
+    ) {
+        if depth.is_some() || stencil.is_some() {
+            self.cmds.push(Cmd::Clear {
+                color: None,
+                depth: Some((target.clone(), depth, stencil)),
+                rects: None,
+            });
+        }
     }
 
     /// `RSSetViewports` (the first viewport; the host draws into one).
@@ -693,15 +1353,16 @@ impl<B: GraphicsBackend> NativeList<B> {
             out_of_range("vertex buffer slot", slot, MAX_VERTEX_SLOTS);
             return;
         }
-        if self.state.vertex.len() <= slot {
-            self.state.vertex.resize(slot + 1, 0);
+        if address == 0 {
+            self.state.vertex.remove(&slot);
+        } else {
+            self.state.vertex.insert(slot, address);
         }
-        self.state.vertex[slot] = address;
     }
 
     /// The address bound as vertex buffer `slot`, if any (for the target trace).
     pub fn vertex_buffer_address(&self, slot: usize) -> Option<u64> {
-        self.state.vertex.get(slot).copied()
+        self.state.vertex.get(&slot).copied()
     }
 
     pub fn set_index_buffer(&mut self, address: u64, wide: bool) {
@@ -713,6 +1374,86 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     fn draw_call(&mut self, call: DrawCall) -> Result<(), String> {
+        let empty = match call {
+            DrawCall::Arrays { vertex_count, instance_count, .. } => {
+                vertex_count == 0 || instance_count == 0
+            }
+            DrawCall::Indexed { index_count, instance_count, .. } => {
+                index_count == 0 || instance_count == 0
+            }
+            DrawCall::Mesh { groups } => groups.contains(&0),
+            DrawCall::Rects => false,
+        };
+        if empty {
+            self.state
+                .graphics
+                .as_ref()
+                .ok_or("draw without a graphics pipeline")?;
+            return Ok(());
+        }
+        self.draw_from(call, None, None)
+    }
+
+    /// One draw of `ExecuteIndirect`: its counts are the record at title address `record`
+    /// (`D3D12_DRAW_INDEXED_ARGUMENTS` when `indexed`, else `D3D12_DRAW_ARGUMENTS`), read on the GPU.
+    pub fn draw_indirect(&mut self, record: u64, indexed: bool) -> Result<(), String> {
+        self.draw_indirect_from(record, indexed, None)
+    }
+
+    /// Record `index` of an `ExecuteIndirect` of draws with a count buffer at title address
+    /// `count`: it draws only if `index` is below the count, read on the GPU when it runs.
+    pub fn draw_indirect_counted(
+        &mut self,
+        record: u64,
+        indexed: bool,
+        count: u64,
+        index: u32,
+    ) -> Result<(), String> {
+        self.draw_indirect_from(record, indexed, Some((count, index)))
+    }
+
+    /// One rectangle-list draw of `ExecuteIndirect` (`DrawCall::Rects`): the record at title
+    /// address `record`, with `count` as [`Self::draw_indirect_counted`]'s.
+    pub fn draw_rects_indirect(&mut self, record: u64, count: Option<(u64, u32)>) -> Result<(), String> {
+        self.draw_from(DrawCall::Rects, Some(record), count)
+    }
+
+    fn draw_indirect_from(
+        &mut self,
+        record: u64,
+        indexed: bool,
+        count: Option<(u64, u32)>,
+    ) -> Result<(), String> {
+        let call = if indexed {
+            DrawCall::Indexed {
+                index_count: 0,
+                instance_count: 0,
+                first_index: 0,
+                base_vertex: 0,
+                first_instance: 0,
+                wide: self
+                    .state
+                    .index
+                    .ok_or("indexed draw without an index buffer")?
+                    .1,
+            }
+        } else {
+            DrawCall::Arrays {
+                vertex_count: 0,
+                instance_count: 0,
+                first_vertex: 0,
+                first_instance: 0,
+            }
+        };
+        self.draw_from(call, Some(record), count)
+    }
+
+    fn draw_from(
+        &mut self,
+        call: DrawCall,
+        indirect: Option<u64>,
+        count: Option<(u64, u32)>,
+    ) -> Result<(), String> {
         let (pso, topology) = self
             .state
             .graphics
@@ -725,10 +1466,12 @@ impl<B: GraphicsBackend> NativeList<B> {
             root: self.state.graphics_root.clone(),
             heaps: self.state.heaps.clone(),
             targets: self.state.targets.clone(),
-            vertex: self.state.vertex.clone(),
+            vertex: self.state.vertex.iter().map(|(&slot, &addr)| (slot, addr)).collect(),
             index: self.state.index,
             state: self.state.draw,
             call,
+            indirect,
+            count,
         });
         Ok(())
     }
@@ -746,6 +1489,17 @@ impl<B: GraphicsBackend> NativeList<B> {
             first_vertex,
             first_instance,
         })
+    }
+
+    /// `DispatchMesh` of a mesh pipeline.
+    pub fn dispatch_mesh(&mut self, x: u32, y: u32, z: u32) -> Result<(), String> {
+        self.draw_call(DrawCall::Mesh { groups: [x, y, z] })
+    }
+
+    /// One `DispatchMesh` of `ExecuteIndirect`: its group counts are the record at title address
+    /// `record`, read on the GPU; with `count`, only if the record's index is below the count.
+    pub fn dispatch_mesh_indirect(&mut self, record: u64, count: Option<(u64, u32)>) -> Result<(), String> {
+        self.draw_from(DrawCall::Mesh { groups: [0; 3] }, Some(record), count)
     }
 
     pub fn draw_indexed_instanced(

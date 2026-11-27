@@ -302,7 +302,7 @@ impl Graphics {
             }
         }
         // Debugging: the blend alone, the rest guessed as before.
-        if std::env::var_os("VICTORY_GUESS_BLEND_ONLY").is_some() {
+        if env_set!("VICTORY_GUESS_BLEND_ONLY") {
             return g;
         }
         // The registers before the blend ones (same offsets in every image): PA_SU_SC_MODE_CNTL,
@@ -316,6 +316,14 @@ impl Graphics {
         };
         // FACE 0: counter-clockwise is front.
         g.front_ccw = mode & 4 == 0;
+        // Guess (docs/native-host.md, "Polygon offset"): the three floats are
+        // PA_SU_POLY_OFFSET_CLAMP, _FRONT_SCALE and _FRONT_OFFSET in register order, written as
+        // AMD's PAL writes them: the slope scale in the hardware's 1/16ths, D3D12's integer bias as
+        // a float. Only with POLY_OFFSET_FRONT_ENABLE, which every image seen sets.
+        if mode & 1 << 11 != 0 {
+            let float = |back: usize| f32::from_bits(reg(back));
+            g.bias = (float(0x1c) as i32, float(0x24), float(0x20) / 16.0);
+        }
         let depth = reg(0x18);
         g.depth_enable = depth & 2 != 0;
         g.depth_write = depth & 4 != 0;
@@ -391,12 +399,17 @@ impl Graphics {
         &self.inputs
     }
 
-    /// The colour target formats the host knows; `None` if one is not (the pipeline is refused).
-    pub fn color_formats(&self) -> Option<Vec<Format>> {
+    /// The colour target formats the host knows; `Err` contains the first unknown DXGI format.
+    pub fn color_formats(&self) -> Result<Vec<Format>, u32> {
+        // If the state has explicit bound formats (used for console draws), they are already known.
         if let Some((color, _)) = &self.bound {
-            return Some(color.clone());
+            return Ok(color.clone());
         }
-        self.rt_formats.iter().map(|&f| format(f)).collect()
+        // Convert each DXGI format number to a host `Format`. If any conversion fails we return the offending DXGI value.
+        self.rt_formats
+            .iter()
+            .map(|&f| format(f).ok_or(f))
+            .collect()
     }
 
     /// The depth format; `Ok(None)` for no depth target, `Err` if the host does not know it.
@@ -489,7 +502,7 @@ impl Graphics {
 
     pub fn depth_test(&self) -> Option<(bool, Compare)> {
         // Debugging: no depth test at all.
-        if self.guess.is_some() && std::env::var_os("VICTORY_DEBUG_NO_DEPTH").is_some() {
+        if self.guess.is_some() && env_set!("VICTORY_DEBUG_NO_DEPTH") {
             return None;
         }
         self.depth_enable
@@ -748,6 +761,37 @@ pub fn texcoords(dxil: &[u8], fourcc: victory_shader::FourCC) -> u32 {
     mask
 }
 
+/// The render targets a pixel shader writes (`SV_Target` index and write mask), from its DXIL
+/// container's `OSG1` part.
+pub fn pixel_targets(dxil: &[u8]) -> Vec<(u32, u8)> {
+    use victory_shader::{Container, FourCC};
+    let Some(part) = Container::parse(dxil).ok().and_then(|c| c.part(FourCC::OSG1).map(|p| p.data.to_vec())) else {
+        return Vec::new();
+    };
+    let word = |at: usize| part.get(at..at + 4).map_or(0, |w| u32::from_le_bytes(w.try_into().unwrap()));
+    (0..word(0) as usize)
+        .filter_map(|i| {
+            let at = 8 + 32 * i;
+            // System value 64 is a render target.
+            (word(at + 12) == 64).then(|| (word(at + 8), part.get(at + 24).copied().unwrap_or(0)))
+        })
+        .collect()
+}
+
+/// Whether a pipeline's colour comes through dual-source blending: target 0's blend reads a second
+/// source (`SRC1_*`), which the pixel shader supplies as one more output than there are targets
+/// (`SV_Target1` for the one target, not a second attachment). The console does this for particles
+/// and decals; Metal expresses it as `[[color(0) index(1)]]`, which its converter only emits when
+/// told the pipeline is dual-source.
+pub fn dual_source(colors: usize, targets: &[(u32, u8)], states: &[ColorState]) -> bool {
+    targets.len() == colors + 1
+        && targets.iter().enumerate().all(|(i, (index, _))| *index as usize == i)
+        && states
+            .first()
+            .and_then(|s| s.blend)
+            .is_some_and(|b| b.second_source())
+}
+
 /// The positions of the system values in a vertex shader's input signature that come before its
 /// last attribute. The converter numbers the stage-in attributes by signature position, system
 /// values included, so these positions are attribute slots no element fills.
@@ -767,6 +811,68 @@ pub fn system_gaps(dxil: &[u8]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dual-source blending: the shader gives target 0 one more output than there are targets, and
+    /// target 0's blend reads it as its second source. Metal refuses the pipeline otherwise.
+    #[test]
+    fn a_target_blended_with_its_second_source_is_dual_source() {
+        let blend = |src, dst, src_alpha, dst_alpha| ColorState {
+            blend: Some(Blend { src, dst, op: BlendOp::Add, src_alpha, dst_alpha, op_alpha: BlendOp::Add }),
+            write_mask: 0xf,
+        };
+        let second = blend(
+            BlendFactor::Src1Color,
+            BlendFactor::InvSrc1Color,
+            BlendFactor::Src1Alpha,
+            BlendFactor::InvSrc1Alpha,
+        );
+        let alpha = blend(
+            BlendFactor::SrcAlpha,
+            BlendFactor::InvSrcAlpha,
+            BlendFactor::One,
+            BlendFactor::InvSrcAlpha,
+        );
+        let two = [(0, 0xf), (1, 0xf)];
+        let one = [(0, 0xf)];
+        // The console's particle pass: two shader outputs, one target.
+        assert!(dual_source(1, &two, &[second]));
+        // Two outputs into two targets: a second attachment, not a second source.
+        assert!(!dual_source(2, &two, &[second]));
+        // One output cannot feed both of the target's sources.
+        assert!(!dual_source(1, &one, &[second]));
+        // The extra output must be the one after the targets, not a gap.
+        assert!(!dual_source(1, &[(0, 0xf), (2, 0xf)], &[second]));
+        // Ordinary alpha blending reads no second source.
+        assert!(!dual_source(1, &two, &[alpha]));
+    }
+
+    /// Any of the four factors reading source 1 makes a blend dual-source.
+    #[test]
+    fn any_second_source_factor_needs_dual_source() {
+        let base = Blend {
+            src: BlendFactor::One,
+            dst: BlendFactor::One,
+            op: BlendOp::Add,
+            src_alpha: BlendFactor::One,
+            dst_alpha: BlendFactor::One,
+            op_alpha: BlendOp::Add,
+        };
+        assert!(!base.second_source());
+        for f in [
+            BlendFactor::Src1Color,
+            BlendFactor::InvSrc1Color,
+            BlendFactor::Src1Alpha,
+            BlendFactor::InvSrc1Alpha,
+        ] {
+            let picks = [
+                Blend { src: f, ..base },
+                Blend { dst: f, ..base },
+                Blend { src_alpha: f, ..base },
+                Blend { dst_alpha: f, ..base },
+            ];
+            assert!(picks.iter().all(Blend::second_source), "{f:?} in one place must count");
+        }
+    }
 
     /// A stream's subobject bytes: the type, then the data at +4.
     fn sub(kind: u32, data: &[u32]) -> Vec<u8> {
@@ -791,6 +897,10 @@ mod tests {
             image[at - 5] = 0x0003_0030;
             image[at - 4] = 0x0180_ff00;
             image[at - 1] = 0xf000_001f;
+            // Polygon offset: clamp 0.003, slope scale 16 (1.0 in D3D12's units), bias 29.
+            image[at - 9] = 0.003f32.to_bits();
+            image[at - 8] = 16.0f32.to_bits();
+            image[at - 7] = 29.0f32.to_bits();
             let g = Graphics::guess_from(&image);
             assert!(g.independent);
             assert_eq!((g.cull, g.front_ccw), (3, true));
@@ -802,10 +912,24 @@ mod tests {
             assert_eq!(g.blend[1], TargetBlend { mask: 1, ..TargetBlend::default() });
             // Max of one and one for colour, alpha added.
             assert_eq!(g.blend[7], TargetBlend { enable: true, src: 2, dst: 2, op: 5, src_alpha: 2, dst_alpha: 1, op_alpha: 1, mask: 0xf });
+            assert_eq!(g.bias, (29, 0.003, 1.0));
+            // Metal's order: bias, slope scale, clamp.
+            assert_eq!(g.raster().depth_bias, (29.0, 1.0, 0.003));
+            // Without POLY_OFFSET_FRONT_ENABLE there is no bias.
+            image[at - 12] &= !(1 << 11);
+            assert_eq!(Graphics::guess_from(&image).bias, (0, 0.0, 0.0));
             // Without the marker after the registers, nothing is read.
             image[at + 8] = 0;
             assert_eq!(Graphics::guess_from(&image), Graphics::guess_base());
         }
+    }
+
+    #[test]
+    fn unknown_color_format_is_propagated() {
+        // This value is not a known DXGI format.
+        let unknown_dxgi = 0xFFFF_FFFFu32;
+        let g = Graphics { rt_formats: vec![unknown_dxgi], ..Default::default() };
+        assert_eq!(g.color_formats(), Err(unknown_dxgi));
     }
 
     #[test]
@@ -850,7 +974,7 @@ mod tests {
             })
         );
         assert_eq!((state[0].write_mask, state[1].blend, state[1].write_mask), (0b0111, None, 0b1000));
-        assert_eq!(g.color_formats(), Some(vec![Format::Rgba8Unorm, Format::Rgba16Float]));
+        assert_eq!(g.color_formats(), Ok(vec![Format::Rgba8Unorm, Format::Rgba16Float]));
         assert_eq!(g.depth_format(), Ok(Some(Format::D32Float)));
         assert_eq!(g.depth_test(), Some((false, Compare::LessEqual)));
         let st = g.stencil().unwrap();

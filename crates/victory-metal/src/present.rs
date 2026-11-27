@@ -40,17 +40,113 @@ fragment float4 present_fragment(Out in [[stage_in]], texture2d<float> source [[
 
 type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 
+// CAMetalLayer supports drawable acquisition on a background rendering thread. Only the
+// worker calls nextDrawable; ownership of each retained drawable crosses the channel once.
+struct AcquisitionLayer(Retained<CAMetalLayer>);
+// SAFETY: the retained layer is used only for thread-safe drawable acquisition on the worker.
+unsafe impl Send for AcquisitionLayer {}
+struct Drawable(Retained<ProtocolObject<dyn CAMetalDrawable>>);
+// SAFETY: Metal drawables may cross rendering threads; the channel transfers ownership.
+unsafe impl Send for Drawable {}
+
+impl AcquisitionLayer {
+    fn next(&self) -> Option<Drawable> {
+        self.0.nextDrawable().map(Drawable)
+    }
+}
+
 /// A `CAMetalLayer` presented to.
 pub struct Surface {
-    layer: Retained<CAMetalLayer>,
+    acquisition: std::sync::mpsc::Sender<()>,
+    drawables: std::sync::mpsc::Receiver<Option<Drawable>>,
+    acquiring: std::cell::Cell<bool>,
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
-    /// The copy pipeline for each drawable format seen.
-    pipelines: RefCell<HashMap<usize, Pipeline>>,
+    /// The copy pipeline for each drawable format seen, and whether it blends.
+    pipelines: RefCell<HashMap<(usize, bool), Pipeline>>,
     /// The texture of the last drawable presented, readable when the layer is not frame-buffer
     /// only (the tests read their pixels from it).
     last: RefCell<Option<Retained<ProtocolObject<dyn MTLTexture>>>>,
     /// Frames presented.
     frames: std::cell::Cell<u64>,
+    /// `VICTORY_COUNT_GREEN` state: pixel probes of frames the GPU has not finished, and pacing.
+    green: RefCell<GreenCount>,
+}
+
+/// `VICTORY_COUNT_GREEN=1`: each presented frame has nine pixels (a 3 by 3 grid at a quarter, a
+/// half and three quarters of its size) copied out after it is drawn, and is counted green when
+/// most are pure green (what a YCbCr-to-RGB pass makes of zero planes: a movie frame sampled
+/// blank). Once a second stderr gets a `present pacing` line: presents, the longest gap between
+/// two, and the green frames in that second and so far. Costs one small blit per frame.
+fn counting_green() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COUNT_GREEN").is_some())
+}
+
+type Probe = (Retained<ProtocolObject<dyn MTLCommandBuffer>>, Retained<ProtocolObject<dyn MTLBuffer>>, bool);
+
+#[derive(Default)]
+struct GreenCount {
+    probes: std::collections::VecDeque<Probe>,
+    start: Option<std::time::Instant>,
+    second: u64,
+    last: Option<std::time::Instant>,
+    presents: u32,
+    longest: std::time::Duration,
+    green: u32,
+    partly: u32,
+    total: u64,
+}
+
+/// Whether nine probed pixels (`r, g, b, a` or `b, g, r, a`) are a green frame (five or more pure
+/// green), and how many of them are.
+pub(crate) fn green_pixels(px: &[u8], bgra: bool) -> (bool, usize) {
+    let n = px
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| {
+            let (r, g, b) = if bgra { (p[2], p[1], p[0]) } else { (p[0], p[1], p[2]) };
+            g >= 64 && r < 32 && b < 32
+        })
+        .count();
+    (n >= 5, n)
+}
+
+impl GreenCount {
+    /// A frame was presented: pacing, and the probes the GPU finished.
+    fn presented(&mut self) {
+        let now = std::time::Instant::now();
+        let start = *self.start.get_or_insert(now);
+        if let Some(last) = self.last.replace(now) {
+            self.longest = self.longest.max(now - last);
+        }
+        self.presents += 1;
+        while let Some((cb, _, _)) = self.probes.front() {
+            let status = cb.status();
+            if status != MTLCommandBufferStatus::Completed && status != MTLCommandBufferStatus::Error {
+                break;
+            }
+            let Some((_, buf, bgra)) = self.probes.pop_front() else { break };
+            if status == MTLCommandBufferStatus::Completed {
+                // SAFETY: the buffer holds the 36 bytes the finished blit wrote.
+                let px = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), 36) };
+                match green_pixels(px, bgra) {
+                    (true, _) => self.green += 1,
+                    (false, n) if n > 0 => self.partly += 1,
+                    _ => {}
+                }
+            }
+        }
+        let second = (now - start).as_secs();
+        if second != self.second {
+            self.total += u64::from(self.green);
+            eprintln!(
+                "present pacing t={} presents={} longest_ms={:.1} green={} partly_green={} green_total={}",
+                self.second, self.presents, self.longest.as_secs_f64() * 1e3, self.green, self.partly, self.total
+            );
+            *self = GreenCount { probes: std::mem::take(&mut self.probes), start: self.start, second, last: self.last, total: self.total, ..Default::default() };
+        }
+    }
 }
 
 impl Surface {
@@ -122,8 +218,9 @@ fn pipeline(
     m: &Metal,
     surface: &Surface,
     format: MTLPixelFormat,
+    blend: bool,
 ) -> Result<Pipeline, String> {
-    if let Some(p) = surface.pipelines.borrow().get(&(format.0 as usize)) {
+    if let Some(p) = surface.pipelines.borrow().get(&(format.0, blend)) {
         return Ok(p.clone());
     }
     let d = MTLRenderPipelineDescriptor::new();
@@ -136,12 +233,21 @@ fn pipeline(
             .as_deref(),
     );
     // SAFETY: colour attachment 0 always exists.
-    unsafe { d.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(format);
+    let a = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
+    a.setPixelFormat(format);
+    if blend {
+        // Straight alpha: an overlay plane over the planes under it.
+        a.setBlendingEnabled(true);
+        a.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
+        a.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+        a.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+        a.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+    }
     let p = m
         .dev
         .newRenderPipelineStateWithDescriptor_error(&d)
         .map_err(|e| e.localizedDescription().to_string())?;
-    surface.pipelines.borrow_mut().insert(format.0 as usize, p.clone());
+    surface.pipelines.borrow_mut().insert((format.0, blend), p.clone());
     Ok(p)
 }
 
@@ -161,12 +267,26 @@ impl PresentBackend for Metal {
             .dev
             .newLibraryWithSource_options_error(&NSString::from_str(SHADER), None)
             .map_err(|e| e.localizedDescription().to_string())?;
+        let (acquisition, requests) = std::sync::mpsc::channel();
+        let (results, drawables) = std::sync::mpsc::sync_channel(1);
+        let layer = AcquisitionLayer(layer);
+        std::thread::Builder::new().name("victory drawables".into()).spawn(move || {
+            while requests.recv().is_ok() {
+                let drawable = objc2::rc::autoreleasepool(|_| layer.next());
+                if results.send(drawable).is_err() {
+                    break;
+                }
+            }
+        }).map_err(|e| e.to_string())?;
         Ok(Surface {
-            layer,
+            acquisition,
+            drawables,
+            acquiring: std::cell::Cell::new(false),
             library,
             pipelines: RefCell::default(),
             last: RefCell::default(),
             frames: Default::default(),
+            green: Default::default(),
         })
     }
 
@@ -174,36 +294,175 @@ impl PresentBackend for Metal {
         &self,
         queue: &Queue,
         surface: &Surface,
-        source: &Texture,
+        sources: &[&Texture],
     ) -> Result<(), String> {
-        let drawable = surface.layer.nextDrawable().ok_or("no drawable")?;
-        let target = drawable.texture();
-        // An sRGB source is shown as the bytes it holds when the layer is not sRGB (the title's
-        // swap chain holds display values).
-        let src = source.view_without_srgb(self);
-        let pass = MTLRenderPassDescriptor::new();
-        // SAFETY: colour attachment 0 always exists.
-        let a = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
-        a.setTexture(Some(&target));
-        a.setLoadAction(MTLLoadAction::DontCare);
-        a.setStoreAction(MTLStoreAction::Store);
-        let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
-        let e = cb
-            .renderCommandEncoderWithDescriptor(&pass)
-            .ok_or("no render encoder")?;
-        let state = pipeline(self, surface, target.pixelFormat())?;
-        e.setRenderPipelineState(&state);
-        // SAFETY: slot 0 of the fragment stage takes the source texture.
-        unsafe { e.setFragmentTexture_atIndex(Some(&src), 0) };
-        // SAFETY: three vertices, no buffers.
-        unsafe {
-            e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3)
+        // Standalone backend callers may block, but an unavailable drawable must not keep
+        // them here forever. The title pump uses try_present instead and never sleeps.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if self.try_present(queue, surface, sources)? {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("timed out waiting for a drawable".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn try_present(&self, queue: &Queue, surface: &Surface, sources: &[&Texture]) -> Result<bool, String> {
+        let Some(first) = sources.first() else { return Err("nothing to present".into()) };
+        if !surface.acquiring.replace(true) {
+            surface.acquisition.send(()).map_err(|_| "drawable worker stopped")?;
+        }
+        let drawable = match surface.drawables.try_recv() {
+            Ok(drawable) => {
+                surface.acquiring.set(false);
+                drawable.ok_or("no drawable")?.0
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(false),
+            Err(_) => return Err("drawable worker stopped".into()),
         };
-        e.endEncoding();
-        cb.presentDrawable(ProtocolObject::from_ref(&*drawable));
-        cb.commit();
-        *surface.last.borrow_mut() = Some(target);
-        surface.frames.set(surface.frames.get() + 1);
-        Ok(())
+        objc2::rc::autoreleasepool(|_| {
+            let target = drawable.texture();
+            // An sRGB source is shown as the bytes it holds when the layer is not sRGB (the title's
+            // swap chain holds display values).
+            let src = first.view_without_srgb(self);
+            let pass = MTLRenderPassDescriptor::new();
+            // SAFETY: colour attachment 0 always exists.
+            let a = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+            a.setTexture(Some(&target));
+            a.setLoadAction(MTLLoadAction::DontCare);
+            a.setStoreAction(MTLStoreAction::Store);
+            let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
+            let e = cb
+                .renderCommandEncoderWithDescriptor(&pass)
+                .ok_or("no render encoder")?;
+            for (i, source) in sources.iter().enumerate() {
+                let view = if i == 0 { src.clone() } else { source.view_without_srgb(self) };
+                let state = pipeline(self, surface, target.pixelFormat(), i > 0)?;
+                e.setRenderPipelineState(&state);
+                // SAFETY: slot 0 of the fragment stage takes the source texture.
+                unsafe { e.setFragmentTexture_atIndex(Some(&view), 0) };
+                // SAFETY: three vertices, no buffers.
+                unsafe {
+                    e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3)
+                };
+            }
+            e.endEncoding();
+            let probe = if counting_green() { probe_pixels(self, &cb, &src) } else { None };
+            cb.presentDrawable(ProtocolObject::from_ref(&*drawable));
+            cb.commit();
+            if counting_green() {
+                let mut g = surface.green.borrow_mut();
+                if let Some((buf, bgra)) = probe {
+                    g.probes.push_back((cb.clone(), buf, bgra));
+                }
+                g.presented();
+            }
+            *surface.last.borrow_mut() = Some(target);
+            surface.frames.set(surface.frames.get() + 1);
+            Ok(true)
+        })
+    }
+}
+
+/// Copies the nine probe pixels of `src` (8-bit RGBA or BGRA) into a new shared buffer, in `cb`.
+fn probe_pixels(
+    m: &Metal,
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    src: &ProtocolObject<dyn MTLTexture>,
+) -> Option<(Retained<ProtocolObject<dyn MTLBuffer>>, bool)> {
+    let bgra = match src.pixelFormat() {
+        MTLPixelFormat::RGBA8Unorm | MTLPixelFormat::RGBA8Unorm_sRGB => false,
+        MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::BGRA8Unorm_sRGB => true,
+        _ => return None,
+    };
+    let buf = m.dev.newBufferWithLength_options(36, MTLResourceOptions::StorageModeShared)?;
+    let blit = cb.blitCommandEncoder()?;
+    let (w, h) = (src.width(), src.height());
+    for (i, (fy, fx)) in [1, 2, 3].iter().flat_map(|y| [1, 2, 3].map(|x| (*y, x))).enumerate() {
+        // SAFETY: a 1 by 1 region inside the texture into 4 bytes inside the 36-byte buffer.
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                src, 0, 0,
+                MTLOrigin { x: w * fx / 4, y: h * fy / 4, z: 0 },
+                MTLSize { width: 1, height: 1, depth: 1 },
+                &buf, i * 4, 4, 4,
+            )
+        };
+    }
+    blit.endEncoding();
+    Some((buf, bgra))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::ComputeBackend;
+    use crate::resources::{Format, ResourceBackend, TextureDesc};
+
+    #[test]
+    fn zero_planes_through_ycbcr_count_as_green() {
+        let green = [10u8, 135, 0, 255];
+        let grey = [90u8, 90, 90, 255];
+        let frame = |n: usize| -> Vec<u8> { (0..9).flat_map(|i| if i < n { green } else { grey }).collect() };
+        assert_eq!(green_pixels(&frame(9), false), (true, 9));
+        assert_eq!(green_pixels(&frame(4), false), (false, 4));
+        assert_eq!(green_pixels(&frame(0), false), (false, 0));
+        // BGRA order.
+        let bgra: Vec<u8> = (0..9).flat_map(|_| [0u8, 135, 10, 255]).collect();
+        assert_eq!(green_pixels(&bgra, true), (true, 9));
+    }
+
+    /// Two planes: the first (a smaller picture) scaled to the drawable, the second blended over
+    /// it by its alpha: clear where alpha is 0, its own colour where alpha is 1.
+    #[test]
+    fn a_second_plane_is_blended_over_the_first_by_its_alpha() {
+        use crate::backend::Submission;
+        let Ok(metal) = Metal::new() else { return };
+        let layer = metal.create_layer(4, 4);
+        let surface = metal.create_surface(layer.as_ptr()).unwrap();
+        let queue = metal.create_queue().unwrap();
+        let picture = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2)).unwrap();
+        metal.upload_texture(&picture, 0, 0, &[255, 0, 0, 255].repeat(4), 8, 16);
+        // The overlay: transparent on the left half, opaque blue on the right half.
+        let overlay = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+        let row: Vec<u8> = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 255, 255], [0, 0, 255, 255]].concat();
+        metal.upload_texture(&overlay, 0, 0, &row.repeat(4), 16, 64);
+        metal.present(&queue, &surface, &[&picture, &overlay]).unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        metal.submit(&queue, &Submission { waits: &[], dispatches: &[], signals: &[(&fence, 1)] }).unwrap();
+        assert!(metal.wait(&fence, 1, 5000));
+        let (w, h, bgra) = surface.read_last().unwrap();
+        assert_eq!((w, h), (4, 4));
+        for y in 0..4 {
+            let px = |x: usize| &bgra[(y * 4 + x) * 4..(y * 4 + x) * 4 + 4];
+            assert_eq!(px(0), [0, 0, 255, 255], "red picture at x 0, row {y}");
+            assert_eq!(px(3), [255, 0, 0, 255], "blue overlay at x 3, row {y}");
+        }
+    }
+
+    #[test]
+    fn blocking_present_times_out_when_acquisition_never_returns() {
+        let Ok(metal) = Metal::new() else { return };
+        let layer = metal.create_layer(4, 4);
+        let mut surface = metal.create_surface(layer.as_ptr()).unwrap();
+        let queue = metal.create_queue().unwrap();
+        let source = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+        // A connected acquisition worker that never produces a drawable. Disconnect after
+        // four seconds as a test watchdog, so removing the deadline fails rather than hangs.
+        let (requests, _requests_rx) = std::sync::mpsc::channel();
+        let (results, drawables) = std::sync::mpsc::channel();
+        surface.acquisition = requests;
+        surface.drawables = drawables;
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            drop(results);
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(metal.present(&queue, &surface, &[&source]).unwrap_err(), "timed out waiting for a drawable");
+        assert!(started.elapsed() >= std::time::Duration::from_secs(2));
+        assert_eq!(surface.frames(), 0);
     }
 }

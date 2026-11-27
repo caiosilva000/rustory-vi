@@ -7,17 +7,18 @@
 //! were made. A list segment that waits for a memory value another queue's list writes stays on
 //! the CPU side until the value is there (`hold.rs`; the GPU's own writes into title memory are
 //! visible to the CPU as they land, there is no copy); everything else goes to the GPU at once and
-//! is never waited for. Fence signals and waits that need no CPU decision are encoded on the GPU
-//! (`MTLSharedEvent`); behind held work they are held too, so that they stay in order.
+//! is never waited for. Fence signals that need no CPU decision are encoded on the GPU
+//! (`MTLSharedEvent`); behind held work they are held too, so that they stay in order. Fence
+//! waits stay on the CPU until the backend reports completion. A committed producer can be
+//! delayed or fail asynchronously; submission is not proof that an event will be signalled.
 
 use super::host::NativeHost;
-use super::list::{Binding, ComputePso, NativeHeap, NativeList};
+use super::list::{Binding, ComputePso, NativeList};
 use super::memory::PoolTable;
 use crate::hold::{Held, Item, ValueWait, World};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use victory_backend::backend::ComputeBackend;
 use victory_backend::resources::{Format, GraphicsBackend, PresentBackend};
 
 /// A wait for a memory value (`Wait32BitValueX`, `Wait64BitValueX`): the value at `address`
@@ -58,6 +59,10 @@ pub struct TitleList<B: GraphicsBackend> {
     pub topology: u32,
     /// The formats of the targets `OMSetRenderTargets` bound last.
     pub targets: TargetFormats,
+    /// Whether every target `OMSetRenderTargets` bound last has a host texture. When one has
+    /// none the binding is refused (a partial one would renumber the slots) and draws are
+    /// dropped until the title binds a set the host can make.
+    pub targets_ready: bool,
     /// The strides of the bound vertex buffers by slot, which a guessed pipeline is made from at
     /// its draw, and the title resources bound as targets (for the target trace).
     pub strides: Vec<u32>,
@@ -81,6 +86,7 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
             pipeline: 0,
             topology: 0,
             targets: TargetFormats::default(),
+            targets_ready: true,
             strides: Vec::new(),
             target_keys: Vec::new(),
         }
@@ -130,16 +136,6 @@ pub struct Stats {
     pub waited: u64,
     /// Title textures detiled (again) because their memory changed.
     pub detiles: u64,
-    /// Heaps realized conservatively (whole heap) at encode time.
-    pub realize_whole: u64,
-    /// Heaps realized from analyzed descriptor ranges at encode time.
-    pub realize_ranged: u64,
-    /// Pending textures realized because a fixed descriptor range named them.
-    pub realize_required: u64,
-    /// Pending textures realized only because a computed index forced the heap.
-    pub realize_conservative: u64,
-    /// Pending textures left for a later command because no analyzed range named them.
-    pub realize_deferred: u64,
     /// Textures whose layout the host cannot detile (counted once per content).
     pub undetilable: u64,
 }
@@ -186,6 +182,12 @@ pub struct Guessed<B: GraphicsBackend> {
     pub made: std::cell::RefCell<HashMap<String, Pipe<B>>>,
 }
 
+/// An operation that must keep its place between list submissions in the held FIFO.
+enum QueuedAction<B: PresentBackend> {
+    Signal(Rc<B::Queue>, Rc<B::Fence>, u64),
+    Present(Rc<B::Queue>, Rc<B::Surface>, Vec<Rc<B::Texture>>),
+}
+
 pub struct Title<B: PresentBackend> {
     pub host: NativeHost<B>,
     /// Host pipelines by title pipeline object, made at first use.
@@ -193,68 +195,89 @@ pub struct Title<B: PresentBackend> {
     /// Host pipelines of the console's pipelines (whose state names no target formats) by title
     /// pipeline object and the targets of the draw ([`super::console_state`]).
     pub console_pipes: HashMap<(usize, TargetFormats), Pipe<B>>,
+    /// Host pipelines of compute pipelines dispatched with thread counts (`DispatchX`), whose
+    /// shader is translated for that, by title pipeline object.
+    pub thread_pipes: HashMap<usize, Pipe<B>>,
     /// What the shader path did, and refused.
     pub shaders: super::shaders::ShaderStats,
+    /// How long a new pipeline may hold the frame while Metal compiles it (`glue::compile_wait`);
+    /// past it the pipeline is put off (`ShaderStats::put_off`).
+    pub compile_wait: std::time::Duration,
     pub(super) libraries: super::shaders::Libraries<B>,
     pub(super) textures: super::textures::Textures<B>,
+    /// GPU-written textures waiting to be copied back into title memory.
+    pub(super) back: super::textures::Back<B>,
     /// Sampled textures realized but not yet uploaded once.
     pub(super) unloaded: std::collections::HashSet<usize>,
-    /// Keys of textures currently in the fast per-submission probe set (`hot > 0`).
+    /// Submission sync serial advanced by `Title::sync_jobs_within`, used to expire `hot_keys`
+    /// after `HOT` submissions even when a round-robin probe budget cannot visit all of them.
+    pub(super) sync_serial: u64,
+    /// Keys of textures currently in the fast per-submission probe set (`hot_until > 0`).
     pub(super) hot_keys: Vec<usize>,
-    /// Round-robin cursor into `hot_keys` when more than `MAX_SYNC_HOT` textures are hot.
+    /// Round-robin cursor into `hot_keys` when the time budget ends before all are probed.
     pub(super) hot_cursor: usize,
+    /// Keys of textures whose last upload was blank, probed after `hot_keys` until written.
+    pub(super) blank_keys: Vec<usize>,
+    pub(super) blank_cursor: usize,
     /// Reusable scratch buffer for hot-texture probes (avoids per-submission allocations).
     pub(super) probe_buf: Vec<u8>,
     /// Where `Present` shows frames, if the app gave a layer.
-    pub(super) surface: Option<B::Surface>,
+    pub(super) surface: Option<Rc<B::Surface>>,
     /// Title textures no view has named yet.
     pub(super) pending: HashMap<usize, super::textures::TextureInfo>,
-    /// Host textures by canonical title-memory range and layout. Identical
-    /// aliases share one Metal texture; `Weak` lets the last user free it.
-    pub(super) backing: HashMap<
-        (usize, usize, u32, u32, u32, u32),
-        (
-            super::textures::TextureInfo,
-            std::rc::Weak<B::Texture>,
-        ),
-    >,
-    /// The last frame texture eviction ran: it is O(realized textures), so
-    /// once a frame rather than once a submission.
+    /// Textures placed in title memory (no resource object), by address: their key and pool.
+    pub(super) placed: HashMap<u64, (usize, usize)>,
+    /// Resource objects whose host texture a placed view names too: its address and key.
+    pub(super) shared: HashMap<usize, (u64, usize)>,
+    /// The last frame the texture budget ran (`Title::evict_textures`): it visits every texture,
+    /// so once a frame rather than at every submission.
     pub(super) last_evict: u64,
     queues: HashMap<usize, Rc<B::Queue>>,
     fences: HashMap<usize, Rc<B::Fence>>,
     held: Held<Rc<NativeList<B>>>,
-    /// Signals held behind work: the queue, fence and value, by the number the held item carries.
-    signals: HashMap<usize, (usize, usize, u64)>,
-    next_signal: usize,
+    /// Operations held behind work, indexed by the token in a FIFO Signal item.
+    actions: HashMap<usize, QueuedAction<B>>,
+    next_action: usize,
     /// The highest value each fence was told to reach, and when that changed (diagnostics).
     requested: HashMap<usize, (u64, std::time::Instant)>,
+    /// Unique wait tokens retain fence instances independently of title address reuse.
+    waiting: HashMap<usize, Rc<B::Fence>>,
     pub stats: Stats,
 }
 
 impl<B: PresentBackend> Title<B> {
     pub fn new(backend: B, memory: Arc<PoolTable>) -> Self {
+        let host = NativeHost::with_memory(backend, memory);
+        host.collect_written(std::env::var("VICTORY_TEXTURE_BACK").as_deref() == Ok("1"));
         Title {
-            host: NativeHost::with_memory(backend, memory),
+            host,
             pipelines: HashMap::new(),
             console_pipes: HashMap::new(),
+            thread_pipes: HashMap::new(),
             shaders: Default::default(),
+            compile_wait: std::time::Duration::MAX,
             libraries: Default::default(),
             textures: Default::default(),
-            backing: Default::default(),
-            last_evict: u64::MAX,
+            back: Default::default(),
             unloaded: std::collections::HashSet::new(),
+            sync_serial: 0,
             hot_keys: Vec::new(),
             hot_cursor: 0,
+            blank_keys: Vec::new(),
+            blank_cursor: 0,
             probe_buf: Vec::new(),
             surface: None,
             pending: HashMap::new(),
+            placed: HashMap::new(),
+            shared: HashMap::new(),
+            last_evict: u64::MAX,
             queues: HashMap::new(),
             fences: HashMap::new(),
             requested: HashMap::new(),
+            waiting: HashMap::new(),
             held: Held::new(),
-            signals: HashMap::new(),
-            next_signal: 0,
+            actions: HashMap::new(),
+            next_action: 0,
             stats: Stats::default(),
         }
     }
@@ -281,6 +304,7 @@ impl<B: PresentBackend> Title<B> {
     /// The title released fence `key`.
     pub fn forget_fence(&mut self, key: usize) {
         self.fences.remove(&key);
+        self.requested.remove(&key);
     }
 
     /// The title released queue `key`; held work stays held (the title does not do it).
@@ -290,19 +314,27 @@ impl<B: PresentBackend> Title<B> {
 
     /// Every title fence with a backend fence and the value it has completed: what the title's own
     /// copy of the value (read from memory) is raised to.
-    pub fn completed(&self) -> Vec<(usize, u64)> {
-        self.fences
+    pub fn completed(&mut self) -> Vec<(usize, u64)> {
+        let values = self
+            .fences
             .iter()
             .map(|(k, f)| (*k, self.host.backend.completed(f)))
-            .collect()
+            .collect();
+        // After the values are read: the work they cover is done, so what it wrote is in title
+        // memory before the title sees them.
+        self.copy_back();
+        values
     }
 
     /// Fence `key`'s completed value (made with `initial` if it has no backend fence yet).
     pub fn fence_value(&mut self, key: usize, initial: u64) -> u64 {
-        match self.fence(key, initial) {
+        let value = match self.fence(key, initial) {
             Ok(f) => self.host.backend.completed(&f).max(initial),
             Err(_) => initial,
-        }
+        };
+        // As in `completed`: read first, then copy back.
+        self.copy_back();
+        value
     }
 
     /// `ID3D12Fence::Signal`: the value is reached now; queues waiting for it go on.
@@ -322,18 +354,13 @@ impl<B: PresentBackend> Title<B> {
 
     /// `ExecuteCommandLists` on title queue `queue`: the lists' segments join what the queue holds
     /// and whatever may run goes to the GPU.
-    /// Whether work that last named `heap` may still be running. Descriptor
-    /// entries may only be repointed after it completes.
-    pub(super) fn heap_in_flight(&self, heap: &NativeHeap<B>) -> bool {
-        let queue = heap.last_queue.get();
-        let Some(q) = self.queues.get(&queue) else {
-            return false;
-        };
-        let (_, completed) = self.host.backend.queue_progress(&**q);
-        heap.last_serial.get() > completed
+    pub fn submit(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
+        self.sync_dirty();
+        self.submit_synced(queue, segments);
     }
 
-    pub fn submit(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {        self.sync_dirty();
+    /// [`Self::submit`] once the textures are in step with title memory ([`Self::sync_dirty`]).
+    pub fn submit_synced(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
         for (list, waits) in segments {
             self.stats.segments += 1;
             let waits: Vec<ValueWait> = waits.into_iter().map(Into::into).collect();
@@ -350,11 +377,10 @@ impl<B: PresentBackend> Title<B> {
             *r = (value, std::time::Instant::now());
         }
         if self.held.holds_work(queue) {
-            let n = self.next_signal;
-            self.next_signal += 1;
-            self.signals.insert(n, (queue, fence, value));
-            // Make the backend fence now: `initial` is its value until the signal runs.
-            let _ = self.fence(fence, initial);
+            let n = self.next_action;
+            self.next_action += 1;
+            let (Ok(q), Ok(f)) = (self.queue(queue), self.fence(fence, initial)) else { return };
+            self.actions.insert(n, QueuedAction::Signal(q, f, value));
             self.held.push(queue, Item::Signal(n, 0));
         } else {
             self.signal_gpu(queue, fence, initial, value);
@@ -371,15 +397,14 @@ impl<B: PresentBackend> Title<B> {
         }
     }
 
-    /// `ID3D12CommandQueue::Wait`: later work on the queue starts once the fence has the value.
+    /// Queue waits remain on the CPU until completion, including committed producers.
     pub fn wait_queue(&mut self, queue: usize, fence: usize, initial: u64, value: u64) {
-        if self.held.holds_work(queue) {
-            let _ = self.fence(fence, initial);
-            self.held.push(queue, Item::FenceWait(fence, value));
-        } else if let (Ok(q), Ok(f)) = (self.queue(queue), self.fence(fence, initial))
-            && let Err(e) = self.host.execute(&q, &[], &[(&*f, value)], &[])
-        {
-            tracing::warn!(error = %e, "a fence wait was not queued");
+        let Ok(f) = self.fence(fence, initial) else { return };
+        if self.held.holds_work(queue) || self.host.backend.completed(&f) < value {
+            let token = self.next_action;
+            self.next_action += 1;
+            self.waiting.insert(token, f);
+            self.held.push(queue, Item::FenceWait(token, value));
         }
         self.pump();
     }
@@ -392,78 +417,53 @@ impl<B: PresentBackend> Title<B> {
         let Title {
             host,
             queues,
-            fences,
+            waiting,
             held,
-            signals,
+            actions,
             stats,
-            textures,
-            pending,
-            backing,
-            unloaded,
+            back,
             ..
         } = self;
         let memory = host.memory();
         let read = |address: u64, bytes: u8| read_title(&memory, address, bytes);
         let fence = |f: usize| {
-            fences
+            waiting
                 .get(&f)
-                .map_or(u64::MAX, |fence| host.backend.completed(fence))
+                .map_or(0, |fence| host.backend.completed(fence))
         };
         let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>| {
             stats.pieces += 1;
             let Some(q) = queues.get(&queue).cloned() else {
                 return;
             };
-            let (submitted, _) = host.backend.queue_progress(&*q);
-            let ranged = std::env::var_os("VICTORY_RANGED_TEXTURES").is_some()
-                && std::env::var_os("VICTORY_CONSERVATIVE_TEXTURES").is_none();
-            let heaps = match super::textures::realize_pending(
-                host,
-                pending,
-                textures,
-                backing,
-                unloaded,
-                stats,
-                queue,
-                submitted,
-                ranged,
-                &lists,
-            ) {
-                Ok(heaps) => heaps,
-                Err(e) => {
-                    stats.refused += 1;
-                    tracing::error!(
-                        error = %e,
-                        "refusing a piece: a texture could not be realized; no placeholder rendering"
-                    );
-                    if std::env::var_os("VICTORY_ALLOW_PLACEHOLDERS").is_none() {
-                        tracing::error!("stopping the diagnostic run on the failed realization");
-                        std::process::exit(4);
-                    }
-                    Vec::new()
-                }
-            };
             let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
-            if let Err(e) = host.execute(&q, &refs, &[], &[]) {
+            let ours = back.next(host, queue);
+            let signals: Vec<(&B::Fence, u64)> = ours.iter().map(|(f, v)| (&**f, *v)).collect();
+            if let Err(e) = host.execute(&q, &refs, &[], &signals) {
                 stats.refused += 1;
                 tracing::warn!(error = %e, "a piece of title work was refused");
             }
-            // The command buffer that uses these heaps now has its real serial;
-            // entries may be repointed once it completes.
-            let (now, _) = host.backend.queue_progress(&*q);
-            for heap in heaps {
-                heap.last_serial.set(now);
-            }
+            back.submitted(host, ours);
         };
         let mut signal = |n: usize, _: u64| {
-            let Some((queue, fence, value)) = signals.remove(&n) else {
-                return;
-            };
-            if let (Some(q), Some(f)) = (queues.get(&queue), fences.get(&fence))
-                && let Err(e) = host.execute(q, &[], &[], &[(&**f, value)])
-            {
-                tracing::warn!(error = %e, "a held fence signal was not queued");
+            match actions.get(&n) {
+                Some(QueuedAction::Signal(q, f, value)) => {
+                    if let Err(e) = host.execute(q, &[], &[], &[(&**f, *value)]) {
+                        tracing::warn!(error = %e, "a held fence signal was not queued");
+                    }
+                }
+                Some(QueuedAction::Present(queue, surface, planes)) => {
+                    let planes: Vec<&B::Texture> = planes.iter().map(|t| &**t).collect();
+                    match host.backend.try_present(queue, surface, &planes) {
+                        Ok(false) => return false,
+                        Ok(true) => {}
+                        Err(e) => tracing::warn!(error = %e, "a held present was not queued"),
+                    }
+                }
+                None => {}
             }
+            actions.remove(&n);
+            true
         };
         let done = held.pump(&mut World {
             read: &read,
@@ -472,6 +472,14 @@ impl<B: PresentBackend> Title<B> {
             signal: &mut signal,
         });
         stats.waited += done.waited.len() as u64;
+        for token in done.retired_waits {
+            waiting.remove(&token);
+        }
+    }
+
+    /// The backend queue of each title queue made so far.
+    pub fn backend_queues(&self) -> impl Iterator<Item = (usize, &B::Queue)> {
+        self.queues.iter().map(|(k, q)| (*k, &**q))
     }
 
     /// Queues whose head has been held longer than `limit`: a line each, with the waits that do
@@ -510,207 +518,165 @@ impl<B: PresentBackend> Title<B> {
                     .collect();
                 format!("queue {q:#x}: {items} held, head for {since:.1?}, waits {waits:?}")
             }));
-        for (&id, queue) in &self.queues {
-            let (submitted, completed) = self.host.backend.queue_progress(&**queue);
-            if submitted <= completed {
-                continue;
-            }
-            static LAG: std::sync::Mutex<
-                Option<HashMap<usize, (u64, std::time::Instant)>>,
-            > = std::sync::Mutex::new(None);
-            let mut lag = LAG.lock().unwrap_or_else(|e| e.into_inner());
-            let lag = lag.get_or_insert_default();
-            let since = lag.entry(id).or_insert((submitted, std::time::Instant::now()));
-            if submitted > since.0 {
-                since.0 = submitted;
-            }
-            if since.1.elapsed() >= limit {
-                out.push(format!(
-                    "metal queue {id:#x}: {submitted} submitted, {completed} completed for {:.1?}",
-                    since.1.elapsed()
-                ));
-            }
-        }
         out
     }
 
     /// Gives the host the app's drawable layer (`CAMetalLayer` on Metal, by address): frames the
     /// title presents are shown there from now on.
     pub fn set_surface(&mut self, layer: *mut std::ffi::c_void) -> Result<(), String> {
-        self.surface = Some(self.host.backend.create_surface(layer)?);
+        self.surface = Some(Rc::new(self.host.backend.create_surface(layer)?));
         Ok(())
     }
 
-    /// `PresentX`: title texture `key` shown over the surface, after the work queue `queue` has
-    /// been given. shortcut: not behind work the queue still holds back (the frame is shown as
-    /// far as it ran); `Ok(false)` when there is no surface or the title has no such texture.
-    pub fn present(&mut self, queue: usize, key: usize) -> Result<bool, String> {
-        self.pump();
-        if std::env::var_os("VICTORY_TRACE_TEXTURE_MEMORY").is_some() {
-            let frame = crate::frame::current();
-            if frame.is_multiple_of(64) {
-                let (n, bytes, linear_n, linear_bytes) = self.resident();
-                let allocated = self.allocated();
-                let key_bytes = self.key_bytes();
-                let (pools, pool_bytes, mappings, mapped_bytes) = self.host.pool_stats();
-                #[cfg(target_os = "macos")]
-                let (footprint, swap) = (
-                    victory_platform::mem::footprint(),
-                    victory_platform::mem::swap_used(),
-                );
-                #[cfg(not(target_os = "macos"))]
-                let (footprint, swap) = (0usize, 0usize);
-                let usage = self.host.backend.memory_usage();
-                tracing::info!(
-                    frame,
-                    textures = n,
-                    bytes,
-                    allocated,
-                    key_bytes,
-                    aliased = key_bytes.saturating_sub(bytes),
-                    linear_n,
-                    linear_bytes,
-                    unreferenced = self.unreferenced(),
-                    unset_roots = self.host.unset_roots(),
-                    no_targets = self.host.no_targets(),
-                    passes = self.host.passes(),
-                    realize_whole = self.stats.realize_whole,
-                    realize_ranged = self.stats.realize_ranged,
-                    realize_required = self.stats.realize_required,
-                    realize_conservative = self.stats.realize_conservative,
-                    realize_deferred = self.stats.realize_deferred,
-                    "host textures resident"
-                );
-                tracing::info!(
-                    frame,
-                    pools,
-                    pool_bytes,
-                    guest_resident = self.host.guest_resident(),
-                    mappings,
-                    mapped_bytes,
-                    descriptor_heaps = self.host.descriptor_heap_bytes(),
-                    footprint,
-                    swap,
-                    metal_allocated = usage.allocated,
-                    metal_title_buffers = usage.title_buffers,
-                    metal_host = usage.allocated.saturating_sub(usage.title_buffers),
-                    metal_textures = allocated as u64,
-                    metal_other = usage
-                        .allocated
-                        .saturating_sub(usage.title_buffers)
-                        .saturating_sub(allocated as u64),
-                    metal_recommended = usage.recommended,
-                    metal_headroom = usage.recommended.saturating_sub(usage.allocated),
-                    "host memory"
-                );
-                for (id, len, resident) in self.host.pool_residency().into_iter().take(4) {
-                    tracing::info!(
-                        frame,
-                        pool = format_args!("{id:#x}"),
-                        len,
-                        resident,
-                        "guest pool residency"
-                    );
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    let vm = victory_platform::mem::vm_stats();
-                    tracing::info!(
-                        frame,
-                        virtual_size = vm.virtual_size,
-                        resident_size = vm.resident_size,
-                        resident_peak = vm.resident_peak,
-                        device = vm.device,
-                        internal = vm.internal,
-                        external = vm.external,
-                        compressed = vm.compressed,
-                        phys_footprint = vm.phys_footprint,
-                        graphics = vm.graphics,
-                        graphics_compressed = vm.graphics_compressed,
-                        swapins = vm.swapins,
-                        "process memory"
-                    );
-                    let sys = victory_platform::mem::system_vm();
-                    let now = std::time::Instant::now();
-                    let (pageins_per_s, pageouts_per_s) = {
-                        static LAST: std::sync::Mutex<
-                            Option<(std::time::Instant, u64, u64)>,
-                        > = std::sync::Mutex::new(None);
-                        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-                        let rates = last
-                            .map(|(at, ins, outs)| {
-                                let secs = now.duration_since(at).as_secs_f64().max(0.001);
-                                (
-                                    (sys.pageins.saturating_sub(ins)) as f64 / secs,
-                                    (sys.pageouts.saturating_sub(outs)) as f64 / secs,
-                                )
-                            })
-                            .unwrap_or((0.0, 0.0));
-                        *last = Some((now, sys.pageins, sys.pageouts));
-                        rates
-                    };
-                    tracing::info!(
-                        frame,
-                        compressor_pages = sys.compressor_pages,
-                        compressor_bytes = sys.compressor_bytes,
-                        pageins = sys.pageins,
-                        pageouts = sys.pageouts,
-                        pageins_per_s = pageins_per_s,
-                        pageouts_per_s = pageouts_per_s,
-                        swap_used = sys.swap_used,
-                        "system memory"
-                    );
-                }
-                let (kinds, top) = self.breakdown();
-                for age in [60u64, 600] {
-                    let (heaps, entries, keys) = self.host.stale_heaps(age);
-                    let bytes = self.stale_bytes(&keys);
-                    tracing::info!(
-                        frame,
-                        age,
-                        heaps,
-                        entries,
-                        keys = keys.len(),
-                        bytes,
-                        "idle descriptor heaps"
-                    );
-                }
-                for (kind, keys, kind_bytes) in kinds {
-                    tracing::info!(frame, kind, keys, bytes = kind_bytes, "host textures by kind");
-                }
-                if frame.is_multiple_of(512) {
-                    let (groups, extra_keys, extra_bytes, overlap_bytes) =
-                        self.alias_opportunities();
-                    tracing::info!(
-                        frame,
-                        groups,
-                        extra_keys,
-                        extra_bytes,
-                        overlap_bytes,
-                        "host texture alias opportunities"
-                    );
-                    for (i, t) in top.iter().enumerate() {
-                        tracing::info!(frame, rank = i, texture = t.as_str(), "largest host textures");
-                    }
-                }
+    /// `VICTORY_TRACE_TEXTURE_MEMORY`: every 64th frame, where the memory the host holds is: host
+    /// textures against the title memory they stand for, the guest pools and what of them is
+    /// resident, the descriptor heaps, the device's allocation against its recommended working set,
+    /// and the process and the system (compressor, paging, swap), to tell the title's own pages from
+    /// the host's duplicates and from what the rest of the machine does about them.
+    pub(super) fn report_memory(&self) {
+        let frame = crate::frame::current();
+        let (textures, bytes, linear_textures, linear_bytes) = self.resident();
+        let allocated = self.allocated();
+        let key_bytes = self.key_bytes();
+        let (evictable, evictable_bytes) = self.unreferenced();
+        let (pools, pool_bytes, mappings, mapped_bytes) = self.host.pool_stats();
+        #[cfg(target_os = "macos")]
+        let (footprint, swap) = (victory_platform::mem::footprint(), victory_platform::mem::swap_used());
+        #[cfg(not(target_os = "macos"))]
+        let (footprint, swap) = (0usize, 0usize);
+        let usage = self.host.backend.memory_usage();
+        tracing::info!(
+            frame,
+            textures,
+            bytes,
+            allocated,
+            key_bytes,
+            aliased = key_bytes.saturating_sub(bytes),
+            linear_textures,
+            linear_bytes,
+            evictable,
+            evictable_bytes,
+            cleared = self.host.cleared(),
+            unset_roots = self.host.unset_roots(),
+            no_targets = self.host.no_targets(),
+            unmapped = self.host.unmapped(),
+            failed = self.host.failed(),
+            passes = self.host.passes(),
+            "host textures resident"
+        );
+        tracing::info!(
+            frame,
+            pools,
+            pool_bytes,
+            guest_resident = self.host.guest_resident(),
+            mappings,
+            mapped_bytes,
+            descriptor_heaps = self.host.descriptor_heap_bytes(),
+            footprint,
+            swap,
+            metal_allocated = usage.allocated,
+            metal_title_buffers = usage.title_buffers,
+            metal_host = usage.allocated.saturating_sub(usage.title_buffers),
+            metal_textures = allocated as u64,
+            metal_other = usage
+                .allocated
+                .saturating_sub(usage.title_buffers)
+                .saturating_sub(allocated as u64),
+            metal_recommended = usage.recommended,
+            metal_headroom = usage.recommended.saturating_sub(usage.allocated),
+            "host memory"
+        );
+        for (id, len, resident) in self.host.pool_residency().into_iter().take(4) {
+            tracing::info!(frame, pool = format_args!("{id:#x}"), len, resident, "guest pool residency");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let vm = victory_platform::mem::vm_stats();
+            tracing::info!(
+                frame,
+                virtual_size = vm.virtual_size,
+                resident_size = vm.resident_size,
+                resident_peak = vm.resident_peak,
+                device = vm.device,
+                internal = vm.internal,
+                external = vm.external,
+                compressed = vm.compressed,
+                phys_footprint = vm.phys_footprint,
+                graphics = vm.graphics,
+                graphics_compressed = vm.graphics_compressed,
+                swapins = vm.swapins,
+                "process memory"
+            );
+            let sys = victory_platform::mem::system_vm();
+            // Page-ins and page-outs a second since the last report.
+            static LAST: std::sync::Mutex<Option<(std::time::Instant, u64, u64)>> = std::sync::Mutex::new(None);
+            let now = std::time::Instant::now();
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            let (pageins_per_s, pageouts_per_s) = last
+                .map(|(at, ins, outs)| {
+                    let secs = now.duration_since(at).as_secs_f64().max(0.001);
+                    (
+                        sys.pageins.saturating_sub(ins) as f64 / secs,
+                        sys.pageouts.saturating_sub(outs) as f64 / secs,
+                    )
+                })
+                .unwrap_or((0.0, 0.0));
+            *last = Some((now, sys.pageins, sys.pageouts));
+            tracing::info!(
+                frame,
+                compressor_pages = sys.compressor_pages,
+                compressor_bytes = sys.compressor_bytes,
+                pageins = sys.pageins,
+                pageouts = sys.pageouts,
+                pageins_per_s,
+                pageouts_per_s,
+                swap_used = sys.swap_used,
+                "system memory"
+            );
+        }
+        let (kinds, top) = self.breakdown();
+        for (kind, keys, kind_bytes) in kinds {
+            tracing::info!(frame, kind, keys, bytes = kind_bytes, "host textures by kind");
+        }
+        if frame.is_multiple_of(512) {
+            let (groups, extra_keys, extra_bytes, overlap_bytes) = self.alias_opportunities();
+            tracing::info!(frame, groups, extra_keys, extra_bytes, overlap_bytes, "host texture alias opportunities");
+            for (rank, texture) in top.iter().enumerate() {
+                tracing::info!(frame, rank, texture = texture.as_str(), "largest host textures");
             }
+        }
+    }
+
+    /// `PresentX`: show title textures `keys` after all earlier work on `queue`, including held
+    /// work: the first under the others, each later one blended over by its alpha.
+    /// `Ok(true)` means accepted (possibly deferred); deferred errors are logged by pump.
+    /// `Ok(false)` when there is no surface or the title has none of these textures.
+    pub fn present(&mut self, queue: usize, keys: &[usize]) -> Result<bool, String> {
+        self.pump();
+        if env_set!("VICTORY_TRACE_TEXTURE_MEMORY") && crate::frame::current().is_multiple_of(64) {
+            self.report_memory();
         }
         if self.surface.is_none() {
             return Ok(false);
         }
-        let Some(tex) = self.texture_of(key) else {
+        let tex: Vec<_> = keys.iter().filter_map(|&k| self.texture_of(k)).collect();
+        if tex.is_empty() {
             return Ok(false);
-        };
+        }
         let q = self.queue(queue)?;
         if let Some(surface) = &self.surface {
-            self.host.backend.present(&q, surface, &tex)?;
+            let n = self.next_action;
+            self.next_action += 1;
+            self.actions.insert(n, QueuedAction::Present(q, surface.clone(), tex));
+            self.held.push(queue, Item::Signal(n, 0));
         }
+        self.pump();
         Ok(true)
     }
 
     /// The surface presented to (to read the frame counter, say).
     pub fn surface(&self) -> Option<&B::Surface> {
-        self.surface.as_ref()
+        self.surface.as_deref()
     }
 
     /// Whether any queue holds work (a timer should test it again soon).
@@ -734,4 +700,75 @@ fn read_title(memory: &PoolTable, address: u64, bytes: u8) -> Option<u64> {
     };
     let mut v = [0u8; 8];
     crate::native::safe_read(at, &mut v[..n]).then(|| u64::from_le_bytes(v))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod scheduling_tests {
+    use super::*;
+    use victory_backend::backend::ComputeBackend;
+    use victory_metal::metal::Metal;
+
+    #[test]
+    fn signalling_a_fence_releases_all_its_queued_wait_tokens() {
+        let Ok(metal) = Metal::new() else {
+            eprintln!("skipping fence test: no Metal device");
+            return;
+        };
+        let mut title = Title::new(metal, Arc::new(PoolTable::default()));
+        for _ in 0..1024 {
+            title.wait_queue(1, 10, 0, 1);
+        }
+        title.wait_queue(2, 20, 0, 1);
+        title.pump();
+        title.pump();
+        assert_eq!(title.waiting.len(), 1025);
+
+        title.signal_cpu(10, 0, 1);
+        assert!(!title.held.holds_work(1));
+        assert!(title.held.holds_work(2));
+        assert_eq!(title.waiting.len(), 1);
+        title.signal_cpu(20, 0, 1);
+        assert!(title.waiting.is_empty());
+    }
+
+    #[test]
+    fn a_wait_retains_its_fence_across_release_and_address_reuse() {
+        let Ok(metal) = Metal::new() else { return };
+        let mut title = Title::new(metal, Arc::new(PoolTable::default()));
+        title.ensure_queue(1).unwrap();
+        let old = title.fence(10, 0).unwrap();
+        let weak = Rc::downgrade(&old);
+        title.wait_queue(1, 10, 0, 5);
+        title.forget_fence(10);
+        drop(old);
+        assert!(weak.upgrade().is_some(), "queued wait owns the backend fence");
+        title.signal_cpu(10, 0, 5); // A new fence at the same title address.
+        assert!(title.held.holds_work(1), "the replacement must not satisfy the old wait");
+        title.host.backend.signal(&weak.upgrade().unwrap(), 5);
+        title.pump();
+        assert!(!title.held.holds_work(1));
+        assert!(weak.upgrade().is_none(), "completed waits release their retained fences");
+    }
+
+    #[test]
+    fn a_committed_producer_does_not_put_an_unsatisfied_wait_on_metal() {
+        let Ok(metal) = Metal::new() else { return };
+        let mut title = Title::new(metal, Arc::new(PoolTable::default()));
+        let producer = title.queue(1).unwrap();
+        title.ensure_queue(2).unwrap();
+        let gate = title.fence(10, 0).unwrap();
+        // Deliberately stall a backend producer. A title wait must stay CPU-side even after
+        // its signal commits; the same rule applies if this producer subsequently fails.
+        title.host.execute(&producer, &[], &[(&*gate, 1)], &[]).unwrap();
+        title.signal_queue(1, 20, 0, 7);
+        title.wait_queue(2, 20, 0, 7);
+        assert!(title.held.holds_work(2));
+        title.host.backend.signal(&gate, 1);
+        let start = std::time::Instant::now();
+        while title.held.holds_work(2) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(3));
+            title.pump();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
 }

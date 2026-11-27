@@ -35,6 +35,12 @@ fn tables() -> MutexGuard<'static, Vec<Table>> {
     TABLES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Holds the tables' lock, as a thread in the middle of a lookup does (for the dump's test).
+#[cfg(test)]
+pub(crate) fn hold_tables() -> impl Sized {
+    tables()
+}
+
 /// Registers a mapped image: `pdata` is its exception directory (RVA and
 /// size in bytes).
 pub fn add_image(base: usize, len: usize, pdata: Option<(u32, u32)>) {
@@ -97,7 +103,9 @@ pub fn lookup(pc: usize) -> Option<(usize, *const RuntimeFunction)> {
         if !in_range || t.count == 0 {
             continue;
         }
-        let rva = (pc - t.base) as u32;
+        let Ok(rva) = u32::try_from(pc - t.base) else {
+            continue;
+        };
         let (mut lo, mut hi) = (0, t.count);
         while lo < hi {
             let mid = (lo + hi) / 2;
@@ -407,17 +415,17 @@ unsafe fn epilogue(pc: usize, ctx: &mut Context, bounds: Bounds) -> Option<bool>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A fake image: one function `push rbx; sub rsp, 0x20; ...; add rsp,
     /// 0x20; pop rbx; ret` and its unwind info, laid out as the linker does.
-    struct Fake {
+    pub(crate) struct Fake {
         mem: Vec<u8>,
     }
 
     impl Fake {
-        fn new() -> Fake {
+        pub(crate) fn new() -> Fake {
             let mut mem = vec![0u8; 0x1000];
             let code = [
                 0x53, // 0x100 push rbx
@@ -441,7 +449,7 @@ mod tests {
             Fake { mem }
         }
 
-        fn base(&self) -> usize {
+        pub(crate) fn base(&self) -> usize {
             self.mem.as_ptr() as usize
         }
     }
@@ -494,5 +502,24 @@ mod tests {
         assert_eq!(image_base_of(fake.base() + 0x10D), Some(fake.base()));
         remove_image(fake.base());
         assert!(lookup(fake.base() + 0x105).is_none());
+    }
+
+    #[test]
+    fn dynamic_lookup_rejects_pc_four_gib_above_function() {
+        let entry = RuntimeFunction {
+            begin: 0x100,
+            end: 0x110,
+            unwind: 0x200,
+        };
+        let entry_ptr = &raw const entry;
+        let base = 0x1000_0000_0000;
+        let pc = base + 0x105;
+        add_function_table(entry_ptr as usize, 1, base);
+        let inside = lookup(pc);
+        let four_gib_above = lookup(pc + (1usize << 32));
+        assert!(delete_function_table(entry_ptr as usize));
+
+        assert_eq!(inside, Some((base, entry_ptr)));
+        assert_eq!(four_gib_above, None);
     }
 }

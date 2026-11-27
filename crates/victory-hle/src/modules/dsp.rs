@@ -9,16 +9,32 @@
 //! the title checks it one block later and treats a late command as an
 //! overrun. Commands complete when submitted here.
 //!
-//! The transforms themselves are not computed: the hardware takes impulse
-//! responses already in its own partitioned frequency-domain layout, which
-//! is not known. Outputs are silence, so reverb returns are dry.
-// shortcut: no convolution or block transform; outputs are zeros. Needs the
-// coprocessor's impulse response and spectrum layouts to do better.
+//! The transforms themselves are not computed from the title's own impulse
+//! response: the hardware takes it already in its own partitioned
+//! frequency-domain layout, which is not known, so `StreamDesc::ir` is not
+//! read. With `VICTORY_GUESS_DSP=1`, a convolution stream instead gets a
+//! short synthetic decaying-noise tail (see `synthetic_ir`), carried across
+//! blocks so it does not reset at every block boundary; this is a CPU
+//! fallback approximation of reverb coloration, not the title's actual
+//! effect, and without the variable set the output is silence as before.
+//! Other block transforms stay silent either way: their shape is unknown.
+//!
+//! With `VICTORY_DUMP_DSP=<dir>` set at activation, each stream's own
+//! impulse response is captured to `<dir>/stream<n>_ir.f32` and every
+//! command's gains, input block and output block are appended to
+//! `<dir>/stream<n>_blocks.f32` / `_out.f32`, so the guessed convolution can
+//! be checked against what the title actually sends and hears.
+// shortcut: convolution streams get one fixed synthetic decay instead of the
+// title's impulse response, behind VICTORY_GUESS_DSP=1 since it is unverified
+// against a real run; other transform kinds stay silent regardless. Upgrade
+// once the hardware's partitioned IR layout is documented.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -26,6 +42,11 @@ use crate::{HleModule, hle_export};
 
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+
+/// Cap on how many floats a `VICTORY_DUMP_DSP` capture of `StreamDesc::ir`
+/// reads, so a bogus `ir_floats` cannot make the diagnostic allocate
+/// gigabytes; a larger count is logged as truncated.
+const DUMP_IR_MAX: usize = 0x100_0000;
 
 const CONVOLUTION: u32 = 1;
 /// Option bits that need a stereo stream, and one convolution refuses.
@@ -61,7 +82,134 @@ pub struct Stream {
     dsp: *mut Dsp,
     frames: u32,
     channels: u32,
+    kind: u32,
+    ir: Vec<f32>,
+    /// The last `ir.len() - 1` frames of input, interleaved, carried into the
+    /// next block so the synthetic tail does not restart at every boundary.
+    history: Vec<f32>,
+    /// Reused across `XDspSubmitCommand` calls to merge `history` and the
+    /// title's input without allocating on the audio path each block.
+    scratch: Vec<f32>,
+    /// Capture directory and stream number when `VICTORY_DUMP_DSP` is set.
+    dump: Option<(PathBuf, u32)>,
     status: Box<Status>,
+}
+
+/// Streams activated so far under `VICTORY_DUMP_DSP`, numbering capture
+/// files.
+static DUMP_ID: AtomicU32 = AtomicU32::new(0);
+
+fn dump_dir() -> Option<PathBuf> {
+    std::env::var_os("VICTORY_DUMP_DSP").map(PathBuf::from)
+}
+
+fn append_f32(path: &std::path::Path, floats: &[f32]) {
+    use std::io::Write as _;
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    else {
+        tracing::warn!(?path, "audio DSP dump write failed");
+        return;
+    };
+    let mut bytes = Vec::with_capacity(floats.len() * 4);
+    bytes.extend(floats.iter().flat_map(|s| s.to_le_bytes()));
+    let _ = file.write_all(&bytes);
+}
+
+/// Writes a convolution stream's own impulse response — the title's bytes,
+/// not the synthetic tail — to `<dir>/stream<n>_ir.f32`, to help settle
+/// the hardware's partitioned IR layout (see `trace_ir`). Off by default;
+/// reads are bounded by `ir_floats` and `DUMP_IR_MAX`.
+fn dump_ir(dir: &std::path::Path, n: u32, desc: &StreamDesc) {
+    let (kind, ir_floats) = (desc.kind, desc.ir_floats as usize);
+    if kind != CONVOLUTION || desc.ir.is_null() {
+        tracing::info!(n, kind, "audio DSP stream has no IR to dump");
+        return;
+    }
+    let len = ir_floats.min(DUMP_IR_MAX);
+    if len < ir_floats {
+        tracing::warn!(ir_floats, dumped = len, "IR dump truncated");
+    }
+    // SAFETY: `len` is bounded by the title's own `ir_floats` count.
+    let ir = unsafe { std::slice::from_raw_parts(desc.ir, len) };
+    append_f32(&dir.join(format!("stream{n}_ir.f32")), ir);
+    tracing::info!(
+        n,
+        ir_floats,
+        "dumped audio DSP stream's own impulse response"
+    );
+}
+
+/// Appends one command's gains and input block to
+/// `<dir>/stream<n>_blocks.f32`, so a capture shows what the title fed the
+/// DSP in block order.
+fn dump_block(dir: &std::path::Path, n: u32, gains: [f32; 2], input: &[f32]) {
+    let mut block = Vec::with_capacity(2 + input.len());
+    block.extend_from_slice(&gains);
+    block.extend_from_slice(input);
+    append_f32(&dir.join(format!("stream{n}_blocks.f32")), &block);
+}
+
+/// Appends one command's output block to `<dir>/stream<n>_out.f32`, after
+/// the stream has filled it, so a capture shows either the silence or the
+/// `VICTORY_GUESS_DSP` result the title actually heard.
+fn dump_output(dir: &std::path::Path, n: u32, output: &[f32]) {
+    append_f32(&dir.join(format!("stream{n}_out.f32")), output);
+}
+
+/// Taps of the synthetic reverb tail: a fixed decaying-noise burst,
+/// deterministic so the same stream always gets the same tail. About 100 ms
+/// at 48 kHz: an early-reflection-length coloration, well short of a real
+/// room's decay, but as far as a per-sample scalar convolution goes without
+/// ballooning into an FFT-based engine.
+const TAPS: usize = 4800;
+
+fn synthetic_ir(len: usize) -> Vec<f32> {
+    let mut seed = 0x9E37_79B9_u32;
+    (0..len)
+        .map(|k| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let noise = (seed as f32 / u32::MAX as f32) * 2.0 - 1.0;
+            let decay = (-(k as f32) / (len as f32 / 5.0)).exp();
+            noise * decay
+        })
+        .collect()
+}
+
+/// Convolves one interleaved block against `ir` per channel, scaled by that
+/// channel's gain (a guess: as likely to be `[dry, wet]`, in which case a
+/// mono stream's second gain is never read). `merged` is `hist_frames`
+/// frames of history (zero for the first block of a stream) followed by
+/// the current block's `frames` frames, so the tail is continuous across
+/// block boundaries rather than truncated at each one; `out` holds only
+/// the current block's `frames` frames.
+fn convolve_merged(
+    merged: &[f32],
+    hist_frames: usize,
+    channels: usize,
+    ir: &[f32],
+    gains: [f32; 2],
+    out: &mut [f32],
+) {
+    let frames = out.len() / channels;
+    for c in 0..channels {
+        let gain = gains[c];
+        for n in 0..frames {
+            let base = hist_frames + n;
+            let mut acc = 0.0f32;
+            for (k, &h) in ir.iter().enumerate() {
+                if k > base {
+                    break;
+                }
+                acc += merged[(base - k) * channels + c] * h;
+            }
+            out[n * channels + c] = acc * gain;
+        }
+    }
 }
 
 /// One block of work.
@@ -118,6 +266,32 @@ pub extern "system" fn XDspDisconnect(dsp: *mut Dsp) -> HRESULT {
     S_OK
 }
 
+/// Whether the synthetic convolution tail (module docs) is turned on; off by
+/// default since it is unverified against a real run, leaving the title's
+/// reverb silent as before. Checked fresh each call, not cached, so tests
+/// can toggle it.
+fn guess_dsp() -> bool {
+    std::env::var_os("VICTORY_GUESS_DSP").is_some()
+}
+
+/// Logs the leading floats of a convolution stream's own impulse response at
+/// activation, to help settle what format `StreamDesc::ir` is actually in
+/// (see native-host.md). Off by default; reads at most 8 floats, bounded by
+/// `ir_floats`.
+fn trace_ir(desc: &StreamDesc) {
+    if desc.kind != CONVOLUTION
+        || desc.ir.is_null()
+        || std::env::var_os("VICTORY_TRACE_DSP").is_none()
+    {
+        return;
+    }
+    let ir_floats = desc.ir_floats;
+    let len = (ir_floats as usize).min(8);
+    // SAFETY: `len` is bounded by the title's own `ir_floats` count.
+    let head = unsafe { std::slice::from_raw_parts(desc.ir, len) };
+    tracing::info!(ir_floats, ?head, "audio DSP stream's own impulse response");
+}
+
 fn valid(desc: &StreamDesc) -> bool {
     let (kind, options, frames, channels) = (desc.kind, desc.options, desc.frames, desc.channels);
     let shape = if kind == CONVOLUTION {
@@ -155,6 +329,18 @@ pub extern "system" fn XDspActivate(
         channels,
         "audio DSP stream activated"
     );
+    trace_ir(desc);
+    let dump = dump_dir().map(|dir| {
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let n = DUMP_ID.fetch_add(1, Ordering::Relaxed);
+            dump_ir(&dir, n, desc);
+            Some((dir, n))
+        } else {
+            tracing::warn!(?dir, "audio DSP dump directory unusable");
+            None
+        }
+    });
+    let dump = dump.flatten();
     {
         // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
         let dsp = unsafe { &*dsp };
@@ -164,10 +350,21 @@ pub extern "system" fn XDspActivate(
         }
         *active += 1;
     }
+    let ir = if kind == CONVOLUTION {
+        synthetic_ir(TAPS)
+    } else {
+        Vec::new()
+    };
+    let history = vec![0.0; ir.len().saturating_sub(1) * channels as usize];
     let new = Box::new(Stream {
         dsp,
         frames: desc.frames,
         channels: desc.channels,
+        kind,
+        ir,
+        history,
+        scratch: Vec::new(),
+        dump,
         status: Box::new(Status {
             submitted: 0,
             completed: 0,
@@ -195,7 +392,9 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     S_OK
 }
 
-/// Completes the command at once: its output block is silence.
+/// Completes the command at once: a convolution stream with an input gets
+/// the synthetic reverb tail (see module docs); everything else stays
+/// silence.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -206,10 +405,51 @@ pub extern "system" fn XDspSubmitCommand(
     }
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
+    let samples = (stream.frames * stream.channels) as usize;
+    if let Some((dir, n)) = &stream.dump {
+        let input = if command.input.is_null() {
+            &[][..]
+        } else {
+            // SAFETY: the title's input buffer holds one block of the stream.
+            unsafe { std::slice::from_raw_parts(command.input, samples) }
+        };
+        dump_block(dir, *n, command.gains, input);
+    }
     if !command.output.is_null() {
-        let samples = (stream.frames * stream.channels) as usize;
-        // SAFETY: the title's output buffer holds one block of the stream.
-        unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+        if guess_dsp() && stream.kind == CONVOLUTION && !command.input.is_null() {
+            let hist_frames = stream.history.len() / stream.channels as usize;
+            stream.scratch.clear();
+            stream.scratch.extend_from_slice(&stream.history);
+            // SAFETY: the title's input buffer holds one block of the
+            // stream. This borrow ends with `extend_from_slice`, before
+            // `out` below, in case the two pointers alias.
+            stream
+                .scratch
+                .extend_from_slice(unsafe { std::slice::from_raw_parts(command.input, samples) });
+            // SAFETY: the title's output buffer holds one block of the stream.
+            let out = unsafe { std::slice::from_raw_parts_mut(command.output, samples) };
+            convolve_merged(
+                &stream.scratch,
+                hist_frames,
+                stream.channels as usize,
+                &stream.ir,
+                command.gains,
+                out,
+            );
+            let keep = stream.history.len();
+            let tail_start = stream.scratch.len() - keep;
+            stream
+                .history
+                .copy_from_slice(&stream.scratch[tail_start..]);
+        } else {
+            // SAFETY: the title's output buffer holds one block of the stream.
+            unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+        }
+    }
+    if let (Some((dir, n)), false) = (&stream.dump, command.output.is_null()) {
+        // SAFETY: the title's output buffer, just filled above.
+        let out = unsafe { std::slice::from_raw_parts(command.output, samples) };
+        dump_output(dir, *n, out);
     }
     let status = &mut *stream.status;
     let next = status.submitted.wrapping_add(1);
@@ -246,6 +486,8 @@ mod tests {
 
     #[test]
     fn convolution_stream_as_the_title_drives_it() {
+        // SAFETY: no other test reads VICTORY_GUESS_DSP.
+        unsafe { std::env::set_var("VICTORY_GUESS_DSP", "1") };
         let mut base = vec![0u8; 0x10_0000];
         let mut dsp = std::ptr::null_mut();
         assert_eq!(
@@ -284,7 +526,10 @@ mod tests {
         // SAFETY: the stream's status block.
         let (completed, result) = unsafe { ((*status).completed, (*status).result) };
         assert_eq!((completed, result), (ticket, S_OK));
-        assert!(output.iter().all(|&s| s == 0.0));
+        // A convolution stream with real input no longer returns digital
+        // silence: it gets the synthetic reverb tail.
+        assert!(output.iter().any(|&s| s != 0.0));
+        assert_ne!(output, vec![1f32; 0x800]);
         assert_eq!(XDspDeactivate(stream), S_OK);
 
         // Mono streams refuse stereo options; transforms are mono only.
@@ -310,5 +555,146 @@ mod tests {
         );
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
+        // SAFETY: set at the top of this test; nothing else reads it.
+        unsafe { std::env::remove_var("VICTORY_GUESS_DSP") };
+    }
+
+    #[test]
+    fn convolve_merged_is_a_causal_fir_per_channel_scaled_by_gain() {
+        // Stereo, no history (hist_frames 0), 3 frames/channel: interleaved
+        // L0 R0 L1 R1 L2 R2.
+        let merged = [1.0, 2.0, 0.0, 0.0, 0.0, 0.0];
+        let ir = [1.0, 0.5, 0.25];
+        let mut out = [0.0; 6];
+        convolve_merged(&merged, 0, 2, &ir, [2.0, 3.0], &mut out);
+        // Left channel is [1,0,0] convolved with ir, times gain 2: [1, 0.5, 0.25] * 2.
+        // Right channel is [2,0,0] convolved with ir, times gain 3: [2, 1, 0.5] * 3.
+        assert_eq!(out, [2.0, 6.0, 1.0, 3.0, 0.5, 1.5]);
+    }
+
+    #[test]
+    fn convolve_merged_reads_history_as_the_frames_before_the_block() {
+        // Mono, one frame of history (5.0), then the block [0.0, 0.0].
+        let merged = [5.0, 0.0, 0.0];
+        let ir = [1.0, 0.5, 0.25];
+        let mut out = [0.0; 2];
+        convolve_merged(&merged, 1, 1, &ir, [1.0, 0.0], &mut out);
+        // n=0 reaches one frame back into history: 0*1 + 5*0.5 = 2.5.
+        // n=1 reaches two frames back: 0*1 + 0*0.5 + 5*0.25 = 1.25.
+        assert_eq!(out, [2.5, 1.25]);
+    }
+
+    #[test]
+    fn a_block_split_matches_one_convolution_over_the_whole_signal() {
+        // The point of carrying history across calls: splitting one signal
+        // into two blocks and convolving them in sequence, carrying the
+        // tail, must give the same result as convolving it in one go. This
+        // is the property that stops a reverb tail from clicking at every
+        // block boundary.
+        let ir = synthetic_ir(5);
+        let channels = 1;
+        let whole = [1.0, 0.3, -0.2, 0.0, 0.5, 0.1, -0.4, 0.2];
+        let gains = [1.0, 0.0];
+
+        let mut reference = [0.0; 8];
+        convolve_merged(&whole, 0, channels, &ir, gains, &mut reference);
+
+        let (first, second) = whole.split_at(4);
+        let mut history = vec![0.0; ir.len() - 1];
+        let mut out1 = [0.0; 4];
+        let mut scratch: Vec<f32> = history.clone();
+        scratch.extend_from_slice(first);
+        convolve_merged(&scratch, history.len(), channels, &ir, gains, &mut out1);
+        let keep = history.len();
+        history.copy_from_slice(&scratch[scratch.len() - keep..]);
+
+        let mut out2 = [0.0; 4];
+        scratch.clear();
+        scratch.extend_from_slice(&history);
+        scratch.extend_from_slice(second);
+        convolve_merged(&scratch, history.len(), channels, &ir, gains, &mut out2);
+
+        let streamed: Vec<f32> = out1.iter().chain(out2.iter()).copied().collect();
+        assert_eq!(streamed, reference);
+    }
+
+    #[test]
+    fn dump_captures_the_titles_ir_blocks_and_output() {
+        let dir = std::env::temp_dir().join(format!("victory-dsp-dump-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // The dump captures whatever the stream actually wrote, so this
+        // test does not touch VICTORY_GUESS_DSP, which the other test
+        // toggles.
+        // SAFETY: no other test reads VICTORY_DUMP_DSP.
+        unsafe { std::env::set_var("VICTORY_DUMP_DSP", &dir) };
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                base.as_mut_ptr().cast(),
+                0x10_0000,
+                24,
+                0x80,
+                1,
+                &mut dsp
+            ),
+            S_OK
+        );
+        // A recognisable pattern, to prove the dump holds the title's own
+        // IR bytes and not the synthetic tail.
+        let ir: Vec<f32> = (0..0x800).map(|i| i as f32 * 0.25).collect();
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 2,
+            frames: 0x400,
+            channels: 2,
+            ir_floats: 0x800,
+            ir: ir.as_ptr(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        let mut output = vec![0f32; 0x800];
+        let input = vec![0.5f32; 0x800];
+        let command = Command {
+            gains: [1.0, 0.5],
+            input: input.as_ptr(),
+            output: output.as_mut_ptr(),
+            reserved: 0,
+        };
+        let mut ticket = 0;
+        assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+
+        let read_f32 = |name: &str| -> Vec<f32> {
+            let bytes = std::fs::read(dir.join(name)).unwrap();
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+        assert_eq!(read_f32("stream0_ir.f32"), ir);
+        let blocks = read_f32("stream0_blocks.f32");
+        assert_eq!(&blocks[..2], &[1.0, 0.5]);
+        assert_eq!(&blocks[2..], &input[..]);
+        assert_eq!(read_f32("stream0_out.f32"), output);
+
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+        // SAFETY: set at the top of this test; nothing else reads it.
+        unsafe { std::env::remove_var("VICTORY_DUMP_DSP") };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn synthetic_ir_is_deterministic_and_decays() {
+        let a = synthetic_ir(16);
+        let b = synthetic_ir(16);
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 16);
+        // The tail dies out: the back half carries much less energy than the front half.
+        let front: f32 = a[..8].iter().map(|s| s * s).sum();
+        let back: f32 = a[8..].iter().map(|s| s * s).sum();
+        assert!(back < front);
     }
 }

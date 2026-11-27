@@ -346,6 +346,54 @@ const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
+    /// The native clear command addresses mip 0 of a single-sampled 1D or 2D texture.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn native_dsv_base_view(&self) -> bool {
+        self.described == 0 || (matches!(self.desc[1], 1 | 3) && self.desc[3] == 0)
+    }
+
+    /// The format the view names (0: the resource's own).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn format(&self) -> u32 {
+        if self.described == 0 { 0 } else { self.desc[0] }
+    }
+
+    /// The mip and slice a native color attachment can represent. A null description keeps
+    /// the existing base attachment. Explicit views must select a single supported subresource.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn native_rtv_subresource(
+        &self,
+        dimension: victory_formats::texture::Dimension,
+        layers: u32,
+        mips: usize,
+        samples: u32,
+    ) -> Option<(usize, usize)> {
+        use victory_formats::texture::Dimension::{Tex1d, Tex2d, Tex3d};
+
+        if self.described == 0 {
+            return Some((0, 0));
+        }
+        if samples != 1 {
+            return None;
+        }
+        let (mip, slice) = match self.desc {
+            // D3D12_RTV_DIMENSION_TEXTURE1D / TEXTURE1DARRAY.
+            [_, 2, mip, ..] if dimension == Tex1d => (mip, 0),
+            [_, 3, mip, slice, 1, _] if dimension == Tex1d => (mip, slice),
+            // TEXTURE2D / TEXTURE2DARRAY. The native attachment uses plane zero.
+            [_, 4, mip, 0, ..] if dimension == Tex2d => (mip, 0),
+            [_, 5, mip, slice, 1, 0] if dimension == Tex2d => (mip, slice),
+            // A 3D RTV based at mip 0 and W slice 0 keeps the existing base-plane attachment.
+            [_, 8, 0, 0, size, _]
+                if dimension == Tex3d && (size == u32::MAX || (1..=layers).contains(&size)) =>
+            {
+                (0, 0)
+            }
+            _ => return None,
+        };
+        (slice < layers && (mip as usize) < mips).then_some((mip as usize, slice as usize))
+    }
+
     /// The view description in the host's type (the same layout).
     #[cfg(windows)]
     pub(crate) fn desc(
@@ -873,8 +921,100 @@ static FUNCTIONS: Table<24> = {
     Table::new(f)
 };
 
+/// A texture view's console image descriptor dwords 0-3 as far as its size
+/// goes: width - 1 and height - 1 of the resource's level 0 (dword 1 bits
+/// 30-31, dword 2 bits 0-13 and 14-29), dword 3 an identity swizzle, the
+/// view's first and last level (bits 12-15, 16-19) and the image type (bits
+/// 28-31). `None` for buffers and samplers.
+// shortcut: the address, format and tiling fields read 0 (no translated
+// shader reads them: the shader refuses such reads where it can tell),
+// and the swizzle is the identity whatever the view's component mapping.
+pub(crate) fn texture_words(view: &View) -> Option<[u32; 4]> {
+    let (resource, desc, unordered) = match view {
+        View::Shader(r, desc) => (crate::resource::texture_desc(*r as crate::object::This)?, *desc, false),
+        View::Unordered(r, _, desc) => (crate::resource::texture_desc(*r as crate::object::This)?, *desc, true),
+        View::Placed(unordered, resource, desc) if resource[0] != 1 => {
+            (*resource, desc[..10].try_into().ok(), *unordered)
+        }
+        _ => return None,
+    };
+    Some(image_words(&resource, desc.as_ref(), unordered))
+}
+
+/// [`texture_words`] of a texture of resource description `resource` (as
+/// words) through a view of description `desc` (none: the resource's own).
+pub(crate) fn image_words(resource: &[u32; 14], desc: Option<&[u32; 10]>, unordered: bool) -> [u32; 4] {
+    let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+    let height = resource[6];
+    let (depth, mips) = (resource[7] & 0xFFFF, resource[7] >> 16);
+    let (samples, dimension) = (resource[9], resource[0]);
+    // Mip count 0: the whole chain.
+    let deepest = if dimension == 4 { depth } else { 1 };
+    let chain = 64 - (width.max(u64::from(height)).max(u64::from(deepest)) | 1).leading_zeros();
+    let mips = if mips == 0 { chain } else { mips };
+    // Image types: 8 1D, 9 2D, 10 3D, 11 cube, 12 1D array, 13 2D array,
+    // 14 2D MSAA, 15 2D MSAA array.
+    let (ty, first, count) = match desc {
+        // Shader and unordered view dimensions number alike up to 3D (8).
+        Some(d) => {
+            let ty = [0, 0, 8, 12, 9, 13, 14, 15, 10, 11, 11].get(d[1] as usize).copied().unwrap_or(0);
+            match (unordered, d[1]) {
+                (_, 6 | 7) => (ty, 0, 1),
+                (true, _) => (ty, d[4], 1),
+                (false, _) => (ty, d[4], if d[5] == u32::MAX { mips.saturating_sub(d[4]) } else { d[5] }),
+            }
+        }
+        None => {
+            let array = depth > 1;
+            let ty = match dimension {
+                2 if array => 12,
+                2 => 8,
+                3 if samples > 1 => 14 + u32::from(array),
+                3 => 9 + 4 * u32::from(array),
+                _ => 10,
+            };
+            (ty, 0, if unordered { 1 } else { mips })
+        }
+    };
+    let (w, h) = (width.saturating_sub(1) as u32, height.saturating_sub(1));
+    let last = first + count.max(1) - 1;
+    [
+        0,
+        (w & 3) << 30,
+        (w >> 2 & 0x3FFF) | (h & 0xFFFF) << 14,
+        0xFAC | (first & 0xF) << 12 | (last & 0xF) << 16 | ty << 28,
+    ]
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_rtv_preserves_base_3d_views_and_checks_explicit_shapes() {
+        use super::{RTV_TAG, RtvRecord};
+        use victory_formats::texture::Dimension::{Tex1d, Tex2d, Tex3d};
+
+        let explicit = |desc| RtvRecord {
+            tag: RTV_TAG,
+            described: 1,
+            resource: std::ptr::null(),
+            desc,
+        };
+        let whole_volume = explicit([28, 8, 0, 0, u32::MAX, 0]);
+        assert_eq!(whole_volume.native_rtv_subresource(Tex3d, 4, 2, 1), Some((0, 0)));
+        let base_volume = explicit([28, 8, 0, 0, 4, 0]);
+        assert_eq!(base_volume.native_rtv_subresource(Tex3d, 4, 2, 1), Some((0, 0)));
+        assert_eq!(base_volume.native_rtv_subresource(Tex3d, 3, 2, 1), None);
+        let nonbase_volume = explicit([28, 8, 0, 1, 1, 0]);
+        assert_eq!(nonbase_volume.native_rtv_subresource(Tex3d, 4, 2, 1), None);
+        let array_1d = explicit([28, 3, 1, 1, 1, 0]);
+        assert_eq!(array_1d.native_rtv_subresource(Tex1d, 2, 2, 1), Some((1, 1)));
+        assert_eq!(array_1d.native_rtv_subresource(Tex2d, 2, 2, 1), None);
+        let texture_2d = explicit([28, 4, 1, 0, 0, 0]);
+        assert_eq!(texture_2d.native_rtv_subresource(Tex2d, 1, 2, 4), None);
+        assert_eq!(texture_2d.native_rtv_subresource(Tex2d, 2, 2, 1), Some((1, 0)));
+    }
+
     /// Work to run while `make_read` makes the textures of a read slot (the
     /// slot), outside the heaps' lock.
     pub(crate) static WHILE_MAKING: std::sync::Mutex<Option<(u32, Work)>> = std::sync::Mutex::new(None);
