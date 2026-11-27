@@ -41,10 +41,16 @@ pub struct Metal {
     /// The most passes of a submission in one command buffer (`VICTORY_PASSES_PER_BUFFER`;
     /// default 0: no limit).
     pub(crate) passes_per_buffer: usize,
+    /// `VICTORY_METAL_REQUEST_RESIDENCY=1`: each heap's set asks to stay resident between the
+    /// command buffers that use it (`requestResidency` after each commit), instead of being made
+    /// resident again for each one.
+    pub(crate) request_residency: bool,
     /// Command buffers `submit_passes` committed.
     pub(crate) committed: std::cell::Cell<u64>,
     /// Pipeline state pointer to name, kept only when tracing.
     pub(crate) trace_enc: std::cell::RefCell<Vec<String>>,
+    /// Tracing: the gate buffers of the indirect dispatches encoded since the last commit.
+    pub(crate) trace_args: std::cell::RefCell<Vec<(String, usize, usize)>>,
     pub(crate) pipe_names: std::cell::RefCell<std::collections::HashMap<usize, String>>,
     /// The kernel that gates `ExecuteIndirect` records by a count (`gfx.rs`), made at first use.
     pub(crate) gate:
@@ -74,6 +80,47 @@ pub(crate) fn since_start() -> f64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
 }
 
+/// `VICTORY_TRACE_RESIDENCY=1`: times residency-set calls and command buffer commits. Each call over
+/// 50 ms is logged at once; once a second a summary gives count, total and longest per kind, with
+/// the bytes and allocations of the last set seen. Lines up the host's calls with wired memory (#79).
+pub(crate) fn residency_timed<R>(
+    what: &'static str,
+    set: Option<&ProtocolObject<dyn MTLResidencySet>>,
+    f: impl FnOnce() -> R,
+) -> R {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[allow(clippy::type_complexity)]
+    static SUM: Mutex<(f64, BTreeMap<&'static str, (u64, f64, f64)>, u64, usize)> = Mutex::new((0.0, BTreeMap::new(), 0, 0));
+    if !*ON.get_or_init(|| std::env::var("VICTORY_TRACE_RESIDENCY").is_ok_and(|v| v.trim() == "1")) {
+        return f();
+    }
+    let t = std::time::Instant::now();
+    let r = f();
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    let size = set.map(|s| (s.allocatedSize(), s.allocationCount()));
+    if ms > 50.0 {
+        tracing::warn!(what, ms, t = since_start(), set_mb = size.map(|s| s.0 >> 20), allocations = size.map(|s| s.1), "residency: slow call");
+    }
+    let mut g = SUM.lock().unwrap();
+    let e = g.1.entry(what).or_default();
+    e.0 += 1;
+    e.1 += ms;
+    e.2 = e.2.max(ms);
+    if let Some((b, n)) = size {
+        (g.2, g.3) = (b, n);
+    }
+    let now = since_start();
+    if now - g.0 >= 1.0 {
+        let kinds = g.1.iter().map(|(k, (n, tot, max))| format!("{k} {n}x {tot:.0}/{max:.0}ms")).collect::<Vec<_>>().join(", ");
+        tracing::info!(t = now, set_mb = g.2 >> 20, allocations = g.3, "residency: last {:.1} s: {kinds}", now - g.0);
+        g.0 = now;
+        g.1.clear();
+    }
+    r
+}
+
 /// Counters of residency work.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct ResidencyCounts {
@@ -92,6 +139,8 @@ pub struct ResidencyCounts {
     pub added: u64,
     /// Queues the pool set was added to.
     pub queues: u64,
+    /// `requestResidency` calls on heaps' sets (`VICTORY_METAL_REQUEST_RESIDENCY`).
+    pub requests: u64,
 }
 
 impl Metal {
@@ -149,7 +198,7 @@ impl Drop for Buffer {
         self.title_bytes.fetch_sub(self.bytes, Ordering::Relaxed);
         if let Some(set) = self.resident.get_mut().take() {
             set.removeAllocation(ProtocolObject::from_ref(&*self.buf));
-            set.commit();
+            residency_timed("pool_commit", Some(&set), || set.commit());
         }
     }
 }
@@ -226,6 +275,7 @@ impl Metal {
                 mode,
                 memory_gb = memory >> 30,
                 switch = asked.as_deref().unwrap_or("unset"),
+                request_residency = std::env::var("VICTORY_METAL_REQUEST_RESIDENCY").is_ok_and(|v| v.trim() == "1"),
                 "metal: residency of what descriptor heaps name (VICTORY_METAL_RESIDENCY_SETS: 0, heap or 1)"
             );
         });
@@ -253,9 +303,11 @@ impl Metal {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(PASSES_PER_BUFFER),
+            request_residency: std::env::var("VICTORY_METAL_REQUEST_RESIDENCY").is_ok_and(|v| v.trim() == "1"),
             committed: Default::default(),
             pipe_names: Default::default(),
             trace_enc: Default::default(),
+            trace_args: Default::default(),
             gate: Default::default(),
             samplers: Default::default(),
         })
@@ -291,6 +343,12 @@ impl Metal {
     pub fn with_residency_sets(mut self, on: bool) -> Metal {
         self.residency_sets = on && sets_supported(&self.dev);
         self.pool_sets = self.residency_sets;
+        self
+    }
+
+    /// Heaps' sets ask to stay resident (`VICTORY_METAL_REQUEST_RESIDENCY`).
+    pub fn with_requested_residency(mut self, on: bool) -> Metal {
+        self.request_residency = on;
         self
     }
 
@@ -433,7 +491,7 @@ impl ComputeBackend for Metal {
 
     fn create_queue(&self) -> Result<Queue, String> {
         let q = self.dev.newCommandQueue().ok_or("newCommandQueue failed")?;
-        let order = self.dev.newSharedEvent().ok_or("newSharedEvent failed")?;
+        let order = crate::gfx::track_event(self.dev.newSharedEvent().ok_or("newSharedEvent failed")?);
         // With the heaps' sets alone the host orders the queue's work from the start; with the
         // pool's set too, from when that set joins the queue (`make_resident`).
         let ordered = self.residency_sets && !self.pool_sets;
@@ -441,7 +499,7 @@ impl ComputeBackend for Metal {
     }
 
     fn create_fence(&self, initial: u64) -> Result<Fence, String> {
-        let e = self.dev.newSharedEvent().ok_or("newSharedEvent failed")?;
+        let e = crate::gfx::track_event(self.dev.newSharedEvent().ok_or("newSharedEvent failed")?);
         e.setSignaledValue(initial);
         Ok(Fence(e))
     }
@@ -506,10 +564,11 @@ impl ComputeBackend for Metal {
             match &*slot {
                 Some(s) => s.clone(),
                 None => {
-                    let s = self
-                        .dev
-                        .newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
-                        .map_err(|e| e.localizedDescription().to_string())?;
+                    let s = crate::gfx::track_residency_set(
+                        self.dev
+                            .newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
+                            .map_err(|e| e.localizedDescription().to_string())?,
+                    );
                     *slot = Some(s.clone());
                     s
                 }
@@ -580,6 +639,7 @@ impl ComputeBackend for Metal {
                 signals: work.signals,
             },
         )
+        .map_err(|e| e.to_string())
     }
 
     fn signal(&self, fence: &Fence, value: u64) {
