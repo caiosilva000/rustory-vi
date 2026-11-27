@@ -330,6 +330,59 @@ pub fn resident(addr: usize, len: usize) -> usize {
     }
 }
 
+/// Wires `[addr, addr + len)` into RAM (`mlock`): untouched pages are faulted in zero-filled, and
+/// none of it can go to the compressor or to swap until [`unwire`] or the mapping goes. This is
+/// what Metal does to a wrapped buffer's pages while a command buffer uses it; doing it ahead of
+/// time, from a thread nobody waits for, keeps that cost off the title's own threads and keeps the
+/// pages from being compressed between two command buffers. Fails (`ENOMEM`, `EAGAIN`) when the
+/// range is not mapped or the system's limit on wired memory is reached.
+pub fn wire(addr: usize, len: usize) -> io::Result<()> {
+    unsafe extern "C" {
+        fn mlock(addr: *const std::ffi::c_void, len: usize) -> i32;
+    }
+    // SAFETY: wiring does not change what the range holds; an unmapped range is an error.
+    if unsafe { mlock(addr as *const std::ffi::c_void, len) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Lets go of what [`wire`] wired.
+pub fn unwire(addr: usize, len: usize) {
+    unsafe extern "C" {
+        fn munlock(addr: *const std::ffi::c_void, len: usize) -> i32;
+    }
+    // SAFETY: as for `wire`.
+    let _ = unsafe { munlock(addr as *const std::ffi::c_void, len) };
+}
+
+/// The machine's physical memory in bytes (`hw.memsize`); 0 if the system will not say.
+pub fn physical_memory() -> usize {
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *mut std::ffi::c_void,
+            newlen: usize,
+        ) -> i32;
+    }
+    let mut bytes = 0u64;
+    let mut size = size_of::<u64>();
+    // SAFETY: a NUL-terminated name and a u64 to fill.
+    let rc = unsafe {
+        sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&raw mut bytes).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 { bytes as usize } else { 0 }
+}
+
 /// The process's memory footprint in bytes (what the system charges it for).
 pub fn footprint() -> usize {
     const TASK_VM_INFO: i32 = 22;
@@ -397,29 +450,48 @@ pub fn vm_stats() -> VmStats {
 
 /// System-wide compressed memory and paging, from `vm_stat`. Compressor
 /// pages are 16 KiB kernel pages; this is separate from `vm.swapusage`.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SystemVm {
     pub compressor_pages: u64,
     pub compressor_bytes: u64,
     pub pageins: u64,
     pub pageouts: u64,
     pub swap_used: u64,
+    /// Wired pages, in bytes. Memory the GPU uses is wired: the kernel can
+    /// neither compress nor swap it, so the more there is, the harder
+    /// everything else is squeezed.
+    pub wired_bytes: u64,
+    /// Free, inactive and speculative pages, in bytes: what the kernel can
+    /// hand out before it has to compress or swap.
+    pub free_bytes: u64,
+    pub inactive_bytes: u64,
+    pub speculative_bytes: u64,
+    /// `kern.memorystatus_vm_pressure_level`: 1 normal, 2 warning, 4
+    /// critical; 0 where the kernel does not report it.
+    pub pressure_level: u32,
 }
 
 /// System compressor, swap and paging counters for the memory report.
 /// `vm_stat` is a small local command; it runs only when the report line is
 /// due (every 64 frames), not per submission.
 pub fn system_vm() -> SystemVm {
-    let mut out = SystemVm {
-        swap_used: swap_used() as u64,
-        ..SystemVm::default()
-    };
     let text = std::process::Command::new("/usr/bin/vm_stat")
         .env("LC_ALL", "C")
         .output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .unwrap_or_default();
+    SystemVm {
+        swap_used: swap_used() as u64,
+        pressure_level: pressure_level(),
+        ..parse_vm_stat(&text)
+    }
+}
+
+/// The counters in `vm_stat`'s output (pages of 16 KiB), without swap and
+/// pressure, which the kernel reports through `sysctl`.
+fn parse_vm_stat(text: &str) -> SystemVm {
+    const PAGE: u64 = 16 * 1024;
     let number = |line: &str| -> Option<u64> {
         text.lines()
             .find(|l| l.trim_start().starts_with(line))
@@ -427,11 +499,111 @@ pub fn system_vm() -> SystemVm {
             .map(|v| v.trim().trim_end_matches('.').replace(',', ""))
             .and_then(|v| v.parse().ok())
     };
-    out.compressor_pages = number("Pages occupied by compressor").unwrap_or(0);
-    out.pageins = number("Pageins").unwrap_or(0);
-    out.pageouts = number("Pageouts").unwrap_or(0);
-    out.compressor_bytes = out.compressor_pages.saturating_mul(16 * 1024);
-    out
+    let bytes = |line: &str| number(line).unwrap_or(0).saturating_mul(PAGE);
+    let compressor_pages = number("Pages occupied by compressor").unwrap_or(0);
+    SystemVm {
+        compressor_pages,
+        compressor_bytes: compressor_pages.saturating_mul(PAGE),
+        pageins: number("Pageins").unwrap_or(0),
+        pageouts: number("Pageouts").unwrap_or(0),
+        wired_bytes: bytes("Pages wired down"),
+        free_bytes: bytes("Pages free"),
+        inactive_bytes: bytes("Pages inactive"),
+        speculative_bytes: bytes("Pages speculative"),
+        ..SystemVm::default()
+    }
+}
+
+/// `kern.memorystatus_vm_pressure_level`: 1 normal, 2 warning, 4 critical (0
+/// where the kernel does not report it).
+pub fn pressure_level() -> u32 {
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *mut std::ffi::c_void,
+            newlen: usize,
+        ) -> i32;
+    }
+    let mut level = 0u32;
+    let mut len = std::mem::size_of::<u32>();
+    // SAFETY: the name is NUL terminated and `level`/`len` describe a `u32`,
+    // the size the kernel documents for this value.
+    let ok = unsafe {
+        sysctlbyname(
+            c"kern.memorystatus_vm_pressure_level".as_ptr(),
+            (&mut level as *mut u32).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok == 0 && len == std::mem::size_of::<u32>() {
+        level
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod vm_stat_tests {
+    use super::*;
+
+    /// `vm_stat` on an Apple Silicon Mac (pages of 16 KiB).
+    const VM_STAT: &str = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
+Pages free:                                   161078.\n\
+Pages active:                                 497446.\n\
+Pages inactive:                               403913.\n\
+Pages speculative:                             97277.\n\
+Pages throttled:                                   0.\n\
+Pages wired down:                             272878.\n\
+Pages purgeable:                               22189.\n\
+Pages occupied by compressor:                  81544.\n\
+Pageins:                                   188807931.\n\
+Pageouts:                                    6656845.\n\
+Swapins:                                   168383980.\n\
+Swapouts:                                  177961598.\n\
+Pages tag-storage free:                         3357.\n";
+
+    #[test]
+    fn vm_stat_counters_become_bytes() {
+        let vm = parse_vm_stat(VM_STAT);
+        assert_eq!(vm.wired_bytes, 272_878 * 16_384);
+        // `Pages tag-storage free` is not `Pages free`.
+        assert_eq!(vm.free_bytes, 161_078 * 16_384);
+        assert_eq!(vm.inactive_bytes, 403_913 * 16_384);
+        assert_eq!(vm.speculative_bytes, 97_277 * 16_384);
+        assert_eq!(vm.compressor_pages, 81_544);
+        assert_eq!(vm.compressor_bytes, 81_544 * 16_384);
+        // `Pageouts` is not `Swapouts`, and `Pageins` is not `Swapins`.
+        assert_eq!(vm.pageins, 188_807_931);
+        assert_eq!(vm.pageouts, 6_656_845);
+        assert_eq!(parse_vm_stat(""), SystemVm::default());
+    }
+
+    #[test]
+    fn pressure_level_is_a_level_the_kernel_defines() {
+        assert!(matches!(pressure_level(), 0 | 1 | 2 | 4));
+    }
+
+    #[test]
+    fn a_pool_can_be_wired_and_let_go() {
+        // A pool is zero filled and committed as it is touched: untouched, nothing is resident.
+        let pool = PagePool::new(8 << 20).unwrap();
+        let base = pool.base().unwrap() as usize;
+        assert_eq!(resident(base, pool.len()), 0);
+        wire(base, pool.len()).unwrap();
+        // Wiring faults the pages in, all of them.
+        assert_eq!(resident(base, pool.len()), pool.len());
+        unwire(base, pool.len());
+    }
+
+    #[test]
+    fn the_machines_memory_is_known() {
+        // Any Mac that runs the game has more than 4 GiB.
+        assert!(physical_memory() > 4 << 30);
+    }
 }
 
 /// `struct xsw_usage` from `sysctl vm.swapusage`, in bytes.

@@ -39,6 +39,8 @@ pub(crate) mod glue;
 pub mod host;
 pub mod list;
 pub mod memory;
+#[cfg(target_os = "macos")]
+pub(crate) mod pin;
 pub mod shaders;
 pub mod state;
 pub mod textures;
@@ -47,6 +49,8 @@ pub mod title;
 #[cfg(target_os = "macos")]
 pub type Host = host::NativeHost<victory_metal::metal::Metal>;
 
+#[cfg(target_os = "macos")]
+pub use pin::pinned_bytes;
 #[cfg(target_os = "macos")]
 pub use glue::{
     create_layer, frames_presented, last_frame, pool_observer, pools, set_event_hook, set_layer,

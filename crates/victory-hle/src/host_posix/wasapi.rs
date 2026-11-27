@@ -252,6 +252,13 @@ struct State {
     /// Frames the title released and their peak since the last log line.
     released: u64,
     peak: f32,
+    /// Device pulls that found the ring short, and the frames of silence they inserted, since
+    /// the last log line.
+    underruns: u64,
+    silent_frames: u64,
+    /// The fewest frames the ring held after a device pull since the last log line
+    /// (`usize::MAX` before the first): how much slack a run really had.
+    ring_min: usize,
     logged: Instant,
     wav: Option<Wav>,
 }
@@ -278,6 +285,9 @@ impl Shared {
                 position: 0,
                 released: 0,
                 peak: 0.0,
+                underruns: 0,
+                silent_frames: 0,
+                ring_min: usize::MAX,
                 logged: Instant::now(),
                 wav: std::env::var("VICTORY_WASAPI_WAV").ok().and_then(|p| Wav::create(&p)),
             }),
@@ -369,7 +379,13 @@ impl Shared {
             return None;
         }
         let frames = out.len() / DEVICE_CHANNELS;
-        state.ring.pull(out);
+        let real = state.ring.pull(out);
+        if real < frames {
+            state.underruns += 1;
+            state.silent_frames += (frames - real) as u64;
+        }
+        let held = state.ring.frames();
+        state.ring_min = state.ring_min.min(held);
         state.position += frames as u64;
         if let Some(wav) = &mut state.wav {
             let bytes: Vec<u8> = out.iter().flat_map(|s| s.to_le_bytes()).collect();
@@ -378,15 +394,25 @@ impl Shared {
             }
         }
         if state.logged.elapsed().as_secs() >= 1 {
-            if state.released > 0 {
+            if state.released > 0 || state.underruns > 0 {
                 tracing::info!(
                     frames = state.released,
                     peak = state.peak,
                     padding = state.ring.frames(),
+                    min_padding = if state.ring_min == usize::MAX { 0 } else { state.ring_min },
+                    underruns = state.underruns,
+                    silent_ms = state.silent_frames * 1000 / u64::from(MIX_RATE),
                     "WASAPI: render client released frames in the last second"
                 );
             }
-            (state.released, state.peak, state.logged) = (0, 0.0, Instant::now());
+            (
+                state.released,
+                state.peak,
+                state.underruns,
+                state.silent_frames,
+                state.ring_min,
+                state.logged,
+            ) = (0, 0.0, 0, 0, usize::MAX, Instant::now());
             if let Some(wav) = &mut state.wav {
                 let _ = wav.header();
             }
@@ -1283,6 +1309,26 @@ mod tests {
     #[test]
     fn a_title_that_wakes_late_catches_up_instead_of_leaving_silence() {
         assert_eq!(play(true).0, 0, "frames of silence played");
+    }
+
+    #[test]
+    fn a_dry_ring_is_counted_as_silence_and_the_lowest_level_is_kept() {
+        let shared = Shared::new(STEREO_F32, 960, 480);
+        lock(&shared.state).running = true;
+        let mut out = [0.0; 2 * 480];
+        shared.render(&mut out);
+        {
+            let state = lock(&shared.state);
+            assert_eq!((state.underruns, state.silent_frames, state.ring_min), (1, 480, 0));
+        }
+        // A buffer and a half of title audio: the next pull is not an underrun, and what it
+        // leaves in the ring is the lowest level since.
+        shared.push(&[0.5; 2 * 720]);
+        shared.render(&mut out);
+        let state = lock(&shared.state);
+        assert_eq!((state.underruns, state.silent_frames), (1, 480));
+        assert_eq!(state.ring_min, 0);
+        assert_eq!(state.ring.frames(), 240);
     }
 
     #[test]

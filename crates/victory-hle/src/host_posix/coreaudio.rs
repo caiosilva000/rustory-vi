@@ -180,6 +180,9 @@ struct QueueCtx {
     closing: AtomicBool,
     enqueue:
         unsafe extern "C" fn(AudioQueueRef, *mut AudioQueueBuffer, u32, *const c_void) -> OSStatus,
+    /// `VICTORY_TRACE_AUDIO=1`: how regularly the device asks for buffers. Mutated only by the
+    /// serial callback.
+    cadence: Option<UnsafeCell<Cadence>>,
 }
 
 struct MixerQueue {
@@ -206,6 +209,247 @@ impl Drop for MixerQueue {
     }
 }
 
+/// How regularly the device asked for buffers, logged once a second by `VICTORY_TRACE_AUDIO=1`.
+/// A buffer is 10 ms of sound and three are queued, so a callback that comes more than about
+/// 20 ms after the one before can have let the device run dry, which the title's own counters
+/// (the ring a callback pulls from) do not see.
+struct Cadence {
+    last: Option<Instant>,
+    since: Instant,
+    calls: u32,
+    longest: Duration,
+    late: u32,
+}
+
+/// A gap between two callbacks past this is counted as late (the rhythm is 10 to 12 ms).
+const LATE: Duration = Duration::from_millis(15);
+
+/// One second of [`Cadence`].
+#[derive(Debug, PartialEq)]
+struct CadenceReport {
+    calls: u32,
+    longest_ms: f64,
+    late: u32,
+}
+
+impl Cadence {
+    fn new(now: Instant) -> Cadence {
+        Cadence {
+            last: None,
+            since: now,
+            calls: 0,
+            longest: Duration::ZERO,
+            late: 0,
+        }
+    }
+
+    /// Notes a callback at `now`; the second's numbers when a second is over.
+    fn record(&mut self, now: Instant) -> Option<CadenceReport> {
+        if let Some(last) = self.last {
+            let gap = now.saturating_duration_since(last);
+            self.longest = self.longest.max(gap);
+            self.late += u32::from(gap > LATE);
+        }
+        self.last = Some(now);
+        self.calls += 1;
+        if now.saturating_duration_since(self.since) < Duration::from_secs(1) {
+            return None;
+        }
+        let report = CadenceReport {
+            calls: self.calls,
+            longest_ms: self.longest.as_secs_f64() * 1000.0,
+            late: self.late,
+        };
+        *self = Cadence { last: self.last, since: now, calls: 0, longest: Duration::ZERO, late: 0 };
+        Some(report)
+    }
+}
+
+// How the thread that runs the callbacks is scheduled. The queue's own thread is an ordinary one
+// (QoS "default", not real-time: measured on this Mac), and the title's busy threads run at the
+// top QoS class (`SetThreadPriority`, `system.rs`), so a callback can wait behind them for longer
+// than the 20 ms the queued buffers last. A device's own IO thread is real-time for that reason.
+
+#[repr(C)]
+struct TimeConstraint {
+    period: u32,
+    computation: u32,
+    constraint: u32,
+    preemptible: i32,
+}
+
+#[repr(C)]
+struct TimebaseInfo {
+    numer: u32,
+    denom: u32,
+}
+
+unsafe extern "C" {
+    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    fn mach_thread_self() -> u32;
+    fn mach_timebase_info(info: *mut TimebaseInfo) -> i32;
+    fn thread_policy_set(thread: u32, flavor: u32, policy: *const c_void, count: u32) -> i32;
+}
+
+const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+const THREAD_TIME_CONSTRAINT_POLICY: u32 = 2;
+
+/// What [`raise_current_thread`] got from the scheduler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Priority {
+    /// Left alone (`VICTORY_AUDIO_REALTIME=0`).
+    Unchanged,
+    /// The top QoS class. The real-time band was refused, or the call was answered and the
+    /// policy did not show afterwards: that is what the queue's own thread does here (a thread
+    /// the system manages), so there only the QoS class holds.
+    Qos,
+    /// Real-time: 10 ms period, up to 2 ms of work, done within 8 ms.
+    RealTime,
+}
+
+/// Puts the calling thread in the top QoS class and the real-time band, unless
+/// `VICTORY_AUDIO_REALTIME=0`. The callback does a few microseconds of work a period, far inside
+/// what a real-time thread may use.
+fn raise_current_thread() -> Priority {
+    if std::env::var("VICTORY_AUDIO_REALTIME").is_ok_and(|v| v.trim() == "0") {
+        return Priority::Unchanged;
+    }
+    let mut timebase = TimebaseInfo { numer: 0, denom: 0 };
+    // SAFETY: plain calls about the calling thread, into locals of the right size.
+    unsafe {
+        let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        if mach_timebase_info(&mut timebase) != 0 || timebase.numer == 0 {
+            return Priority::Qos;
+        }
+        // Mach time units in a millisecond.
+        let ms = |n: u64| (n * 1_000_000 * u64::from(timebase.denom) / u64::from(timebase.numer)) as u32;
+        let policy = TimeConstraint {
+            period: ms(10),
+            computation: ms(2),
+            constraint: ms(8),
+            preemptible: 1,
+        };
+        let status = thread_policy_set(
+            mach_thread_self(),
+            THREAD_TIME_CONSTRAINT_POLICY,
+            (&raw const policy).cast(),
+            4,
+        );
+        if status == 0 && is_real_time() { Priority::RealTime } else { Priority::Qos }
+    }
+}
+
+/// Whether the calling thread has a real-time (time-constraint) policy of its own.
+fn is_real_time() -> bool {
+    unsafe extern "C" {
+        fn thread_policy_get(
+            thread: u32,
+            flavor: u32,
+            policy: *mut c_void,
+            count: *mut u32,
+            default: *mut i32,
+        ) -> i32;
+    }
+    let mut policy = [0u32; 4];
+    let (mut count, mut default) = (4u32, 0i32);
+    // SAFETY: a query about the calling thread into four words.
+    let status = unsafe {
+        thread_policy_get(
+            mach_thread_self(),
+            THREAD_TIME_CONSTRAINT_POLICY,
+            policy.as_mut_ptr().cast(),
+            &mut count,
+            &mut default,
+        )
+    };
+    status == 0 && default == 0
+}
+
+thread_local! {
+    /// Whether this thread has been through [`raise_current_thread`].
+    static RAISED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// The default output device, as the CoreAudio HAL describes it.
+
+#[repr(C)]
+struct PropertyAddress {
+    selector: u32,
+    scope: u32,
+    element: u32,
+}
+
+#[link(name = "CoreAudio", kind = "framework")]
+unsafe extern "C" {
+    fn AudioObjectGetPropertyData(
+        object: u32,
+        address: *const PropertyAddress,
+        qualifier_size: u32,
+        qualifier: *const c_void,
+        size: *mut u32,
+        data: *mut c_void,
+    ) -> OSStatus;
+}
+
+/// A HAL four-character code (`'glob'`).
+const fn four(s: &[u8; 4]) -> u32 {
+    u32::from_be_bytes(*s)
+}
+
+/// One plain-data property of a HAL object.
+fn property<T: Copy + Default>(object: u32, selector: u32, scope: u32) -> Option<T> {
+    let address = PropertyAddress { selector, scope, element: 0 };
+    let mut value = T::default();
+    let mut size = size_of::<T>() as u32;
+    // SAFETY: a valid address and room for `size` bytes; the HAL says how many it wrote.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            object,
+            &address,
+            0,
+            std::ptr::null(),
+            &mut size,
+            (&raw mut value).cast(),
+        )
+    };
+    (status == 0 && size as usize == size_of::<T>()).then_some(value)
+}
+
+/// What a device's transport is called in a log.
+fn transport_name(code: u32) -> &'static str {
+    match &code.to_be_bytes() {
+        b"bltn" => "built-in",
+        b"blue" => "bluetooth",
+        b"blea" => "bluetooth-le",
+        b"usb " => "usb",
+        b"hdmi" => "hdmi",
+        b"dprt" => "displayport",
+        b"airp" => "airplay",
+        b"virt" => "virtual",
+        b"aggr" => "aggregate",
+        b"thun" => "thunderbolt",
+        _ => "other",
+    }
+}
+
+/// The default output device in a line: its transport, the rate it runs at, and how much it
+/// buffers (its IO cycle, in frames at that rate, and the device's own latency and safety offset).
+fn default_output_device() -> Option<String> {
+    const SYSTEM: u32 = 1;
+    let global = four(b"glob");
+    let output = four(b"outp");
+    let device: u32 = property(SYSTEM, four(b"dOut"), global).filter(|&d| d != 0)?;
+    let transport: u32 = property(device, four(b"tran"), global).unwrap_or(0);
+    let rate: f64 = property(device, four(b"nsrt"), global).unwrap_or(0.0);
+    let cycle: u32 = property(device, four(b"fsiz"), global).unwrap_or(0);
+    let latency: u32 = property(device, four(b"ltnc"), output).unwrap_or(0);
+    let safety: u32 = property(device, four(b"saft"), output).unwrap_or(0);
+    Some(format!(
+        "{} at {rate:.0} Hz, IO cycle {cycle} frames, latency {latency} frames, safety offset {safety} frames",
+        transport_name(transport)
+    ))
+}
+
 struct Hub {
     api: QueueApi,
     queues: Mutex<BTreeMap<(u32, u32), Arc<MixerQueue>>>,
@@ -224,6 +468,21 @@ extern "C" fn refill(user: *mut c_void, queue: AudioQueueRef, buffer: *mut Audio
         let ctx = &*user.cast::<QueueCtx>();
         if ctx.closing.load(Ordering::Acquire) {
             return;
+        }
+        // The first callback on a thread raises its priority (see `raise_current_thread`).
+        if !RAISED.with(|raised| raised.replace(true)) {
+            let priority = raise_current_thread();
+            tracing::info!(?priority, "CoreAudio: output callback thread priority");
+        }
+        if let Some(cadence) = &ctx.cadence
+            && let Some(report) = (*cadence.get()).record(Instant::now())
+        {
+            tracing::info!(
+                callbacks = report.calls,
+                longest_gap_ms = report.longest_ms,
+                late = report.late,
+                "CoreAudio: output callbacks in the last second (a gap over 15 ms may have let the device run dry)"
+            );
         }
         let started = ctx.started.load(Ordering::Acquire);
         let buffer = &mut *buffer;
@@ -327,6 +586,8 @@ impl MixerQueue {
             started: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             enqueue: api.enqueue_buffer,
+            cadence: std::env::var_os("VICTORY_TRACE_AUDIO")
+                .map(|_| UnsafeCell::new(Cadence::new(Instant::now()))),
         }));
         let mut queue: AudioQueueRef = std::ptr::null_mut();
         // SAFETY: a valid format, our callback and its 1-to-1 `QueueCtx`.
@@ -412,6 +673,12 @@ impl MixerQueue {
             slots: Mutex::new(MixerSlots::default()),
             failed: AtomicBool::new(false),
         });
+        // What the title's sound goes out through decides a lot about how it behaves (a Bluetooth
+        // speaker runs at 44.1 kHz with a long delay and glitches when the Mac is busy), so a log
+        // that reaches a report should say.
+        if let Some(device) = default_output_device() {
+            tracing::info!(%device, "CoreAudio: default output device");
+        }
         // `AudioQueueStart` can fail transiently with OSStatus 'what' (0x77686174, #140 / #336)
         // when the output HAL is reconfiguring. Dispose the failed queue handle and open a fresh
         // one on each retry instead of calling `AudioQueueStart` again on the broken handle.
@@ -577,6 +844,174 @@ impl Drop for Silent {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn a_late_callback_is_counted_and_a_regular_one_is_not() {
+        let t0 = Instant::now();
+        let mut cadence = Cadence::new(t0);
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // A second of callbacks every 10 ms, and one 12 ms apart: none is late.
+        let mut report = None;
+        for i in 0..=100 {
+            let ms = if i < 50 { i * 10 } else { i * 10 + 2 };
+            report = cadence.record(at(ms)).or(report);
+        }
+        let report = report.expect("a second has passed");
+        assert_eq!(report.late, 0);
+        assert_eq!(report.longest_ms, 12.0);
+        assert!((100..=101).contains(&report.calls), "{}", report.calls);
+        // The next second has one callback 40 ms after the one before, and the three that follow
+        // it come at once, as a device that was starved asks to be refilled.
+        let mut report = None;
+        let mut ms = 1002;
+        for i in 0..100 {
+            ms += match i {
+                30 => 40,
+                31..=33 => 0,
+                _ => 10,
+            };
+            report = cadence.record(at(ms)).or(report);
+        }
+        let report = report.expect("another second has passed");
+        assert_eq!(report.late, 1);
+        assert_eq!(report.longest_ms, 40.0);
+        assert_eq!(report.calls, 100);
+    }
+
+    #[test]
+    fn the_callback_thread_is_made_real_time_and_other_threads_are_not() {
+        let (before, priority, after) = std::thread::spawn(|| {
+            let before = is_real_time();
+            (before, raise_current_thread(), is_real_time())
+        })
+        .join()
+        .unwrap();
+        assert!(!before, "an ordinary thread is not real-time");
+        assert_eq!(priority, Priority::RealTime);
+        assert!(after);
+        // The thread that ran the test was not touched.
+        assert!(!is_real_time());
+    }
+
+    #[test]
+    fn the_transports_have_names_and_the_device_describes_itself() {
+        assert_eq!(transport_name(four(b"blue")), "bluetooth");
+        assert_eq!(transport_name(four(b"bltn")), "built-in");
+        assert_eq!(transport_name(four(b"usb ")), "usb");
+        assert_eq!(transport_name(0), "other");
+        // A Mac without an output device (CI) says nothing; any other says the rate it runs at.
+        match default_output_device() {
+            Some(line) => {
+                eprintln!("default output device: {line}");
+                assert!(line.contains(" Hz, IO cycle "), "{line}");
+            }
+            None => eprintln!("no default output device here"),
+        }
+    }
+
+    /// How the default output device pulls from the queue: the rhythm and size of its bursts of
+    /// callbacks (a callback means one buffer was played), and how the thread that runs them is
+    /// scheduled once the host has raised it. Silent; opens the device for four seconds. Run by
+    /// hand: `cargo test --target x86_64-apple-darwin -p victory-hle --lib -- --ignored
+    /// --nocapture how_the_default_device_pulls`. On the 27 November Mac (a Bluetooth speaker at
+    /// 44.1 kHz) the device asked for a buffer every 11.6 ms, never more than 11.8 ms apart, and
+    /// the callback thread was an ordinary one (QoS default, not real-time) before the raise.
+    #[test]
+    #[ignore = "opens the default output for four seconds, silently, and prints how it pulls"]
+    fn how_the_default_device_pulls() {
+        use std::sync::Mutex;
+        #[repr(C)]
+        #[derive(Default)]
+        struct TimeConstraint {
+            period: u32,
+            computation: u32,
+            constraint: u32,
+            preemptible: i32,
+        }
+        unsafe extern "C" {
+            fn pthread_self() -> *mut c_void;
+            fn pthread_get_qos_class_np(t: *mut c_void, qos: *mut u32, rel: *mut i32) -> i32;
+            fn mach_thread_self() -> u32;
+            fn thread_policy_get(t: u32, flavor: u32, policy: *mut c_void, count: *mut u32, default: *mut i32) -> i32;
+        }
+        let times = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let log = times.clone();
+        let described = Arc::new(AtomicBool::new(false));
+        let render: Render = Box::new(move |out| {
+            if let Ok(out) = out {
+                out.fill(0.0);
+            }
+            if !described.swap(true, Ordering::Relaxed) {
+                let (mut qos, mut rel, mut default) = (0u32, 0i32, 0i32);
+                let mut rt = TimeConstraint::default();
+                let mut count = 4u32;
+                // SAFETY: plain queries about the calling thread, into locals of the right size.
+                let (q, p) = unsafe {
+                    (
+                        pthread_get_qos_class_np(pthread_self(), &mut qos, &mut rel),
+                        thread_policy_get(mach_thread_self(), 2, (&raw mut rt).cast(), &mut count, &mut default),
+                    )
+                };
+                // Asking again from the callback thread says why the raise did not hold.
+                let mut timebase = TimebaseInfo { numer: 0, denom: 0 };
+                // SAFETY: as above.
+                let again = unsafe {
+                    mach_timebase_info(&mut timebase);
+                    let ms = |n: u64| (n * 1_000_000 * u64::from(timebase.denom) / u64::from(timebase.numer)) as u32;
+                    let policy = TimeConstraint { period: ms(10), computation: ms(2), constraint: ms(8), preemptible: 1 };
+                    thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY, (&raw const policy).cast(), 4)
+                };
+                eprintln!(
+                    "callback thread: qos {qos:#x} (status {q}); time-constraint policy: {} (status {p}, period {} computation {} constraint {}); asking again returns {again}",
+                    if default == 0 { "SET (real-time)" } else { "default (not real-time)" },
+                    rt.period, rt.computation, rt.constraint
+                );
+            }
+            log.lock().unwrap().push(Instant::now());
+        });
+        let Ok(device) = CoreAudio::open(48_000, 2, render) else {
+            eprintln!("no CoreAudio output here");
+            return;
+        };
+        std::thread::sleep(Duration::from_secs(4));
+        drop(device);
+        let all = times.lock().unwrap().clone();
+        // The first callbacks are the queue asking for its priming buffers.
+        let t: Vec<Instant> = all.iter().copied().skip(all.len().min(20)).collect();
+        let ms = |a: Instant, b: Instant| b.duration_since(a).as_secs_f64() * 1000.0;
+        let gaps: Vec<f64> = t.windows(2).map(|w| ms(w[0], w[1])).collect();
+        let mut sizes = vec![1usize];
+        let mut starts = vec![t[0]];
+        for (i, &g) in gaps.iter().enumerate() {
+            if g < 2.0 {
+                *sizes.last_mut().unwrap() += 1;
+            } else {
+                sizes.push(1);
+                starts.push(t[i + 1]);
+            }
+        }
+        let periods: Vec<f64> = starts.windows(2).map(|w| ms(w[0], w[1])).collect();
+        let median = |v: &[f64]| {
+            let mut v = v.to_vec();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let mut sorted = sizes.clone();
+        sorted.sort_unstable();
+        eprintln!(
+            "callbacks {} in {:.2} s; bursts {} of {}..{} callbacks (median {}); \
+             a burst every {:.1} ms (longest {:.1} ms); longest gap between callbacks {:.1} ms",
+            t.len(),
+            ms(t[0], *t.last().unwrap()) / 1000.0,
+            sizes.len(),
+            sorted[0],
+            sorted[sorted.len() - 1],
+            sorted[sorted.len() / 2],
+            median(&periods),
+            periods.iter().copied().fold(0.0, f64::max),
+            gaps.iter().copied().fold(0.0, f64::max),
+        );
+    }
 
     #[test]
     fn the_device_opens_pulls_frames_and_closes() {

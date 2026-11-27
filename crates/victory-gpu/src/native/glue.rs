@@ -38,7 +38,9 @@ pub fn pools() -> &'static Arc<PoolTable> {
 /// (`pool_created`, `pool_released`, `mapped`, `unmapped`): a plain handle on the pool table the
 /// native host reads, safe to call from any title thread, before or after the GPU exists.
 pub fn pool_observer() -> Arc<dyn PoolObserver> {
-    pools().clone()
+    // Besides the table, each big pool is wired by a helper thread as it is created, when
+    // `VICTORY_PIN_POOLS=1` asks for it (`pin.rs`).
+    Arc::new(super::pin::Pinning::new(pools().clone()))
 }
 
 /// Called with the event handle (as the title gave it) when a fence a title waits on with

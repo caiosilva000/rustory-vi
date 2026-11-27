@@ -550,9 +550,30 @@ impl<B: GraphicsBackend> NativeHost<B> {
         let mut buffers = self.buffers.borrow_mut();
         Ok(match buffers.entry(id) {
             std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
-            std::collections::hash_map::Entry::Vacant(e) => e
-                .insert(Rc::new(self.backend.wrap_title_memory(base as *mut u8, len)?))
-                .clone(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                // `VICTORY_TRACE_TEXTURE_MEMORY`: how much of the pool the title had touched when
+                // the whole of it was wrapped. Metal wires a wrapped buffer's pages, the untouched
+                // ones too, when a command buffer uses it (a 4.17 GB pool with 0.57 GB resident
+                // took `wired` up by 4.8 GB in one step, 27 November); compare with the `guest
+                // pool residency` line after it.
+                if std::env::var_os("VICTORY_TRACE_TEXTURE_MEMORY").is_some() {
+                    let resident = self
+                        .memory
+                        .residency()
+                        .into_iter()
+                        .find(|&(pool, _, _)| pool == id)
+                        .map_or(0, |(_, _, resident)| resident);
+                    tracing::info!(
+                        pool = format_args!("{id:#x}"),
+                        len,
+                        resident,
+                        frame = crate::frame::current(),
+                        "pool wrapped for the GPU"
+                    );
+                }
+                e.insert(Rc::new(self.backend.wrap_title_memory(base as *mut u8, len)?))
+                    .clone()
+            }
         })
     }
 

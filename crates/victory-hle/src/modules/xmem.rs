@@ -447,6 +447,27 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
+/// What the title is told it uses: the process footprint, less the memory the host wired ahead of
+/// the GPU (`VICTORY_PIN_POOLS=1`), which is in the footprint without the title having touched it.
+/// `shortcut:` what the title touched of a wired pool is left out too (unknown once wired).
+#[cfg(not(windows))]
+fn title_used(footprint: usize, pinned: usize) -> usize {
+    footprint.saturating_sub(pinned)
+}
+
+/// Bytes of title pools the host has wired ahead of the GPU (none unless `VICTORY_PIN_POOLS=1`).
+#[cfg(not(windows))]
+fn pinned_bytes() -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        victory_gpu::native::pinned_bytes()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+
 /// The title's budget and our process's commit as what it uses. No tools
 /// memory: a retail console.
 // shortcut: all fields are filled whatever the flags ask for, and use is
@@ -467,7 +488,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
         counters.PagefileUsage
     };
     #[cfg(not(windows))]
-    let used = victory_platform::mem::footprint();
+    let used = title_used(victory_platform::mem::footprint(), pinned_bytes());
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
@@ -526,6 +547,17 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn memory_wired_ahead_of_the_gpu_is_not_what_the_title_uses() {
+        const MB: usize = 1 << 20;
+        // Wiring a GiB of untouched pool memory put a GiB in the footprint (measured).
+        assert_eq!(title_used(3_000 * MB, 0), 3_000 * MB);
+        assert_eq!(title_used(3_000 * MB + 1_024 * MB, 1_024 * MB), 3_000 * MB);
+        // Never below zero, whatever the two counters say at the moment they are read.
+        assert_eq!(title_used(100, 1 << 30), 0);
+    }
 
     #[cfg(windows)]
     fn query(address: *const c_void) -> BasicInformation {

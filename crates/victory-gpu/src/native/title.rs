@@ -650,6 +650,12 @@ impl<B: PresentBackend> Title<B> {
                 pageins_per_s,
                 pageouts_per_s,
                 swap_used = sys.swap_used,
+                wired = sys.wired_bytes,
+                free = sys.free_bytes,
+                inactive = sys.inactive_bytes,
+                speculative = sys.speculative_bytes,
+                // The kernel's own reading of the pressure: 1 normal, 2 warning, 4 critical.
+                pressure_level = victory_platform::mem::pressure_level(),
                 "system memory"
             );
         }
