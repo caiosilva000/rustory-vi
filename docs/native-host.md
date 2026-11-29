@@ -2378,3 +2378,12 @@ null views. Indexed (direct and indirect) rectangle-list draws remain deferred i
 (non-indexed indirect rectangle lists already run via `list::draw_rects_indirect`): `lower/rect.rs`
 extrapolates fourth corners from sequential `vertex_id / 3` and `vertex_id % 3`, which would require
 index-buffer pulling and vertex ABI changes for indexed draws.
+
+On the 24 GiB M5 Pro (`series-s`, `--headless --low-memory` with Apple's Metal Shader Converter
+4 dylib), the `<= 18 GB` cutoff that left `VICTORY_METAL_TEXTURE_BUDGET_MB=6144` on 24 GB Macs
+reached 18,801–18,823 MiB allocated in Metal at frame 1,730 (exceeding the 18,186 MiB
+recommended working set with 8,313 MiB of title memory) and hit 21 `OutOfMemory` / 5 `Other`
+command-buffer errors. Lowering `--low-memory` on `<= 24 GB` Macs in `tools/macos/run-native.sh`
+(`default_texture_budget` in `tools/macos/native-binary.sh`) to `3072` MiB kept allocations at
+14,931–15,705 MiB (`footprint_mb=13205` at frame 1,920, 75,803 / 76,900 draws encoded) across a
+300-second run through frame 1,925 with zero GPU errors.

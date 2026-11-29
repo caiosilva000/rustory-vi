@@ -2,7 +2,7 @@
 # Runs Rustory VI and saves a log for the run.
 # Usage: tools/macos/run-native.sh [--headless] [--low-memory] [--seconds N] [--console series-x|series-s] <game folder or .exe>
 #   --headless            no window; frames go to an offscreen layer
-#   --low-memory          defer texture uploads until needed (defaults VICTORY_METAL_TEXTURE_BUDGET_MB=3072 on <=18 GB, else 6144)
+#   --low-memory          defer texture uploads until needed (defaults VICTORY_METAL_TEXTURE_BUDGET_MB=3072 on <=24 GB, else 6144)
 #   --seconds N, --seconds=N stop the run after N decimal seconds (default: run until you close it)
 #   --console MODEL       console model reported to the game (default: series-s on <=24 GB Macs, else series-x)
 # Extra VICTORY_* variables in your environment are passed through
@@ -82,11 +82,7 @@ source tools/macos/native-binary.sh
 if (( low_memory )); then
   export VICTORY_LAZY_TEXTURES=1
   if [[ -z "${VICTORY_METAL_TEXTURE_BUDGET_MB:-}" ]]; then
-    if (( ram_gb <= 18 )); then
-      export VICTORY_METAL_TEXTURE_BUDGET_MB=3072
-    else
-      export VICTORY_METAL_TEXTURE_BUDGET_MB=6144
-    fi
+    export VICTORY_METAL_TEXTURE_BUDGET_MB=$(default_texture_budget "$ram_gb")
   fi
 fi
 [[ -n "$console" ]] || console=$(default_console "$ram_gb")

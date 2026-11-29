@@ -77,12 +77,21 @@ test_low_memory() {
   fixture "$default"
   cat > "$default/x86_64-apple-darwin/release/victory" <<'FIXTURE'
 #!/bin/bash
-printf '%s\n' "$VICTORY_LAZY_TEXTURES" "$@" > "$RECORD"
+printf '%s\n' "$VICTORY_LAZY_TEXTURES:$VICTORY_METAL_TEXTURE_BUDGET_MB" "$@" > "$RECORD"
 FIXTURE
+  local ram_gb want_budget
+  ram_gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+  want_budget=$(source "$scripts/native-binary.sh"; default_texture_budget "$ram_gb")
   run_script run-native.sh --low-memory --console series-x "$input"
   [[ "$rc" == 0 ]] || fail "low-memory launch failed"
-  printf '%s\n' 1 run --execute --console series-x --unimplemented zero "$input" > "$root/expected"
+  printf '%s\n' "1:$want_budget" run --execute --console series-x --unimplemented zero "$input" > "$root/expected"
   cmp "$RECORD" "$root/expected" || fail "low-memory mode did not select the tested settings"
+
+  export VICTORY_METAL_TEXTURE_BUDGET_MB=4096
+  run_script run-native.sh --low-memory --console series-x "$input"
+  [[ "$rc" == 0 ]] || fail "low-memory launch with explicit budget failed"
+  printf '%s\n' '1:4096' run --execute --console series-x --unimplemented zero "$input" > "$root/expected"
+  cmp "$RECORD" "$root/expected" || fail "low-memory mode overwrote explicit texture budget"
 }
 test_invalid_run_options() {
   printf 'native_binary() { touch "$RECORD"; return 1; }\n' > "$repo/tools/macos/native-binary.sh"
