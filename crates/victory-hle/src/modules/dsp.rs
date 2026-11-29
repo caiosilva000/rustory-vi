@@ -497,8 +497,7 @@ pub extern "system" fn XDspDisconnect(dsp: *mut Dsp) -> HRESULT {
 
 /// Whether the synthetic convolution tail (module docs) is turned on; off by
 /// default since it is unverified against a real run, leaving the title's
-/// reverb silent as before. Checked fresh each call, not cached, so tests
-/// can toggle it.
+/// reverb silent as before. Checked for each command.
 fn guess_dsp() -> bool {
     std::env::var_os("VICTORY_GUESS_DSP").is_some()
 }
@@ -539,6 +538,16 @@ pub extern "system" fn XDspActivate(
     status: *mut *const Status,
     stream: *mut *mut Stream,
 ) -> HRESULT {
+    activate(dsp, desc, status, stream, dump_dir())
+}
+
+fn activate(
+    dsp: *mut Dsp,
+    desc: *const StreamDesc,
+    status: *mut *const Status,
+    stream: *mut *mut Stream,
+    dump_dir: Option<PathBuf>,
+) -> HRESULT {
     if status.is_null() || stream.is_null() {
         return E_POINTER;
     }
@@ -559,7 +568,7 @@ pub extern "system" fn XDspActivate(
         "audio DSP stream activated"
     );
     trace_ir(desc);
-    let dump = dump_dir().map(|dir| {
+    let dump = dump_dir.and_then(|dir| {
         if std::fs::create_dir_all(&dir).is_ok() {
             let n = DUMP_ID.fetch_add(1, Ordering::Relaxed);
             dump_ir(&dir, n, desc);
@@ -569,7 +578,6 @@ pub extern "system" fn XDspActivate(
             None
         }
     });
-    let dump = dump.flatten();
     {
         // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
         let dsp = unsafe { &*dsp };
@@ -625,6 +633,15 @@ pub extern "system" fn XDspSubmitCommand(
     command: *const Command,
     ticket: *mut u32,
 ) -> HRESULT {
+    submit(stream, command, ticket, guess_dsp())
+}
+
+fn submit(
+    stream: *mut Stream,
+    command: *const Command,
+    ticket: *mut u32,
+    guess_dsp: bool,
+) -> HRESULT {
     if stream.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
@@ -641,7 +658,7 @@ pub extern "system" fn XDspSubmitCommand(
         dump_block(dir, *n, command.gains, input);
     }
     if !command.output.is_null() {
-        if guess_dsp()
+        if guess_dsp
             && stream.kind == CONVOLUTION
             && !command.input.is_null()
             && let Some(convolver) = stream.convolver.as_mut()
@@ -703,8 +720,6 @@ mod tests {
 
     #[test]
     fn convolution_stream_as_the_title_drives_it() {
-        // SAFETY: no other test reads VICTORY_GUESS_DSP.
-        unsafe { std::env::set_var("VICTORY_GUESS_DSP", "1") };
         let mut base = vec![0u8; 0x10_0000];
         let mut dsp = std::ptr::null_mut();
         assert_eq!(
@@ -729,7 +744,7 @@ mod tests {
             ir: ir.as_ptr(),
         };
         let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
-        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        assert_eq!(activate(dsp, &desc, &mut status, &mut stream, None), S_OK);
         let mut output = vec![1f32; 0x800];
         let input = vec![0.5f32; 0x800];
         let command = Command {
@@ -739,7 +754,7 @@ mod tests {
             reserved: 0,
         };
         let mut ticket = 0;
-        assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+        assert_eq!(submit(stream, &command, &mut ticket, true), S_OK);
         // SAFETY: the stream's status block.
         let (completed, result) = unsafe { ((*status).completed, (*status).result) };
         assert_eq!((completed, result), (ticket, S_OK));
@@ -755,7 +770,7 @@ mod tests {
             ..desc
         };
         assert_eq!(
-            XDspActivate(dsp, &bad, &mut status, &mut stream),
+            activate(dsp, &bad, &mut status, &mut stream, None),
             E_INVALIDARG
         );
         let transform = StreamDesc {
@@ -767,13 +782,11 @@ mod tests {
             ..desc
         };
         assert_eq!(
-            XDspActivate(dsp, &transform, &mut status, &mut stream),
+            activate(dsp, &transform, &mut status, &mut stream, None),
             S_OK
         );
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
-        // SAFETY: set at the top of this test; nothing else reads it.
-        unsafe { std::env::remove_var("VICTORY_GUESS_DSP") };
     }
 
     #[test]
@@ -839,11 +852,6 @@ mod tests {
     fn dump_captures_the_titles_ir_blocks_and_output() {
         let dir = std::env::temp_dir().join(format!("victory-dsp-dump-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        // The dump captures whatever the stream actually wrote, so this
-        // test does not touch VICTORY_GUESS_DSP, which the other test
-        // toggles.
-        // SAFETY: no other test reads VICTORY_DUMP_DSP.
-        unsafe { std::env::set_var("VICTORY_DUMP_DSP", &dir) };
         let mut base = vec![0u8; 0x10_0000];
         let mut dsp = std::ptr::null_mut();
         assert_eq!(
@@ -869,7 +877,10 @@ mod tests {
             ir: ir.as_ptr(),
         };
         let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
-        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        assert_eq!(
+            activate(dsp, &desc, &mut status, &mut stream, Some(dir.clone())),
+            S_OK
+        );
         let mut output = vec![0f32; 0x800];
         let input = vec![0.5f32; 0x800];
         let command = Command {
@@ -879,7 +890,7 @@ mod tests {
             reserved: 0,
         };
         let mut ticket = 0;
-        assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+        assert_eq!(submit(stream, &command, &mut ticket, false), S_OK);
 
         let read_f32 = |name: &str| -> Vec<f32> {
             let bytes = std::fs::read(dir.join(name)).unwrap();
@@ -898,8 +909,6 @@ mod tests {
 
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
-        // SAFETY: set at the top of this test; nothing else reads it.
-        unsafe { std::env::remove_var("VICTORY_DUMP_DSP") };
         let _ = std::fs::remove_dir_all(&dir);
     }
 

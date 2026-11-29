@@ -166,6 +166,7 @@ fn try_build_valu_cs(body: &[u32]) -> Result<HostShader, crate::ShaderError> {
         view_addresses: lowered.view_addresses,
         heap: lowered.heap,
         heap_writes: lowered.heap_writes,
+        heap_textures: lowered.heap_textures,
         view_marks: lowered.view_marks,
     };
 
@@ -1405,6 +1406,7 @@ fn lower_cs32_with(
         view_addresses: lowered.view_addresses,
         heap: lowered.heap,
         heap_writes: lowered.heap_writes,
+        heap_textures: lowered.heap_textures,
         view_marks: lowered.view_marks,
     };
     if let (true, Ok(mut v)) = (

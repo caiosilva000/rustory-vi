@@ -2,17 +2,36 @@
 //! `VICTORY_CONTAINER=<file>` takes the code of a guessed graphics container (`FSPG` part) instead.
 
 fn main() {
+    let mut wave64 = std::env::var_os("VICTORY_WAVE32").is_none();
     let code = if let Ok(path) = std::env::var("VICTORY_CONTAINER") {
         let bytes = std::fs::read(path).expect("readable container");
         let c = victory_shader::Container::parse(&bytes).expect("a container");
-        let part = c.part(victory_shader::FourCC::ACCC).expect("an ACCC part");
-        let word = |at: usize| u32::from_le_bytes(part.data[at..at + 4].try_into().unwrap()) as usize;
-        part.data[16..16 + word(8)].to_vec()
+        if let Some(part) = c.part(victory_shader::FourCC::ACCC) {
+            if part.data.starts_with(b"FSPX") {
+                let p = victory_shader::native::fspx_program(part.data).expect("an FSPX part");
+                wave64 = p.wave64;
+                p.code
+            } else {
+                let word = |at: usize| {
+                    u32::from_le_bytes(part.data[at..at + 4].try_into().unwrap()) as usize
+                };
+                part.data[16..16 + word(8)].to_vec()
+            }
+        } else if let Some(part) = c.part(victory_shader::FourCC::DXIL) {
+            let p = victory_shader::native_programs(part.data)
+                .expect("readable DXIL")
+                .into_iter()
+                .next()
+                .expect("a native program in DXIL");
+            wave64 = p.wave64;
+            p.code
+        } else {
+            panic!("container has neither ACCC nor DXIL");
+        }
     } else {
         let path = std::env::var("VICTORY_PIECE").expect("VICTORY_PIECE names a dumped code piece");
         std::fs::read(path).expect("readable piece")
     };
-    let wave64 = std::env::var_os("VICTORY_WAVE32").is_none();
     match victory_shader::gfx10::decode(&code) {
         Ok(list) => {
             for i in list {

@@ -45,6 +45,7 @@ pub struct Metal {
     /// command buffers that use it (`requestResidency` after each commit), instead of being made
     /// resident again for each one.
     pub(crate) request_residency: bool,
+    pub(crate) bounded_title_buffers: bool,
     /// Command buffers `submit_passes` committed.
     pub(crate) committed: std::cell::Cell<u64>,
     /// Pipeline state pointer to name, kept only when tracing.
@@ -64,8 +65,9 @@ pub struct Metal {
 }
 
 /// The most passes of a submission in one command buffer unless `VICTORY_PASSES_PER_BUFFER` says
-/// otherwise: no limit (0), the whole submission in one, until other Macs than the one it was
-/// measured on (an M4 Pro) have run the split. 1 is the safest value there; see
+/// otherwise: no limit (0), the whole submission in one. Splitting every pass into its own
+/// command buffer (1) without `MTLResidencySet` multiplies per-encoder `useResources` kernel work
+/// and keeps dozens of command buffers live at once, causing `OutOfMemory` on 24 GB Macs; see
 /// docs/native-host.md.
 const PASSES_PER_BUFFER: usize = 0;
 
@@ -304,6 +306,8 @@ impl Metal {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(PASSES_PER_BUFFER),
             request_residency: std::env::var("VICTORY_METAL_REQUEST_RESIDENCY").is_ok_and(|v| v.trim() == "1"),
+            bounded_title_buffers: std::env::var("VICTORY_BOUNDED_POOL_BUFFERS")
+                .map_or(true, |v| v.trim() != "0"),
             committed: Default::default(),
             pipe_names: Default::default(),
             trace_enc: Default::default(),
@@ -352,6 +356,12 @@ impl Metal {
         self
     }
 
+    /// Order GPU accesses explicitly for title buffers that can alias by physical address.
+    pub fn with_bounded_title_buffers(mut self, on: bool) -> Metal {
+        self.bounded_title_buffers = on;
+        self
+    }
+
     /// The heaps' sets alone, whatever the Mac's memory: what [`Metal::new`] chooses on a large one.
     pub fn with_heap_sets(mut self) -> Metal {
         self.residency_sets = sets_supported(&self.dev);
@@ -363,6 +373,41 @@ impl Metal {
     /// resident at once, in bytes (`recommendedMaxWorkingSetSize`).
     pub fn recommended_working_set(&self) -> u64 {
         self.dev.recommendedMaxWorkingSetSize()
+    }
+
+    fn wrap_title_bytes(
+        &self,
+        ptr: *mut u8,
+        len: usize,
+        owner: Option<Box<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Buffer, String> {
+        let p = NonNull::new(ptr.cast()).ok_or("null title memory")?;
+        let dealloc = owner.map(|owner| {
+            let slot = std::sync::Mutex::new(Some(owner));
+            block2::RcBlock::new(move |_: NonNull<std::ffi::c_void>, _: usize| {
+                drop(slot.lock().unwrap_or_else(|e| e.into_inner()).take());
+            })
+        });
+        // SAFETY: caller keeps `ptr..ptr+len` mapped until `owner` drops (if supplied) or while
+        // the buffer and its work live.
+        let buf = unsafe {
+            self.dev
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    p,
+                    len,
+                    MTLResourceOptions::StorageModeShared,
+                    dealloc.as_deref(),
+                )
+        }
+        .ok_or("newBufferWithBytesNoCopy refused the range (alignment or size)")?;
+        self.title_buffer_bytes.fetch_add(len as u64, Ordering::Relaxed);
+        Ok(Buffer {
+            buf,
+            base: ptr,
+            bytes: len as u64,
+            title_bytes: self.title_buffer_bytes.clone(),
+            resident: Default::default(),
+        })
     }
 }
 
@@ -517,26 +562,16 @@ impl ComputeBackend for Metal {
     }
 
     fn wrap_title_memory(&self, ptr: *mut u8, len: usize) -> Result<Buffer, String> {
-        let p = NonNull::new(ptr.cast()).ok_or("null title memory")?;
-        // SAFETY: the caller keeps `ptr..ptr+len` mapped while the buffer and its work live.
-        let buf = unsafe {
-            self.dev
-                .newBufferWithBytesNoCopy_length_options_deallocator(
-                    p,
-                    len,
-                    MTLResourceOptions::StorageModeShared,
-                    None,
-                )
-        }
-        .ok_or("newBufferWithBytesNoCopy refused the range (alignment or size)")?;
-        self.title_buffer_bytes.fetch_add(len as u64, Ordering::Relaxed);
-        Ok(Buffer {
-            buf,
-            base: ptr,
-            bytes: len as u64,
-            title_bytes: self.title_buffer_bytes.clone(),
-            resident: Default::default(),
-        })
+        self.wrap_title_bytes(ptr, len, None)
+    }
+
+    fn wrap_title_memory_with_owner(
+        &self,
+        ptr: *mut u8,
+        len: usize,
+        owner: Box<dyn std::any::Any + Send + Sync>,
+    ) -> Result<Buffer, String> {
+        self.wrap_title_bytes(ptr, len, Some(owner))
     }
 
     fn host_buffer(&self, len: usize) -> Result<(Buffer, *mut u8), String> {

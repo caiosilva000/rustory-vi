@@ -1860,6 +1860,7 @@ fn native_info(desc: &ResourceDesc, memory: *const u8) -> Option<crate::native::
         height: desc.height,
         depth_or_layers: u32::from(desc.depth_or_array_size),
         flags: desc.flags,
+        automatic_layout: desc.layout == 0,
         layout: layout.planes.first()?.layout.clone(),
         memory,
         size: usize::try_from(layout.size).ok()?,

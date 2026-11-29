@@ -105,6 +105,7 @@ function tomsec(v,   n) {
   if (line ~ /^console  /) { console = line; sub(/^console +/, "", console) }
   if (line ~ /^# exit code /) exitcode = $4
   if (line ~ /^# stopped by --seconds/) timedout = 1
+  if (line ~ /^swap (growth )?guard:/) swapguard = line
   if (line ~ /the world.s first frame/ && world == "" && match(line, /frame=[0-9]+/)) world = substr(line, RSTART + 6, RLENGTH - 6)
   if (line ~ /profile at [0-9.]+s:/) { np = 0; prof = line }
   else if (line ~ /[ ]profile .* calls [0-9]+ total/) { np++; pl[np] = line }
@@ -145,6 +146,7 @@ function metrics(   i, k, w, nw, v, r, u, kd, d, end) { # the --compare rows, on
   for (d in drop) emit("drop", d, drop[d])
   if (exc != "") { end = exc; sub(/.* at /, "", end); sub(/ .*/, "", end); end = "fault at " end }
   else if (exitcode == 139) end = "SIGSEGV"
+  else if (swapguard != "") end = "swap guard"
   else if (timedout) end = "time limit"
   else if (nend) end = "watchdog/kill line"
   else if (exitcode != "") end = "exit code " exitcode
@@ -221,8 +223,13 @@ END {
 
   print "-- how it ended"
   if (exc != "") printf "  %s\n  (at +%.1fs, frame~%d)\n", substr(exc, 1, 120), exct, excf
+  if (swapguard != "") print "  " swapguard
   for (i = 1; i <= nend && i <= 3; i++) print "  " endl[i]
-  if (exc == "" && !nend) print "  no unhandled exception or watchdog line (killed by --seconds or clean exit)"
+  if (exc == "" && !nend && swapguard == "") {
+    if (timedout) print "  stopped by --seconds"
+    else if (exitcode != "") print "  exit code " exitcode
+    else print "  no exit line recorded"
+  }
   printf "  last frame reached: %d\n\n", curframe
 
   if (prof != "") {
@@ -316,7 +323,6 @@ metal: command buffer failed: NSError { code: 2, "Caused GPU Hang Error (0000000
 VIctory: unhandled exception 0xc0000005 at image+0x1234 [0]
 LOG
   out=$(summarise "$f")
-  rm -f "$f"
   chk() { printf '%s\n' "$out" | grep -q -- "$1" || { echo "self-test FAIL: missing '$1'"; ok=0; }; }
   chk '32.0 fps'; chk '12.50 ms  frame=100 stage="pixel"'; chk '2 .*indirect execution dropped'
   chk 'Hang=1'; chk 'unhandled exception 0xc0000005 at image+0x1234'; chk 'last frame reached: 128'
@@ -325,6 +331,12 @@ LOG
   chk 'at frame~128..128 (first t=+3.1s)'
   chk 'output fell back to silence t=+3.5s frame~128 (AudioQueueStart failed with OSStatus N)'
   chk 'mixer seconds: 1, spatial stream activations: 1, DSP connects: 0, DSP streams: 0'
+  printf '%s\n' 'swap growth guard: system swap grew 4346 MiB; stopping the run' '# exit code 143' > "$f"
+  out=$(summarise "$f")
+  chk 'swap growth guard: system swap grew 4346 MiB; stopping the run'
+  out=$(summarise "$f" kv)
+  chk $'row\tended\tswap guard'
+  rm -f "$f"
   [ "$ok" = 1 ] && echo "self-test ok" || { printf '%s\n' "$out"; exit 1; }
 }
 

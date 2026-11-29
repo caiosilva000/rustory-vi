@@ -222,6 +222,7 @@ fn program() -> HostShader {
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
+        heap_textures: l.heap_textures,
         view_marks: l.view_marks,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -466,6 +467,7 @@ fn root_views_read_their_copy_and_zeros_past_it() {
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
+        heap_textures: l.heap_textures,
         view_marks: l.view_marks,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -610,6 +612,7 @@ fn writes_through_views_mark_their_pages() {
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
+        heap_textures: l.heap_textures,
         view_marks: l.view_marks,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -736,6 +739,7 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
     assert!(!table.view_marks, "a table read marks nothing");
     let l = lower_with(RootType::ResourceHeap, Vec::new(), 32);
     assert!(l.view_marks && l.heap, "a heap-direct read is marked");
+    assert!(l.heap_textures, "the heap-direct read is a texture");
     let shader = HostShader {
         splits: Vec::new(),
         table_entries: l.table_entries,
@@ -752,6 +756,7 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
+        heap_textures: l.heap_textures,
         view_marks: l.view_marks,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {

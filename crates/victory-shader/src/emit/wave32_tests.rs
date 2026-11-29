@@ -421,13 +421,17 @@ fn a_barrier_block_behind_a_branch_on_an_lds_word_read_after_a_barrier() {
         assert!(refused(program(&in_block, &[], &[], false)));
         assert!(refused(program(&[], &in_block, &[], false)));
     }
-    // `ds_append` (its address is M0's) counts as a write to any word, but a console wave the
-    // host splits refuses it first.
+    // `ds_append` (its address is M0's) counts as a write to any word in `barrier_reads`, so in
+    // the convergent entry phase (`after_barrier`) it now translates across split halves and then
+    // causes the subsequent `v_readlane_b32` in the branch on that LDS word to fail with
+    // `DIVERGENT_EXCHANGE`, while placing `ds_append` inside the divergent block stays refused by
+    // `ds_append`.
     let append = |r: Result<Lowered, crate::ShaderError>| match r {
         Err(crate::ShaderError::Unsupported { what, .. }) => what.starts_with("ds_append"),
         _ => false,
     };
-    assert!(append(program(&APPEND, &[], &[], false)));
+    assert!(refused(program(&APPEND, &[], &[], false)));
+    assert!(append(program(&[], &APPEND, &[], false)));
     // Another wave that passes the barrier on a path without the read, or a barrier instruction
     // of its own, writes the word and ends early.
     assert!(refused(program(&[], &[], &WORD_0, false)));

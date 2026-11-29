@@ -677,13 +677,14 @@ impl<'a> Lanes<'a> {
                 l.kills.insert(def);
             }
         }
+        let mut memo = HashMap::new();
         for inst in blocks.iter().flat_map(|b| &b.insts) {
             if let Fields::Valu(v) = &inst.fields
                 && inst.name() == "v_readlane_b32"
                 && let [Operand::Vector { reg, .. }, lane] = v.src[..]
                 && let Some(lane) = lane_of(lane)
                 && let Some(spill) = inst.read(Reg::V(reg))
-                && let Ok(Some(s)) = l.spilled(spill, lane, &mut Vec::new())
+                && let (Ok(Some(s)), _) = l.spilled(spill, lane, &mut Set::default(), &mut memo)
                 && let Some(&(_, r)) = inst.writes.first()
             {
                 match s {
@@ -699,52 +700,115 @@ impl<'a> Lanes<'a> {
         Ok(l)
     }
 
-    /// What lane `lane` of VGPR value `v` holds when `v_writelane_b32` put
-    /// an SGPR or scalar constant there: `Ok(None)` for a phi in `seen`
-    /// (being resolved).
-    fn spilled(&self, v: Value, lane: u32, seen: &mut Vec<Value>) -> Result<Option<Spilled>, ()> {
-        if let Some(&(b, i)) = self.phis.get(&v) {
-            if seen.contains(&v) {
-                return Ok(None);
+    fn canonical_scalar(&self, mut v: Value) -> Value {
+        let def = |x: Value| self.defs.get(&x).map(|&(b, i)| &self.p.blocks[b].insts[i]);
+        for _ in 0..16 {
+            if let Some(&r) = self.restored.get(&v) {
+                v = r;
+                continue;
             }
-            seen.push(v);
+            if let Some(inst) = def(v)
+                && let Some(c) = copied(inst, v, def)
+            {
+                v = c;
+                continue;
+            }
+            break;
+        }
+        v
+    }
+
+    /// What lane `lane` of VGPR value `v` holds when `v_writelane_b32` put
+    /// an SGPR or scalar constant there: `Ok(None)` for a phi already in `seen`.
+    /// Returns `(result, acyclic)`: only acyclic subtrees are safe to memoize across
+    /// distinct `seen` sets.
+    fn spilled(
+        &self,
+        v: Value,
+        lane: u32,
+        seen: &mut Set<Value>,
+        memo: &mut HashMap<(Value, u32), Result<Option<Spilled>, ()>>,
+    ) -> (Result<Option<Spilled>, ()>, bool) {
+        if let Some(&cached) = memo.get(&(v, lane)) {
+            return (cached, true);
+        }
+        if let Some(&(b, i)) = self.phis.get(&v) {
+            if !seen.insert(v) {
+                return (Ok(None), false);
+            }
             let mut found = None;
+            let mut failed = false;
+            let mut acyclic = true;
             for &a in &self.p.blocks[b].phis[i].args {
-                if let Some(s) = self.spilled(a, lane, seen)? {
-                    if found.is_some_and(|f| f != s) {
-                        return Err(());
+                let (r, sub_acyclic) = self.spilled(a, lane, seen, memo);
+                acyclic &= sub_acyclic;
+                match r {
+                    Ok(Some(s)) => match found {
+                        Some(f) if f == s => {}
+                        Some(Spilled::Value(fv))
+                            if matches!(s, Spilled::Value(sv) if self.canonical_scalar(fv) == self.canonical_scalar(sv)) =>
+                        {
+                            found = Some(Spilled::Value(self.canonical_scalar(fv)));
+                        }
+                        Some(_) => {
+                            failed = true;
+                            break;
+                        }
+                        None => found = Some(s),
+                    },
+                    Ok(None) => {}
+                    Err(()) => {
+                        failed = true;
+                        break;
                     }
-                    found = Some(s);
                 }
             }
-            return Ok(found);
+            let res = if failed { Err(()) } else { Ok(found) };
+            if failed || acyclic {
+                memo.insert((v, lane), res);
+            }
+            return (res, acyclic);
         }
-        let &(b, i) = self.defs.get(&v).ok_or(())?;
+        let Some(&(b, i)) = self.defs.get(&v) else {
+            return (Err(()), true);
+        };
         let inst = &self.p.blocks[b].insts[i];
         let Fields::Valu(w) = &inst.fields else {
-            return Err(());
+            return (Err(()), true);
         };
         let (Some(Operand::Vector { reg, .. }), [value, at]) = (w.dst, &w.src[..]) else {
-            return Err(());
+            return (Err(()), true);
         };
         if inst.name() != "v_writelane_b32" {
-            return Err(());
+            return (Err(()), true);
         }
-        if lane_of(*at).ok_or(())? != lane {
-            return self.spilled(inst.read(Reg::V(reg)).ok_or(())?, lane, seen);
+        let Some(at_lane) = lane_of(*at) else {
+            return (Err(()), true);
+        };
+        let (res, acyclic) = if at_lane != lane {
+            match inst.read(Reg::V(reg)) {
+                Some(old) => self.spilled(old, lane, seen, memo),
+                None => (Err(()), true),
+            }
+        } else {
+            let r = match *value {
+                Operand::Scalar { code: NULL, .. } => Ok(Some(Spilled::Const(0))),
+                Operand::Scalar { code, .. } => inst
+                    .read(Reg::S(code))
+                    .map(|sv| Some(Spilled::Value(sv)))
+                    .ok_or(()),
+                Operand::Const(c) => crate::resource::inline(c)
+                    .map(|x| Some(Spilled::Const(x)))
+                    .ok_or(()),
+                Operand::Literal(x) => Ok(Some(Spilled::Const(x))),
+                _ => Err(()),
+            };
+            (r, true)
+        };
+        if res.is_err() || acyclic {
+            memo.insert((v, lane), res);
         }
-        match *value {
-            Operand::Scalar { code: NULL, .. } => Ok(Some(Spilled::Const(0))),
-            Operand::Scalar { code, .. } => inst
-                .read(Reg::S(code))
-                .map(|v| Some(Spilled::Value(v)))
-                .ok_or(()),
-            Operand::Const(c) => crate::resource::inline(c)
-                .map(|x| Some(Spilled::Const(x)))
-                .ok_or(()),
-            Operand::Literal(x) => Ok(Some(Spilled::Const(x))),
-            _ => Err(()),
-        }
+        (res, acyclic)
     }
 
     fn reset(&mut self) {
@@ -878,6 +942,18 @@ impl<'a> Lanes<'a> {
             }
         }
         self.exec_copies_at_joins();
+        for b in 0..p.blocks.len() {
+            let phis = &p.blocks[b].phis;
+            let find = |r: Reg| phis.iter().find(|ph| ph.reg == r).map(|ph| ph.value);
+            if let Some(lo) = find(Reg::S(EXEC)) {
+                let hi = if p.wave64 { find(Reg::S(EXEC + 1)) } else { Some(lo) };
+                if let Some(hi) = hi
+                    && !self.masks.contains_key(&(lo, hi))
+                {
+                    let _ = self.mask((lo, hi));
+                }
+            }
+        }
         (execs, kill_lanes)
     }
 
@@ -1080,11 +1156,45 @@ impl<'a> Lanes<'a> {
             .any(|a| matches!(a, Atom::Opaque(_)))
     }
 
+    fn bitreplicate(x: u32) -> u64 {
+        (0..32u32)
+            .filter(|i| x >> i & 1 != 0)
+            .fold(0u64, |acc, i| acc | 3 << (2 * i))
+    }
+
     fn half_const(op: &Operand) -> Option<u32> {
         match *op {
             Operand::Scalar { code: NULL, .. } => Some(0),
             Operand::Const(c) => crate::resource::inline(c),
             Operand::Literal(x) => Some(x),
+            _ => None,
+        }
+    }
+
+    /// 32-bit source copied or 3-XOR swapped into half `v` of a wave32 `s_mov_b64` / `s_xor_b64`.
+    fn wave32_pair_copy(&self, inst: &Inst, v: Value) -> Option<Value> {
+        if self.p.wave64 || inst.write(Reg::S(EXEC)).is_some() {
+            return None;
+        }
+        let half = inst.writes.iter().position(|&(_, x)| x == v)? as u8;
+        let def = |x: Value| self.defs.get(&x).map(|&(b, i)| &self.p.blocks[b].insts[i]);
+        match (inst.name(), &inst.fields) {
+            ("s_mov_b64", Fields::Sop { src, .. }) => match src.as_slice() {
+                [Operand::Scalar { code, .. }]
+                    if *code != NULL && *code != EXEC + 1 && (*code != EXEC || half == 0) =>
+                {
+                    inst.read(Reg::S(code + half))
+                }
+                _ => None,
+            },
+            ("s_xor_b64", Fields::Sop { src, .. }) => {
+                if src.iter().any(|op| {
+                    matches!(*op, Operand::Scalar { code, .. } if code == EXEC || code == EXEC + 1)
+                }) {
+                    return None;
+                }
+                xored_back(inst, half, def)
+            }
             _ => None,
         }
     }
@@ -1096,6 +1206,9 @@ impl<'a> Lanes<'a> {
         let def = |x: Value| self.defs.get(&x).map(|&(b, i)| &p.blocks[b].insts[i]);
         let copy = |v: Value| {
             let inst = def(v)?;
+            if let Some(orig) = self.wave32_pair_copy(inst, v) {
+                return Some(orig);
+            }
             xored_back(inst, inst.writes.iter().position(|&(_, x)| x == v)? as u8, def)
         };
         let lo = copy(k.0)?;
@@ -1108,11 +1221,11 @@ impl<'a> Lanes<'a> {
         if let Some(&s) = self.restored.get(&v) {
             return Some(s);
         }
-        if !self.p.wave64 {
-            return None;
-        }
         let &(b, i) = self.defs.get(&v)?;
         let inst = &self.p.blocks[b].insts[i];
+        if !self.p.wave64 {
+            return self.wave32_pair_copy(inst, v);
+        }
         let Fields::Sop { src, .. } = &inst.fields else {
             return None;
         };
@@ -1174,6 +1287,31 @@ impl<'a> Lanes<'a> {
                             let m = (if c <= 192 { c - 128 } else { 192 - c }) as u64;
                             let high = inst.writes.iter().position(|&(_, x)| x == v)? == 1;
                             return Some((m >> (32 * u8::from(high))) as u32);
+                        }
+                        // Bitreplicate: bit i of a replicated to bits 2i and 2i+1 of a 64-bit mask.
+                        ("s_bitreplicate_b64_b32", [a]) => {
+                            let m = Self::bitreplicate(Self::half_const(a)?);
+                            let high = inst.writes.iter().position(|&(_, x)| x == v)? == 1;
+                            return Some((m >> (32 * u8::from(high))) as u32);
+                        }
+                        // Half-word packing of constants.
+                        ("s_pack_ll_b32_b16", [a, c]) => {
+                            return Some(
+                                (Self::half_const(a)? & 0xFFFF)
+                                    | ((Self::half_const(c)? & 0xFFFF) << 16),
+                            );
+                        }
+                        ("s_pack_lh_b32_b16", [a, c]) => {
+                            return Some(
+                                (Self::half_const(a)? & 0xFFFF)
+                                    | (Self::half_const(c)? & 0xFFFF_0000),
+                            );
+                        }
+                        ("s_pack_hh_b32_b16", [a, c]) => {
+                            return Some(
+                                (Self::half_const(a)? >> 16)
+                                    | (Self::half_const(c)? & 0xFFFF_0000),
+                            );
                         }
                         ("s_mov_b32", [a]) => {
                             if let Some(c) = Self::half_const(a) {
@@ -1751,6 +1889,18 @@ impl<'a> Lanes<'a> {
                 _ => {}
             }
         }
+        if self.p.wave64
+            && inst.name() == "s_bitreplicate_b64_b32"
+            && let Some(c) = src.first().and_then(Self::half_const)
+        {
+            let r = self.constant(Self::bitreplicate(c));
+            return Some(SopMasks {
+                dst: dst.map(|d| (d, r)),
+                exec: exec_out.map(|e| (e, r)),
+                derived: exec_out.is_some(),
+                scc: None,
+            });
+        }
         let width = if self.p.wave64 { "_b64" } else { "_b32" };
         let op = inst.name().strip_prefix("s_")?.strip_suffix(width)?;
         let (save, f) = match (op.strip_suffix("_saveexec"), op.strip_suffix("_wrexec")) {
@@ -1864,21 +2014,99 @@ impl<'a> Lanes<'a> {
         let name = inst.name();
         match &inst.fields {
             Fields::Sop { dst, src, imm } => {
-                let mut takes_mask = false;
-                let extra = dst.as_ref().filter(|_| name.starts_with("s_cmov"));
-                for s in src.iter().chain(extra) {
-                    if let Operand::Scalar { code, .. } = *s
-                        && code != NULL
-                        && let Some(k) = self.key(|r| inst.read(r), code)
-                    {
-                        let u = self.unwrap_key(k);
-                        let phi = self.phis.contains_key(&u.0) || self.phis.contains_key(&u.1);
-                        takes_mask |= self.derives_mask(u, 8)
-                            || phi && !self.joins_loaded(u) && self.mask(u).1;
-                    }
-                }
                 let touches_exec =
                     inst.write(Reg::S(EXEC)).is_some() || inst.read(Reg::S(EXEC)).is_some();
+                let width_suffix = if self.p.wave64 { "_b64" } else { "_b32" };
+                let cmp_width = if self.p.wave64 { "64" } else { "32" };
+                let is_eq_cmp = inst.write(Reg::Scc).is_some()
+                    && (name
+                        .strip_prefix("s_cmp_")
+                        .and_then(|r| r.strip_suffix(cmp_width))
+                        .is_some_and(|r| {
+                            r == "eq_u"
+                                || r == "lg_u"
+                                || !self.p.wave64 && (r == "eq_i" || r == "lg_i")
+                        })
+                        || (!self.p.wave64
+                            && name.strip_prefix("s_cmpk_").is_some_and(|r| {
+                                matches!(r, "eq_i32" | "lg_i32" | "eq_u32" | "lg_u32")
+                            })));
+                let is_sop_op = (!self.p.wave64 && matches!(name, "s_movk_i32" | "s_cmovk_i32"))
+                    || (self.p.wave64 && name == "s_bitreplicate_b64_b32")
+                    || name
+                        .strip_prefix("s_")
+                        .and_then(|o| o.strip_suffix(width_suffix))
+                        .map(|o| {
+                            o.strip_suffix("_saveexec")
+                                .or_else(|| o.strip_suffix("_wrexec"))
+                                .unwrap_or(o)
+                        })
+                        .is_some_and(|f| {
+                            matches!(
+                                f,
+                                "mov"
+                                    | "cmov"
+                                    | "not"
+                                    | "wqm"
+                                    | "cselect"
+                                    | "and"
+                                    | "or"
+                                    | "xor"
+                                    | "andn2"
+                                    | "orn2"
+                                    | "andn1"
+                                    | "orn1"
+                                    | "nand"
+                                    | "nor"
+                                    | "xnor"
+                            )
+                        });
+                if !self.p.wave64
+                    && inst.write(Reg::S(EXEC)).is_none()
+                    && matches!(name, "s_mov_b64" | "s_xor_b64")
+                {
+                    let writes: Vec<(u8, Value)> = inst
+                        .writes
+                        .iter()
+                        .filter_map(|&(r, w)| match r {
+                            Reg::S(c) if c != EXEC && c != EXEC + 1 => Some((c, w)),
+                            _ => None,
+                        })
+                        .collect();
+                    for (_, dst_v) in writes {
+                        if let Some(orig) = self.wave32_pair_copy(inst, dst_v) {
+                            let u = self.unwrap_key((orig, orig));
+                            let phi = self.phis.contains_key(&u.0) || self.phis.contains_key(&u.1);
+                            let has = self.derives_mask(u, 8)
+                                || (phi && !self.joins_loaded(u) && self.mask(u).1);
+                            if has {
+                                let (m, d) = self.mask(u);
+                                if d {
+                                    self.masks.insert((dst_v, dst_v), m);
+                                    if exec.is_some_and(|e| self.b.implies(m, e)) {
+                                        self.active.insert(dst_v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                let mut takes_mask = false;
+                if touches_exec || is_sop_op || is_eq_cmp {
+                    let extra = dst.as_ref().filter(|_| name.starts_with("s_cmov"));
+                    for s in src.iter().chain(extra) {
+                        if let Operand::Scalar { code, .. } = *s
+                            && code != NULL
+                            && let Some(k) = self.key(|r| inst.read(r), code)
+                        {
+                            let u = self.unwrap_key(k);
+                            let phi = self.phis.contains_key(&u.0) || self.phis.contains_key(&u.1);
+                            takes_mask |= self.derives_mask(u, 8)
+                                || phi && !self.joins_loaded(u) && self.mask(u).1;
+                        }
+                    }
+                }
                 if (takes_mask || touches_exec)
                     && let Some(r) = self.sop(inst).filter(|r| r.derived)
                 {
@@ -3137,6 +3365,81 @@ mod tests {
             true,
         );
         assert!(has_any_opaque(&structure(&p).unwrap()));
+    }
+
+    #[test]
+    fn wave32_pair_moves_and_xor_swaps_preserve_masks_without_opaque() {
+        let p = build(
+            &[
+                0xD4C4_000A,
+                0x0002_0090, // v_cmp_gt_u32 s10, 16, v0
+                0xBE8B_0385, // s_mov_b32 s11, 5 (data in odd half)
+                0xBE8C_040A, // s_mov_b64 s[12:13], s[10:11]
+                0x898E_0C0E, // s_xor_b64 s[14:15], s[14:15], s[12:13]
+                0x898C_0C0E, // s_xor_b64 s[12:13], s[14:15], s[12:13]
+                0x898E_0C0E, // s_xor_b64 s[14:15], s[14:15], s[12:13] (s14 == s10)
+                0xBE86_3C0E, // s_and_saveexec_b32 s6, s14
+                0xBF88_0001, // s_cbranch_execz 1
+                0x7E02_0281, // v_mov_b32 v1, 1
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let s = structure(&p).unwrap();
+        assert!(!has_any_opaque(&s));
+        let swapped = p.blocks[0].insts[5].write(Reg::S(14)).unwrap();
+        assert!(s.masks.contains_key(&swapped));
+    }
+
+    #[test]
+    fn s_cmp_lt_i32_on_data_phi_does_not_pollute_masks() {
+        let p = build(
+            &[
+                0xBE88_0381, // s_mov_b32 s8, 1
+                0xBF06_8000, // s_cmp_eq_u32 s0, 0
+                0xBF85_0002, // s_cbranch_scc1 join
+                0xD4C4_0008,
+                0x0002_0090, // v_cmp_gt_u32 s8, 16, v0
+                // join:
+                0xBF04_8008, // s_cmp_lt_i32 s8, 0
+                0xBF84_0001, // s_cbranch_scc0 end
+                0x7E02_0281, // v_mov_b32 v1, 1
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let s = structure(&p).unwrap();
+        let phi = p.blocks[2].phis.iter().find(|ph| ph.reg == Reg::S(8)).unwrap().value;
+        assert!(!s.masks.contains_key(&phi));
+    }
+
+    #[test]
+    fn loop_exec_phi_without_block_read_resolves_in_masks() {
+        // Block 0 jumps past latch header Block 1 (which has no EXEC read) into loop body Block 2;
+        // Block 2 branches back to Block 1, creating an EXEC phi in Block 1 untouched by its insts.
+        let p = build(
+            &[
+                0xBE84_0380, // s_mov_b32 s4, 0
+                0xBF82_0002, // s_branch header (skip latch)
+                // latch (Block 1, no EXEC read):
+                0xBF07_8404, // s_cmp_lg_u32 s4, 4
+                0x7D84_0080, // header (Block 2): v_cmp_eq_u32 vcc, 0, v0
+                0xBE88_246A, // s_and_saveexec_b64 s[8:9], vcc
+                0x7E02_0281, // v_mov_b32 v1, 1
+                0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+                0x8004_8104, // s_add_u32 s4, s4, 1
+                0xBF06_8404, // s_cmp_eq_i32 s4, 4
+                0xBF84_FFF8, // s_cbranch_scc0 latch
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        for phi in p.blocks.iter().flat_map(|b| &b.phis) {
+            if phi.reg == Reg::S(EXEC) {
+                assert!(s.masks.contains_key(&phi.value), "missing EXEC phi {:?}", phi.value);
+            }
+        }
     }
 
     /// [`Bools::vars`] as it was: lists of the nodes and variables seen.

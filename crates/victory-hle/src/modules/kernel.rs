@@ -725,14 +725,17 @@ mod host {
     pub(super) fn exit(code: i32) -> ! {
         #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
         crate::host_posix::ucrt::run_exit_handlers();
+        victory_core::run_shutdown();
         std::process::exit(code)
     }
 
     pub(super) fn abort() -> ! {
+        victory_core::run_shutdown();
         std::process::abort()
     }
 
     pub(super) fn terminate_process(_: *mut c_void, code: u32) -> i32 {
+        victory_core::run_shutdown();
         std::process::exit(code as i32)
     }
 

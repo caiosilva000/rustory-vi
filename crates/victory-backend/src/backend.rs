@@ -126,6 +126,16 @@ pub trait ComputeBackend {
     fn create_fence(&self, initial: u64) -> Result<Self::Fence, String>;
     /// Wrap `ptr..ptr+len` (page-aligned) without copying; it stays mapped while the buffer lives.
     fn wrap_title_memory(&self, ptr: *mut u8, len: usize) -> Result<Self::Buffer, String>;
+    /// Wrap `ptr..ptr+len` (page-aligned) without copying and keep `_owner` alive until the GPU
+    /// buffer and every submission referencing it have finished.
+    fn wrap_title_memory_with_owner(
+        &self,
+        ptr: *mut u8,
+        len: usize,
+        _owner: Box<dyn std::any::Any + Send + Sync>,
+    ) -> Result<Self::Buffer, String> {
+        self.wrap_title_memory(ptr, len)
+    }
     /// The bytes of GPU memory the device holds for this process now, where the backend knows
     /// (Metal's `currentAllocatedSize`), for memory measurements.
     fn allocated_bytes(&self) -> u64 {

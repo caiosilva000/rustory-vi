@@ -575,6 +575,9 @@ impl<B: PresentBackend> Title<B> {
             linear_bytes,
             evictable,
             evictable_bytes,
+            // Textures put off at their first view and not named by a draw since
+            // (`VICTORY_LAZY_TEXTURES`).
+            deferred = self.host.deferred_count(),
             cleared = self.host.cleared(),
             unset_roots = self.host.unset_roots(),
             no_targets = self.host.no_targets(),

@@ -7,12 +7,14 @@
 //! the process never mapped, and the results are read from the pool's own mapping. Skipped without
 //! the Metal Shader Converter.
 
+use crate::native::addr;
 use crate::native::list::NativeList;
-use crate::native::memory::{PoolInfo, PoolObserver};
+use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
 use crate::native::shaders;
 use crate::native::state::Graphics;
 use crate::native::title::{Pipe, Title};
 use std::sync::Arc;
+use victory_backend::backend::ComputeBackend;
 use victory_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc, Topology};
 use victory_metal::mem::Alias;
 use victory_metal::metal::Metal;
@@ -300,6 +302,46 @@ fn computed_addresses_read_and_write_the_pool_at_its_title_addresses() {
     dispatch(&mut t, &cs, &[a, b, c, d], false);
     check_computed(&f, 0x2_0000, 0x6_0000);
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
+
+#[test]
+fn computed_addresses_wrap_only_the_mapped_window_of_a_large_pool() {
+    if title().is_none() {
+        return;
+    }
+    let metal = Metal::new().unwrap().with_bounded_title_buffers(true);
+    let mut t = Title::new(metal, Arc::new(PoolTable::default()));
+    let window = addr::WINDOW as usize;
+    let window_start = 2 * window;
+    let len = 4 * window;
+    let mem = Alias::new(len).unwrap();
+    let info = PoolInfo { id: 1, base: mem.primary as usize, len, memory_entry: None };
+    let f = Fixture { mem, info };
+    let m = t.host.memory();
+    m.pool_created(&f.info);
+    m.mapped(VA_A as usize, 0x8_0000, &f.info, window_start + 0x2_0000);
+    m.mapped(VA_B as usize, 0x2_0000, &f.info, window_start);
+    let (src_at, dst_at) = (window_start + 0x2_0000, window_start + 0x6_0000);
+    f.put(dst_at, &[CANARY; 512]);
+    prepare_computed(&f, src_at, dst_at);
+    f.put(window_start + 0x100, &[0xBEEFu32]);
+    let mut copy = NativeList::default();
+    copy.copy_buffer_region(VA_A + 0x4_0000, VA_A, 64 * 4);
+    super::run(&t.host, &[&copy]);
+    assert_eq!(f.get(dst_at, 64), f.get(src_at, 64));
+    assert_eq!(t.host.backend.memory_usage().title_buffers, 16 << 20);
+    f.put(dst_at, &[CANARY; 512]);
+    prepare_computed(&f, src_at, dst_at);
+    let [a, b] = halves(VA_A);
+    let [c, d] = halves(VA_A + 0x4_0000);
+    dispatch(&mut t, &shader(COMPUTED, 4), &[a, b, c, d], false);
+    check_computed(&f, src_at, dst_at);
+    let wrapped = addr::WINDOW + addr::PAGE;
+    assert_eq!(t.host.backend.memory_usage().title_buffers, wrapped);
+
+    super::run(&t.host, &[&copy]);
+    assert_eq!(f.get(dst_at, 64), f.get(src_at, 64));
+    assert_eq!(t.host.backend.memory_usage().title_buffers, wrapped);
 }
 
 /// `s_absdiff_i32` on the GPU: |S0 - S1| of the 32-bit (wrapping) difference read as signed,
@@ -998,6 +1040,28 @@ const ADDTID_WAVE64: &[u32] = &[
     0xBF81_0000, // s_endpgm
 ];
 
+/// `ds_append` and `ds_consume` in a wave64 group of 64 (two host waves on Metal): 40 of 64 lanes
+/// (all 32 in the lower half, 8 in the upper) append twice at M0 = 8, then all 64 consume it.
+const APPEND_WAVE64: &[u32] = &[
+    0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
+    0x7E06_02C1, // v_mov_b32_e32 v3, -1
+    0x7E0C_02C1, // v_mov_b32_e32 v6, -1
+    0x7D88_00A8, // v_cmp_gt_u32_e32 vcc, 40, v0
+    0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+    0xBEFC_0388, // s_mov_b32 m0, 8
+    0xD8F8_0000, 0x0300_0000, // ds_append v3
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xD8F8_0000, 0x0600_0000, // ds_append v6
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0x88FE_047E, // s_or_b64 exec, exec, s[4:5]
+    0xDC70_8400, 0x0000_0301, // global_store_dword v1, v3, s[0:1] offset:1024
+    0xDC70_8500, 0x0000_0601, // global_store_dword v1, v6, s[0:1] offset:1280
+    0xD8F4_0000, 0x0900_0000, // ds_consume v9
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xDC70_8600, 0x0000_0901, // global_store_dword v1, v9, s[0:1] offset:1536
+    0xBF81_0000, // s_endpgm
+];
+
 /// `words` as one compute group of `threads` with 512 bytes of LDS and `s[0:1]` a root constant
 /// pair, translated with the host's options, run once with `s[0:1]` = `VA_A`.
 fn run_with_lds(t: &mut Title<Metal>, words: &[u32], wave64: bool, threads: u32) {
@@ -1055,6 +1119,12 @@ fn lds_append_consume_and_addtid_follow_m0_on_the_gpu() {
     let ids: Vec<u32> = (0..64).collect();
     assert_eq!(f.get(0x2_0000 + 1024, 64), ids, "wave64 ds_write_addtid_b32");
     assert_eq!(f.get(0x2_0000 + 1280, 64), ids, "wave64 ds_read_addtid_b32");
+    run_with_lds(&mut t, APPEND_WAVE64, true, 64);
+    let first64: Vec<u32> = (0..64).map(|i| if i < 40 { 0 } else { u32::MAX }).collect();
+    let second64: Vec<u32> = (0..64).map(|i| if i < 40 { 40 } else { u32::MAX }).collect();
+    assert_eq!(f.get(0x2_0000 + 1024, 64), first64, "wave64 first ds_append");
+    assert_eq!(f.get(0x2_0000 + 1280, 64), second64, "wave64 second ds_append");
+    assert_eq!(f.get(0x2_0000 + 1536, 64), vec![80; 64], "wave64 ds_consume");
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 }
 
@@ -1144,5 +1214,336 @@ fn a_descriptor_with_its_stride_cleared_reads_the_view_raw_on_the_gpu() {
     l.dispatch(1, 1, 1).unwrap();
     super::run(&t.host, &[&l]);
     assert_eq!(f.get(0x2_2000, 32), src[..32]);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
+
+#[test]
+fn non_1d_compute_sample_and_integer_pack_run_through_msc() {
+    use victory_shader::native::{ResourceType, UsedResource};
+
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+
+    // 1. 2D [8, 8, 1] compute shader with `image_sample`: MSC would refuse non-1D threadgroups
+    // with IRError code 7 unless lowered to 1D [64, 1, 1] with reconstructed (tid.x, tid.y).
+    let sample_cs: &[u32] = &[
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xF40C_0202, 0xFA00_0000, // s_load_dwordx8 s[8:15], s[4:5], 0x0
+        0xF408_0502, 0xFA00_0020, // s_load_dwordx4 s[20:23], s[4:5], 0x20
+        0xF408_0403, 0xFA00_0000, // s_load_dwordx4 s[16:19], s[6:7], 0x0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E04_0D00, // v_cvt_f32_u32_e32 v2, v0
+        0x7E06_0D01, // v_cvt_f32_u32_e32 v3, v1
+        0x0604_04F0, // v_add_f32_e32 v2, 0.5, v2
+        0x0606_06F0, // v_add_f32_e32 v3, 0.5, v3
+        0x1004_04FF, 0x3E00_0000, // v_mul_f32_e32 v2, 0.125, v2
+        0x1006_06FF, 0x3E00_0000, // v_mul_f32_e32 v3, 0.125, v3
+        0xF080_0F08, 0x0082_0402, // image_sample v[4:7], v[2:3], s[8:15], s[16:19] dmask:0xf dim:2D
+        0x3410_0283, // v_lshlrev_b32_e32 v8, 3, v1
+        0x3810_1100, // v_or_b32_e32 v8, v0, v8
+        0x3410_1082, // v_lshlrev_b32_e32 v8, 2, v8
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE070_1000, 0x8005_0408, // buffer_store_dword v4, v8, s[20:23], 0 offen
+        0xE070_1100, 0x8005_0508, // buffer_store_dword v5, v8, s[20:23], 256 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let tex_res = crate::resource::test_texture_at(
+        VA_A + 0x3000,
+        (8, 8),
+        1,
+        28,
+        victory_formats::texture::Swizzle::LINEAR.0,
+        0,
+    );
+    let tex_key = tex_res as usize;
+    let tex = t.host.texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
+    let mut pixels = Vec::with_capacity(8 * 8 * 4);
+    for y in 0..8u8 {
+        for x in 0..8u8 {
+            pixels.extend_from_slice(&[x * 31 + 5, y * 29 + 7, x ^ y, 255]);
+        }
+    }
+    t.host.backend.upload_texture(&tex, 0, 0, &pixels, 8 * 4, 0);
+    t.host.register_texture(tex_key, &tex);
+
+    let rd = crate::resource::test_buffer_at(VA_A + 0x1000, 4096) as usize;
+    t.host.register_buffer(rd, VA_A + 0x1000, 4096);
+    f.put(0x2_1000, &[0u32; 128]);
+    let views = vec![0u32; 8 * 4];
+    let smp = vec![0u32; 4];
+    let (vstart, sstart) = (views.as_ptr() as u64, smp.as_ptr() as u64);
+    let vheap = t.host.heap(HeapKind::Resource, vstart, 4).unwrap();
+    let sheap = t.host.heap(HeapKind::Sampler, sstart, 1).unwrap();
+    let mut srv = [0u32; 10];
+    (srv[0], srv[1], srv[5]) = (28, 4, 1);
+    crate::descriptor::create_srv(std::ptr::null(), tex_key as _, &srv, vstart);
+    let mut uav = [0u32; 10];
+    (uav[1], uav[4], uav[8]) = (1, 1024, 1);
+    crate::descriptor::create_uav(std::ptr::null(), rd as _, std::ptr::null(), &uav, vstart + 32);
+    crate::descriptor::create_uav(std::ptr::null(), rd as _, std::ptr::null(), &uav, vstart + 96);
+    let mut sw = [0u32; 27];
+    (sw[1], sw[2], sw[6], sw[7], sw[8]) = (1, 1, 3, 3, 3);
+    crate::descriptor::create_sampler_x(std::ptr::null_mut(), &sw, sstart);
+    assert!(
+        t.host.mirror(vstart).unwrap()
+            && t.host.mirror(vstart + 32).unwrap()
+            && t.host.mirror(vstart + 96).unwrap()
+            && t.host.mirror(sstart).unwrap()
+    );
+
+    let table = |user_data, slot| RootParam {
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        sgprs: 1,
+        base_register: 0,
+        user_data,
+        slot,
+    };
+    let used = |user_data, kind, table_offset_dwords, dwords| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound: 0,
+        stride: 0,
+        dwords,
+        user_data,
+        slot: user_data / 2 - 1,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 32,
+        layout: vec![table(4, 1), table(6, 2)],
+        used: vec![
+            used(4, ResourceType::Srv, 0, 8),
+            used(4, ResourceType::Uav, 8, 4),
+            used(6, ResourceType::Sampler, 0, 4),
+        ],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 11 | 7 << 1,
+            threads: [8, 8, 1],
+        }),
+        code: sample_cs.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let mut empty = b"DXBC".to_vec();
+    empty.extend([0; 16]);
+    empty.extend([1, 0, 0, 0]);
+    empty.extend(32u32.to_le_bytes());
+    empty.extend(0u32.to_le_bytes());
+    let c = Container::parse(&empty).expect("container");
+    let cs = emit_with(&c, &native, &p, &st, &io, &res, shaders::options()).expect("emit");
+    assert_eq!(shaders::threads_of(&cs.dxil), Some([64, 1, 1]));
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "cs sample2d") else {
+        panic!("not made: {:?}", t.shaders)
+    };
+    let mut l = NativeList::default();
+    l.set_heaps(Some(&vheap), Some(&sheap));
+    l.set_compute_pipeline(&pso);
+    l.set_compute_root_table(1, &vheap, 0);
+    l.set_compute_root_table(2, &sheap, 0);
+    l.dispatch(1, 1, 1).unwrap();
+    super::run(&t.host, &[&l]);
+    let out_r: Vec<f32> = f.get(0x2_1000, 64).into_iter().map(f32::from_bits).collect();
+    let out_g: Vec<f32> = f.get(0x2_1000 + 256, 64).into_iter().map(f32::from_bits).collect();
+    for y in 0..8usize {
+        for x in 0..8usize {
+            let i = y * 8 + x;
+            let want_r = f32::from(x as u8 * 31 + 5) / 255.0;
+            let want_g = f32::from(y as u8 * 29 + 7) / 255.0;
+            assert!((out_r[i] - want_r).abs() < 1e-2, "r ({x},{y}) got={} want={want_r}", out_r[i]);
+            assert!((out_g[i] - want_g).abs() < 1e-2, "g ({x},{y}) got={} want={want_g}", out_g[i]);
+        }
+    }
+
+    // 2. `v_cvt_pk_u16_u32` and `v_cvt_pk_i16_i32` end-to-end through MSC on Metal.
+    let pack_cs: &[u32] = &[
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+        0xF408_0302, 0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x3402_0083, // v_lshlrev_b32_e32 v1, 3, v0
+        0xE034_1000, 0x8002_0201, // buffer_load_dwordx2 v[2:3], v1, s[8:11], 0 offen
+        0x340C_0082, // v_lshlrev_b32_e32 v6, 2, v0
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xD76A_0004, 0x0002_0702, // v_cvt_pk_u16_u32 v4, v2, v3
+        0xD76B_0005, 0x0002_0702, // v_cvt_pk_i16_i32 v5, v2, v3
+        0xE070_1000, 0x8003_0406, // buffer_store_dword v4, v6, s[12:15], 0 offen
+        0xE070_1040, 0x8003_0506, // buffer_store_dword v5, v6, s[12:15], 64 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let pairs_in: [(u32, u32); 8] = [
+        (0, 65535),
+        (65536, u32::MAX),
+        ((-40000i32) as u32, (-1i32) as u32),
+        (32767, 32768),
+        ((-32768i32) as u32, (-32769i32) as u32),
+        (40000, (-5i32) as u32),
+        (0x8000_0000, 0x7FFF_FFFF),
+        (123, 456),
+    ];
+    let rs = crate::resource::test_buffer_at(VA_A + 0x2000, 4096) as usize;
+    t.host.register_buffer(rs, VA_A + 0x2000, 4096);
+    let flat_in: Vec<u32> = pairs_in.iter().flat_map(|&(a, b)| [a, b]).collect();
+    f.put(0x2_2000, &flat_in);
+    f.put(0x2_1000, &[0u32; 32]);
+    let mut rsrv = [0u32; 10];
+    (rsrv[1], rsrv[6], rsrv[8]) = (1, 1024, 1);
+    crate::descriptor::create_srv(std::ptr::null(), rs as _, &rsrv, vstart + 64);
+    assert!(t.host.mirror(vstart + 64).unwrap());
+    let native2 = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 0,
+        }],
+        used: vec![used(4, ResourceType::Srv, 0, 4), used(4, ResourceType::Uav, 8, 4)],
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [8, 1, 1] }),
+        code: pack_cs.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p2 = ir::build(&native2.code, native2.wave64, native2.vgprs).expect("ir::build");
+    let st2 = structure::structure(&p2).expect("structure");
+    let res2 = resource::track(&p2, &native2.layout, native2.stage, Some(&st2)).expect("track");
+    let io2 = io::raise(&p2, &native2).expect("io::raise");
+    let cs2 = emit_with(&c, &native2, &p2, &st2, &io2, &res2, shaders::options()).expect("emit");
+    let Pipe::Compute(pso2) = t.compute_pipe(&cs2, "cs pack16") else {
+        panic!("not made: {:?}", t.shaders)
+    };
+    let mut l2 = NativeList::default();
+    l2.set_heaps(Some(&vheap), None);
+    l2.set_compute_pipeline(&pso2);
+    l2.set_compute_root_table(0, &vheap, 2);
+    l2.dispatch(1, 1, 1).unwrap();
+    super::run(&t.host, &[&l2]);
+    let out_u = f.get(0x2_1000, 8);
+    let out_i = f.get(0x2_1000 + 64, 8);
+    for (idx, &(a, b)) in pairs_in.iter().enumerate() {
+        let want_u = a.min(0xFFFF) | (b.min(0xFFFF) << 16);
+        let clamp_i = |x: u32| (x as i32).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as u32 & 0xFFFF;
+        let want_i = clamp_i(a) | (clamp_i(b) << 16);
+        assert_eq!(out_u[idx], want_u, "u16[{idx}] for ({a:#x}, {b:#x})");
+        assert_eq!(out_i[idx], want_i, "i16[{idx}] for ({a:#x}, {b:#x})");
+    }
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
+
+#[test]
+fn heap_descriptor_dword2_global_load_runs_through_msc() {
+    use victory_shader::native::{ResourceType, UsedResource};
+
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let rd = crate::resource::test_buffer_at(VA_A + 0x2000, 1024) as usize;
+    t.host.register_buffer(rd, VA_A + 0x2000, 1024);
+    let out = crate::resource::test_buffer_at(VA_A + 0x1000, 4096) as usize;
+    t.host.register_buffer(out, VA_A + 0x1000, 4096);
+    f.put(0x2_1000, &[0xDEAD_BEEFu32; 8]);
+    let tex_res = crate::resource::test_texture_at(
+        VA_A + 0x3000,
+        (8, 8),
+        1,
+        28,
+        victory_formats::texture::Swizzle::LINEAR.0,
+        0,
+    );
+    let tex_key = tex_res as usize;
+    let tex = t.host.texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
+    t.host.register_texture(tex_key, &tex);
+
+    let views = vec![0u32; 8 * 4];
+    let vstart = views.as_ptr() as u64;
+    let vheap = t.host.heap(HeapKind::Resource, vstart, 4).unwrap();
+    let mut srv = [0u32; 10];
+    (srv[1], srv[6], srv[8]) = (1, 256, 1);
+    crate::descriptor::create_srv(std::ptr::null(), rd as _, &srv, vstart);
+    let mut tsrv = [0u32; 10];
+    (tsrv[0], tsrv[1], tsrv[5]) = (28, 4, 1);
+    crate::descriptor::create_srv(std::ptr::null(), tex_key as _, &tsrv, vstart + 32);
+    let mut uav = [0u32; 10];
+    (uav[1], uav[4], uav[8]) = (1, 1024, 1);
+    crate::descriptor::create_uav(std::ptr::null(), out as _, std::ptr::null(), &uav, vstart + 96);
+    assert!(
+        t.host.mirror(vstart).unwrap()
+            && t.host.mirror(vstart + 32).unwrap()
+            && t.host.mirror(vstart + 96).unwrap()
+    );
+
+    let code: &[u32] = &[
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xF408_0203, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[6:7], 0x0
+        0x3404_0085, // v_lshlrev_b32 v2, 5, v0
+        0x37 << 26 | 12 << 18 | 2 << 14 | 8, 2 | 4 << 16 | 3 << 24, // global_load_dword v3, v2, s[4:5] offset:8
+        0xBF8C_0000, // s_waitcnt 0
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xE070_1000, 0x8002_0301, // buffer_store_dword v3, v1, s[8:11], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::ResourceHeap,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 6,
+                slot: 1,
+            },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 6,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo { rsrc2: 8 << 1, threads: [4, 1, 1] }),
+        code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let mut empty = b"DXBC".to_vec();
+    empty.extend([0; 16]);
+    empty.extend([1, 0, 0, 0]);
+    empty.extend(32u32.to_le_bytes());
+    empty.extend(0u32.to_le_bytes());
+    let c = Container::parse(&empty).expect("container");
+    let cs = emit_with(&c, &native, &p, &st, &io, &res, shaders::options()).expect("emit");
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "cs heap_dword2") else {
+        panic!("not made: {:?}", t.shaders)
+    };
+    let mut l = NativeList::default();
+    l.set_heaps(Some(&vheap), None);
+    l.set_compute_pipeline(&pso);
+    l.set_compute_root_table(1, &vheap, 3);
+    l.dispatch(1, 1, 1).unwrap();
+    super::run(&t.host, &[&l]);
+    assert_eq!(f.get(0x2_1000, 4), [1024, 0, 0, 4096]);
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 }

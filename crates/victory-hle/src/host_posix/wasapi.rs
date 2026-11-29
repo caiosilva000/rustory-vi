@@ -244,6 +244,8 @@ impl Wav {
 struct State {
     ring: Ring,
     running: bool,
+    /// The spatial stream has started its producer clock and is waiting for its first buffers.
+    priming: bool,
     /// The title's event handle.
     event: usize,
     since_event: usize,
@@ -280,6 +282,7 @@ impl Shared {
             state: Mutex::new(State {
                 ring: Ring::new(DEVICE_CHANNELS),
                 running: false,
+                priming: false,
                 event: 0,
                 since_event: 0,
                 position: 0,
@@ -346,6 +349,20 @@ impl Shared {
         state.ring.push(stereo);
     }
 
+    fn spatial_lead(&self) -> usize {
+        (3 * self.period).min(self.buffer_frames)
+    }
+
+    fn start_spatial(&self) -> HRESULT {
+        let mut state = lock(&self.state);
+        if state.running {
+            return AUDCLNT_E_NOT_STOPPED;
+        }
+        state.priming = state.event != 0 && state.ring.frames() < self.spatial_lead();
+        state.running = true;
+        S_OK
+    }
+
     /// One tick of the clock of a title's event: the event to set, if the
     /// queue has room for a period, and the time to the next tick.
     ///
@@ -354,11 +371,9 @@ impl Shared {
     /// buffers 10.7 ms apart, with two back to back every 160 ms. An event
     /// set from the device gave a title one signal for those two periods,
     /// and one for any stretch it slept through, so the queue ran dry and
-    /// those periods played as silence. Ticks come a period apart, as on
-    /// Windows, and half a period apart while the queue is short: a title
-    /// that fell behind catches up, and is never given two passes back to
-    /// back (the second of two such passes came back silent when a sound
-    /// was starting).
+    /// those periods played as silence. Prime at the nominal rate so the first passes can
+    /// produce sound. After playback starts, shorten the interval only if the queue has less
+    /// than two periods left. The clock also spaces signals after a delayed wakeup.
     pub fn tick(&self) -> (Option<usize>, Duration) {
         let state = lock(&self.state);
         let frames = state.ring.frames();
@@ -366,8 +381,8 @@ impl Shared {
             .then_some(state.event);
         let period =
             Duration::from_micros(self.period as u64 * 1_000_000 / u64::from(self.format.rate));
-        let short = frames + 2 * self.period < self.buffer_frames;
-        (event, if short { period / 2 } else { period })
+        let short = !state.priming && frames < 2 * self.period;
+        (event, if short { period * 3 / 4 } else { period })
     }
 
     /// CoreAudio wants `out` (stereo floats). Returns the title's event
@@ -377,6 +392,13 @@ impl Shared {
         if !state.running {
             out.fill(0.0);
             return None;
+        }
+        if state.priming {
+            if state.ring.frames() < self.spatial_lead() {
+                out.fill(0.0);
+                return None;
+            }
+            state.priming = false;
         }
         let frames = out.len() / DEVICE_CHANNELS;
         let real = state.ring.pull(out);
@@ -1259,11 +1281,8 @@ mod tests {
     fn play(oversleeps: bool) -> (usize, u64) {
         const PERIOD: usize = 480;
         let shared = Shared::new(STEREO_F32, 5 * PERIOD, PERIOD);
-        {
-            let mut state = lock(&shared.state);
-            state.running = true;
-            state.event = 7;
-        }
+        lock(&shared.state).event = 7;
+        assert_eq!(shared.start_spatial(), S_OK);
         let (mut tick, mut cycle) = (0, 0);
         let (mut set, mut owed, mut silent) = (false, 0, 0);
         let (mut last, mut closest) = (None, u64::MAX);
@@ -1303,12 +1322,35 @@ mod tests {
     fn the_event_clock_feeds_a_device_that_takes_frames_in_its_own_cycles() {
         let (silent, closest) = play(false);
         assert_eq!(silent, 0, "frames of silence played");
-        assert!(closest >= 5_000, "two passes {closest} microseconds apart");
+        assert!(closest >= 7_500, "two passes {closest} microseconds apart");
     }
 
     #[test]
     fn a_title_that_wakes_late_catches_up_instead_of_leaving_silence() {
         assert_eq!(play(true).0, 0, "frames of silence played");
+    }
+
+    #[test]
+    fn spatial_start_primes_with_title_audio_at_the_normal_rate() {
+        const PERIOD: usize = 480;
+        let shared = Shared::new(STEREO_F32, 5 * PERIOD, PERIOD);
+        lock(&shared.state).event = 7;
+        assert_eq!(shared.start_spatial(), S_OK);
+        let mut out = [1.0; 2 * PERIOD];
+        for value in [0.25, 0.5] {
+            assert_eq!(shared.tick(), (Some(7), Duration::from_millis(10)));
+            shared.push(&[value; 2 * PERIOD]);
+            shared.render(&mut out);
+            assert_eq!(out, [0.0; 2 * PERIOD]);
+        }
+        assert_eq!(shared.padding(), 2 * PERIOD);
+        assert_eq!(lock(&shared.state).underruns, 0);
+        shared.push(&[0.75; 2 * PERIOD]);
+        for value in [0.25, 0.5, 0.75] {
+            shared.render(&mut out);
+            assert_eq!(out, [value; 2 * PERIOD]);
+        }
+        assert_eq!(shared.tick(), (Some(7), Duration::from_micros(7_500)));
     }
 
     #[test]

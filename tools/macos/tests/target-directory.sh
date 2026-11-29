@@ -73,6 +73,17 @@ reject_launch() {
 }
 
 test_default() { launch "$default"; }
+test_low_memory() {
+  fixture "$default"
+  cat > "$default/x86_64-apple-darwin/release/victory" <<'FIXTURE'
+#!/bin/bash
+printf '%s\n' "$VICTORY_LAZY_TEXTURES" "$@" > "$RECORD"
+FIXTURE
+  run_script run-native.sh --low-memory --console series-x "$input"
+  [[ "$rc" == 0 ]] || fail "low-memory launch failed"
+  printf '%s\n' 1 run --execute --console series-x --unimplemented zero "$input" > "$root/expected"
+  cmp "$RECORD" "$root/expected" || fail "low-memory mode did not select the tested settings"
+}
 test_invalid_run_options() {
   printf 'native_binary() { touch "$RECORD"; return 1; }\n' > "$repo/tools/macos/native-binary.sh"
   local value option
@@ -90,6 +101,8 @@ test_invalid_run_options() {
 }
 test_decimal_seconds() {
   fixture "$default"
+  # Keep the swap guard's polling sleeps out of the timer stub's recording.
+  export VICTORY_SWAP_GROWTH_MB=0
   # Give the timer a bounded child to stop and record its requested duration.
   printf '#!/bin/bash\nexec /bin/sleep 2\n' > "$default/x86_64-apple-darwin/release/victory"
   printf '#!/bin/bash\necho "$1" > "$RECORD"\n' > "$bin_dir/sleep"
@@ -266,7 +279,7 @@ test_launch_without_cargo() {
 
 # Optional names allow the central regression to be checked against old scripts.
 if [[ $# == 0 ]]; then
-  set -- default invalid_run_options decimal_seconds same_second_logs global home_global global_without_default environment \
+  set -- default low_memory invalid_run_options decimal_seconds same_second_logs global home_global global_without_default environment \
     build_environment relative_environment project missing not_executable invalid_config \
     bad_metadata setup setup_sysroot_failure setup_metadata_failure setup_build_failure \
     setup_rustup_in_cargo_home setup_rustup_in_homebrew setup_without_rustup \

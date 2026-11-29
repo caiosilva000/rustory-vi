@@ -1,7 +1,8 @@
 #!/bin/bash
-# Runs the game natively and keeps a log you can attach to a tester report.
-# Usage: tools/macos/run-native.sh [--headless] [--seconds N] [--console series-x|series-s] <game folder or .exe>
+# Runs Rustory VI and saves a log for the run.
+# Usage: tools/macos/run-native.sh [--headless] [--low-memory] [--seconds N] [--console series-x|series-s] <game folder or .exe>
 #   --headless            no window; frames go to an offscreen layer
+#   --low-memory          defer texture uploads until needed (defaults VICTORY_METAL_TEXTURE_BUDGET_MB=3072 on <=18 GB, else 6144)
 #   --seconds N, --seconds=N stop the run after N decimal seconds (default: run until you close it)
 #   --console MODEL       console model reported to the game (default: series-s on <=24 GB Macs, else series-x)
 # Extra VICTORY_* variables in your environment are passed through
@@ -33,10 +34,12 @@ self_test() {
 headless=()
 seconds=0
 console=""
+low_memory=0
 self_test_only=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --headless) headless=(--headless); shift ;;
+    --low-memory) low_memory=1; shift ;;
     --self-test) self_test_only=1; shift ;;
     --seconds)
       [[ $# -ge 2 ]] || { echo "--seconds requires a non-negative decimal integer" >&2; exit 2; }
@@ -47,7 +50,7 @@ while [[ $# -gt 0 ]]; do
       console="$2"; shift 2 ;;
     --console=) echo "--console requires a model" >&2; exit 2 ;;
     --console=*) console="${1#--console=}"; shift ;;
-    -h|--help) sed -n 2,15p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,16p "$0"; exit 0 ;;
     *) break ;;
   esac
 done
@@ -59,7 +62,7 @@ fi
 decimal_seconds=$((10#$seconds))
 # Bash silently wraps overflowing integers, which could disable or shorten the timer.
 [[ "$seconds" =~ ^0*$decimal_seconds$ ]] || { echo "--seconds exceeds the timer range" >&2; exit 2; }
-[[ $# -eq 1 ]] || { sed -n 2,15p "$0"; exit 2; }
+[[ $# -eq 1 ]] || { sed -n 2,16p "$0"; exit 2; }
 
 ram_gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
 
@@ -76,6 +79,16 @@ exe="$(cd "$(dirname "$exe")" && pwd)/$(basename "$exe")"
 cd "$(dirname "$0")/../.."
 
 source tools/macos/native-binary.sh
+if (( low_memory )); then
+  export VICTORY_LAZY_TEXTURES=1
+  if [[ -z "${VICTORY_METAL_TEXTURE_BUDGET_MB:-}" ]]; then
+    if (( ram_gb <= 18 )); then
+      export VICTORY_METAL_TEXTURE_BUDGET_MB=3072
+    else
+      export VICTORY_METAL_TEXTURE_BUDGET_MB=6144
+    fi
+  fi
+fi
 [[ -n "$console" ]] || console=$(default_console "$ram_gb")
 bin=$(native_binary) || exit 2
 [[ -x "$bin" ]] || { echo "victory is not executable at $bin: run tools/macos/native-setup.sh first"; exit 2; }
@@ -177,7 +190,7 @@ if [[ -n "${VICTORY_SWAP_LIMIT_MB:-}" ]]; then
   fi
 fi
 
-echo "Running $exe (console=$console)"
+echo "Rustory VI is running $exe (console=$console)"
 echo "Log: $log"
 
 "$bin" run --execute --console "$console" ${headless[@]+"${headless[@]}"} --unimplemented zero "$exe" >> "$log" 2>&1 &

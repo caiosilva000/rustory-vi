@@ -331,3 +331,95 @@ fn what_dxil_cannot_express_stays_refused() {
     let gather_c = refusal(CS, &[], [0xF120_0108, 0x0082_0A02]);
     assert!(gather_c.contains("image_gather4_c"), "{gather_c}");
 }
+
+#[test]
+fn non_1d_compute_implicit_sample_flattens_threadgroup_to_1d() {
+    use crate::dxbc::{Container, FourCC, u32_at};
+
+    let mut words = PREFIX.to_vec();
+    words.extend([
+        0x7E04_0D00, // v_cvt_f32_u32 v2, v0 (tid.x)
+        0x7E06_0D01, // v_cvt_f32_u32 v3, v1 (tid.y)
+        0xF080_0F08,
+        0x0082_0A02, // image_sample v[10:13], v[2:3], s[8:15], s[16:19] dmask:0xf dim:2D
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE070_0000,
+        0x8005_0A00, // buffer_store_dword v10, off, s[20:23], 0
+        S_ENDPGM,
+    ]);
+    let table = |user_data, slot| RootParam {
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        sgprs: 1,
+        base_register: 0,
+        user_data,
+        slot,
+    };
+    let used = |user_data, kind, table_offset_dwords, dwords| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound: 0,
+        stride: 0,
+        dwords,
+        user_data,
+        slot: user_data / 2 - 1,
+    };
+    let mut native = NativeProgram {
+        stage: CS,
+        wave64: false,
+        vgprs: 32,
+        layout: vec![table(4, 1), table(6, 2)],
+        used: vec![
+            used(4, ResourceType::Srv, 0, 8),
+            used(4, ResourceType::Uav, 8, 4),
+            used(6, ResourceType::Sampler, 0, 4),
+        ],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 11 | 7 << 1,
+            threads: [8, 8, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let psv_threads = |native: &NativeProgram| -> [u32; 3] {
+        let p = ir::build(&native.code, false, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, native).unwrap();
+        let lowered = lower::lower(&Parts {
+            native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+            atomic_locks: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            wave32_host: true,
+            zero_copy_memory: false,
+            rect_list: false,
+            copy_params: [0; 32],
+            view_marks: false,
+        })
+        .unwrap();
+        let c = Container::parse(&lowered.dxil).unwrap();
+        let psv = c.part(FourCC::PSV0).unwrap().data;
+        [
+            u32_at(psv, 40).unwrap(),
+            u32_at(psv, 44).unwrap(),
+            u32_at(psv, 48).unwrap(),
+        ]
+    };
+    // `image_sample` in [8, 8, 1] compute flattens to [64, 1, 1] for MSC compatibility.
+    assert_eq!(psv_threads(&native), [64, 1, 1]);
+
+    // Switching to explicit-level `image_sample_lz` keeps the original [8, 8, 1] shape.
+    let at = words.iter().position(|&w| w == 0xF080_0F08).unwrap();
+    words[at] = 0xF08C_0F08; // image_sample_lz v[10:13], v[2:4], ...
+    native.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert_eq!(psv_threads(&native), [8, 8, 1]);
+}

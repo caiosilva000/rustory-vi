@@ -925,6 +925,94 @@ pub unsafe fn unmap(addr: *mut u8, len: usize) -> io::Result<()> {
     unsafe { release(addr, len) }
 }
 
+/// One `KERNEL_PAGE`-aligned slice of a [`SparseMapping`], aliasing `len` bytes from Mach
+/// memory entry `memory_entry` at `pool_offset` into `alias_offset` of the sparse buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SparseSpan {
+    pub alias_offset: usize,
+    pub memory_entry: MachPort,
+    pub pool_offset: usize,
+    pub len: usize,
+}
+
+/// Anonymous read-write virtual range (`KERNEL_PAGE`-aligned) whose mapped `spans` alias existing
+/// [`PagePool`] memory entries and whose unmapped gaps read/write as private zero-filled pages.
+#[derive(Debug)]
+pub struct SparseMapping {
+    base: usize,
+    len: usize,
+}
+
+impl SparseMapping {
+    /// Allocates a `len`-byte (`KERNEL_PAGE`-aligned) anonymous read-write virtual range and
+    /// overlays each [`SparseSpan`] onto its [`PagePool`] Mach memory entry.
+    pub fn new(len: usize, spans: &[SparseSpan]) -> io::Result<Self> {
+        if len == 0 || !len.is_multiple_of(KERNEL_PAGE) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sparse mapping length must be non-zero and KERNEL_PAGE-aligned",
+            ));
+        }
+        for &span in spans {
+            let valid = span.alias_offset.is_multiple_of(KERNEL_PAGE)
+                && span.pool_offset.is_multiple_of(KERNEL_PAGE)
+                && span.len.is_multiple_of(KERNEL_PAGE)
+                && span
+                    .alias_offset
+                    .checked_add(span.len)
+                    .is_some_and(|end| end <= len);
+            if !valid {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "sparse span must be KERNEL_PAGE-aligned and within the sparse mapping",
+                ));
+            }
+        }
+        // SAFETY: `alloc(None, len, Protect::READ_WRITE)` creates a fresh anonymous RW allocation
+        // owned solely by `mapping`, which releases it on drop (including if a later map fails).
+        let base = unsafe { alloc(None, len, Protect::READ_WRITE) }? as usize;
+        let mapping = Self { base, len };
+        for &span in spans {
+            if span.len == 0 {
+                continue;
+            }
+            // SAFETY: `span` is `KERNEL_PAGE`-aligned and within `base..base + len`, owned by `mapping`.
+            unsafe {
+                PagePool::map_entry(
+                    span.memory_entry,
+                    span.pool_offset,
+                    span.len,
+                    Some(base + span.alias_offset),
+                    Protect::READ_WRITE,
+                )?;
+            }
+        }
+        Ok(mapping)
+    }
+
+    /// Base virtual address of the sparse mapping.
+    pub fn base(&self) -> *mut u8 {
+        self.base as *mut u8
+    }
+
+    /// Total byte length of the sparse mapping.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the mapping is empty (always false for constructed instances).
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Drop for SparseMapping {
+    fn drop(&mut self) {
+        // SAFETY: `SparseMapping` owns `self.base..self.base + self.len` until drop.
+        unsafe { mach_vm_deallocate(task(), self.base as u64, self.len as u64) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -982,5 +1070,64 @@ mod tests {
         assert_eq!(free_gap(0x10000, usize::MAX, 0, page_size()), None);
         assert_eq!(free_gap(0, usize::MAX, page_size(), (usize::MAX >> 1) + 2), None);
         assert_eq!(free_gap(usize::MAX, usize::MAX, page_size(), page_size()), None);
+    }
+
+    #[test]
+    fn sparse_mapping_aliases_pool_spans_and_zeroes_gaps() {
+        let pool = PagePool::new(4 * KERNEL_PAGE).unwrap();
+        let entry = pool.memory_entry();
+        let base = pool.base().unwrap().cast::<u32>();
+        // Write distinct markers into pool pages 0 and 2.
+        // SAFETY: within `pool` (4 * KERNEL_PAGE bytes).
+        unsafe {
+            *base = 0xDEAD_BEEF;
+            *base.add((2 * KERNEL_PAGE) / 4) = 0xCAFE_BABE;
+        }
+        let sparse = SparseMapping::new(
+            3 * KERNEL_PAGE,
+            &[
+                SparseSpan {
+                    alias_offset: 0,
+                    memory_entry: entry,
+                    pool_offset: 2 * KERNEL_PAGE,
+                    len: KERNEL_PAGE,
+                },
+                SparseSpan {
+                    alias_offset: 2 * KERNEL_PAGE,
+                    memory_entry: entry,
+                    pool_offset: 0,
+                    len: KERNEL_PAGE,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(sparse.len(), 3 * KERNEL_PAGE);
+        assert!(!sparse.is_empty());
+        // SAFETY: `sparse` owns 3 * KERNEL_PAGE bytes read-write.
+        unsafe {
+            let p = sparse.base().cast::<u32>();
+            assert_eq!(*p, 0xCAFE_BABE);
+            assert_eq!(*p.add(KERNEL_PAGE / 4), 0);
+            assert_eq!(*p.add((2 * KERNEL_PAGE) / 4), 0xDEAD_BEEF);
+            // Writing through the sparse alias reaches the underlying pool page.
+            *p.add(1) = 0x1234_5678;
+            assert_eq!(*base.add((2 * KERNEL_PAGE) / 4 + 1), 0x1234_5678);
+        }
+
+        // Invalid inputs are rejected cleanly.
+        assert!(SparseMapping::new(0, &[]).is_err());
+        assert!(SparseMapping::new(KERNEL_PAGE + 4, &[]).is_err());
+        assert!(
+            SparseMapping::new(
+                KERNEL_PAGE,
+                &[SparseSpan {
+                    alias_offset: KERNEL_PAGE,
+                    memory_entry: entry,
+                    pool_offset: 0,
+                    len: KERNEL_PAGE,
+                }]
+            )
+            .is_err()
+        );
     }
 }

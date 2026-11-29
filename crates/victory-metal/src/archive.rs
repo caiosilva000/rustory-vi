@@ -190,15 +190,11 @@ impl Drop for Archive {
     }
 }
 
-/// How long a render pipeline may compile before it is refused for this run. Metal's compiler
-/// service crashes on some pipelines, and Metal retries before it reports the crash: about 30 s a
-/// pipeline on macOS 15 (0.7 s on macOS 27), on the frame. A normal compile takes well under this.
-/// shortcut: a pipeline that compiles slower than this is refused for the run, and the compile it
-/// finishes is dropped (not archived); keep it in the archive if a real one ever needs longer.
-/// It was 10 s while the frame's thread waited for it. Compiles now run side by side on the
-/// `pipeline-compile` threads, where a cold world frame's took up to 15 s each, and the frame
-/// waits for them only inside its own budget (`metal::within`).
-const COMPILE_DEADLINE: Duration = Duration::from_secs(60);
+/// How long a pipeline may compile before it is refused for this run. Metal's compiler service
+/// crashes on some pipelines and retries before reporting the crash (~30 s per pipeline on
+/// macOS 15); healthy cold compiles take up to ~15 s. 25 s avoids starving `pipeline-compile`
+/// workers for a full minute while still logging late crashes via `remember_crash`.
+const COMPILE_DEADLINE: Duration = Duration::from_secs(25);
 
 type RenderPso = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 type ComputePso = Retained<ProtocolObject<dyn MTLComputePipelineState>>;

@@ -228,6 +228,7 @@ fn build(
         view_addresses: lowered.view_addresses,
         heap: lowered.heap,
         heap_writes: lowered.heap_writes,
+        heap_textures: lowered.heap_textures,
         view_marks: lowered.view_marks,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -378,6 +379,7 @@ fn a_constant_buffer_through_the_heap_reads_as_a_raw_buffer() {
         32,
     );
     assert!(shader.heap && !shader.heap_writes, "reads the heap itself, writes through a table");
+    assert!(!shader.heap_textures, "the heap-direct read is a buffer");
     assert_eq!(shader.root_srvs, [VIEW_STRIDES], "the guard's stride table");
     let data: Vec<u32> = vec![7, 8, 9, 10];
     let views = [

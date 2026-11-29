@@ -84,6 +84,27 @@ impl Inner {
     }
 }
 
+/// One page-aligned slice of a sparse title-memory alias backed by a pool's Mach memory entry.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MappedSpan {
+    pub alias_offset: usize,
+    pub memory_entry: u32,
+    pub pool_offset: usize,
+    pub len: usize,
+}
+
+/// How an aligned title range can be wrapped for GPU reads.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AliasBacking {
+    /// Every page in the range is mapped at the title's own VA with signature `u64`.
+    Contiguous(u64),
+    /// The range has unmapped gaps, yet every overlapping mapped subrange exposes a Mach
+    /// memory entry so the host can assemble a sparse read-write alias with zero-filled gaps.
+    #[cfg(target_os = "macos")]
+    Sparse(u64, Vec<MappedSpan>),
+}
+
 /// The title page to pool table. Thread safe: the observer is called from title threads.
 #[derive(Default)]
 pub struct PoolTable {
@@ -101,6 +122,17 @@ impl PoolTable {
     /// build buffer views across them). A range over a gap, over two pools, or over mappings that
     /// are not next to each other in the pool is refused: one pointer cannot show it.
     pub fn resolve(&self, addr: u64, len: u64) -> Option<(PoolInfo, *const u8)> {
+        self.resolve_with_signature(addr, len, None)
+            .map(|(pool, ptr, _)| (pool, ptr))
+    }
+
+    /// Resolves a view and optionally signs its mapping in the same snapshot.
+    pub(super) fn resolve_with_signature(
+        &self,
+        addr: u64,
+        len: u64,
+        signed_range: Option<(u64, u64)>,
+    ) -> Option<(PoolInfo, *const u8, Option<u64>)> {
         let (addr, len) = (
             usize::try_from(addr).ok()?,
             usize::try_from(len.max(1)).ok()?,
@@ -125,6 +157,7 @@ impl PoolTable {
         Some((
             pool.clone(),
             (pool.base + m.offset + (addr - at)) as *const u8,
+            signed_range.and_then(|(start, len)| Self::signature_in(&g, start, len)),
         ))
     }
 
@@ -132,10 +165,119 @@ impl PoolTable {
     /// it does: a hash of the mappings it crosses (title address, length, pool, offset), which
     /// must follow one another in title addresses. `None` where part of it is not mapped.
     pub fn signature(&self, addr: u64, len: u64) -> Option<u64> {
+        Self::signature_in(&self.lock(), addr, len)
+    }
+
+    /// Signature of `[addr, addr + len)` for view-following and alias caching: matches
+    /// [`Self::signature`] when contiguously mapped, and on macOS also signs sparse ranges that
+    /// have unmapped holes as long as every overlapping mapped pool exposes a `memory_entry`.
+    pub(super) fn view_signature(&self, addr: u64, len: u64) -> Option<u64> {
+        let g = self.lock();
+        if let Some(sig) = Self::signature_in(&g, addr, len) {
+            return Some(sig);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self::sparse_in(&g, addr, len, None)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = &g;
+            None
+        }
+    }
+
+    /// Resolves how a `16 KiB`-aligned title alias range `[base, base + len)` can be backed on the
+    /// GPU: contiguously at the title VA, or (on macOS) via a private sparse Mach-VM alias over
+    /// pool `memory_entry` handles when unmapped gaps exist.
+    pub(super) fn alias_backing(&self, addr: u64, len: u64) -> Option<AliasBacking> {
+        let g = self.lock();
+        if let Some(sig) = Self::signature_in(&g, addr, len) {
+            return Some(AliasBacking::Contiguous(sig));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut spans = Vec::new();
+            let sig = Self::sparse_in(&g, addr, len, Some(&mut spans))?;
+            Some(AliasBacking::Sparse(sig, spans))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = &g;
+            None
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sparse_in(
+        g: &Inner,
+        addr: u64,
+        len: u64,
+        mut spans: Option<&mut Vec<MappedSpan>>,
+    ) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        const SPARSE_PAGE: usize = 1 << 14;
+        const SPARSE_TAG: u64 = u64::from_le_bytes(*b"SPARSE_V");
+        let (addr, len) = (usize::try_from(addr).ok()?, usize::try_from(len.max(1)).ok()?);
+        let end = addr.checked_add(len)?;
+        let before = g
+            .maps
+            .range(..addr)
+            .next_back()
+            .filter(|&(&a, m)| a.saturating_add(m.len) > addr);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (SPARSE_TAG, addr, end).hash(&mut h);
+        let mut count = 0usize;
+        for (&a, m) in before.into_iter().chain(g.maps.range(addr..end)) {
+            if m.len == 0 {
+                continue;
+            }
+            let start = addr.max(a);
+            let stop = end.min(a.saturating_add(m.len));
+            if start >= stop {
+                continue;
+            }
+            let pool = g.pools.get(&m.pool)?;
+            let entry = pool.memory_entry?;
+            let span_len = stop - start;
+            let pool_offset = m.offset.checked_add(start - a)?;
+            if pool_offset.checked_add(span_len)? > pool.len
+                || !a.is_multiple_of(SPARSE_PAGE)
+                || !m.len.is_multiple_of(SPARSE_PAGE)
+                || !m.offset.is_multiple_of(SPARSE_PAGE)
+            {
+                return None;
+            }
+            count += 1;
+            (start, stop, m.pool, pool_offset).hash(&mut h);
+            if let Some(out) = spans.as_deref_mut() {
+                if !start.is_multiple_of(SPARSE_PAGE) || !span_len.is_multiple_of(SPARSE_PAGE) {
+                    return None;
+                }
+                let alias_offset = start - addr;
+                if let Some(prev) = out.last_mut()
+                    && prev.memory_entry == entry
+                    && prev.alias_offset + prev.len == alias_offset
+                    && prev.pool_offset + prev.len == pool_offset
+                {
+                    prev.len += span_len;
+                } else {
+                    out.push(MappedSpan {
+                        alias_offset,
+                        memory_entry: entry,
+                        pool_offset,
+                        len: span_len,
+                    });
+                }
+            }
+        }
+        (count > 0).then(|| h.finish())
+    }
+
+    fn signature_in(g: &Inner, addr: u64, len: u64) -> Option<u64> {
         use std::hash::{Hash, Hasher};
         let (addr, len) = (usize::try_from(addr).ok()?, usize::try_from(len.max(1)).ok()?);
         let end = addr.checked_add(len)?;
-        let g = self.lock();
         let (&at, m) = g.maps.range(..=addr).next_back()?;
         if addr >= at + m.len {
             return None;
@@ -312,6 +454,66 @@ impl PoolTable {
             whole = false;
         }
         Some(whole)
+    }
+
+    /// Writes `src` into the mapped physical pool pages backing `[addr, addr + src.len())`,
+    /// supporting non-contiguous and multi-pool 64 KiB page mappings while leaving read-only title
+    /// virtual views untouched (`PoolInfo::base`).
+    ///
+    /// Returns `None` if no pool mapping overlaps the range, `Some(false)` if any subrange is
+    /// unmapped (without partially writing), or `Some(true)` once all bytes are written.
+    pub fn write_mapped(&self, addr: usize, src: &[u8]) -> Option<bool> {
+        if src.is_empty() {
+            return Some(true);
+        }
+        let end = addr.checked_add(src.len())?;
+        let g = self.lock();
+        let before = g
+            .maps
+            .range(..addr)
+            .next_back()
+            .filter(|&(&a, m)| a.saturating_add(m.len) > addr);
+        let mut spans: Vec<(usize, *mut u8, usize)> = Vec::new();
+        let mut cur = addr;
+        let mut saw_any = false;
+        for (&a, m) in before.into_iter().chain(g.maps.range(addr..end)) {
+            if m.len == 0 {
+                continue;
+            }
+            let Some(pool) = g.pools.get(&m.pool) else {
+                continue;
+            };
+            let start = addr.max(a);
+            let stop = end.min(a.saturating_add(m.len));
+            if start >= stop {
+                continue;
+            }
+            saw_any = true;
+            if start > cur {
+                return Some(false);
+            }
+            let map_off = m.offset.checked_add(start - a)?;
+            let copy_len = stop - start;
+            if pool.base == 0 || map_off.checked_add(copy_len)? > pool.len {
+                return Some(false);
+            }
+            spans.push((start - addr, (pool.base + map_off) as *mut u8, copy_len));
+            cur = stop;
+        }
+        if !saw_any {
+            return None;
+        }
+        if cur < end {
+            return Some(false);
+        }
+        for (src_off, dst, len) in spans {
+            // SAFETY: each span was bounds-checked against a live pool's read-write mapping
+            // (`PoolInfo::base..+len`) while holding `self.lock()` so no pool can be released.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src[src_off..].as_ptr(), dst, len);
+            }
+        }
+        Some(true)
     }
 }
 
@@ -520,6 +722,104 @@ mod tests {
         );
         assert_eq!(spans_seen, vec![(0x9000_0000, 6 * 0x1_0000)]);
         assert!(out.iter().all(|&b| b == 0x5a));
+    }
+
+    #[test]
+    fn write_mapped_writes_scattered_pool_pages_and_refuses_gaps() {
+        let mut backing_a = vec![0xAAu8; 4 * 0x1_0000];
+        let mut backing_b = vec![0xBBu8; 4 * 0x1_0000];
+        let pa = PoolInfo { id: 1, base: backing_a.as_mut_ptr() as usize, len: backing_a.len(), memory_entry: None };
+        let pb = PoolInfo { id: 2, base: backing_b.as_mut_ptr() as usize, len: backing_b.len(), memory_entry: None };
+        let t = PoolTable::default();
+        t.pool_created(&pa);
+        t.pool_created(&pb);
+        t.mapped(0xA000_0000, 0x1_0000, &pa, 2 * 0x1_0000);
+        // Middle gap [0xA001_0000..0xA002_0000): must refuse without partial writes.
+        t.mapped(0xA002_0000, 0x1_0000, &pb, 0);
+
+        let payload = vec![0x5Au8; 3 * 0x1_0000];
+        assert_eq!(t.write_mapped(0xB000_0000, &payload), None);
+        assert_eq!(t.write_mapped(0xA000_0000, &payload), Some(false));
+        assert!(backing_a.iter().all(|&b| b == 0xAA));
+        assert!(backing_b.iter().all(|&b| b == 0xBB));
+
+        // Fill the gap out-of-order across pools: whole write succeeds into exact physical pages.
+        t.mapped(0xA001_0000, 0x1_0000, &pa, 0);
+        let mut distinct = vec![0u8; 3 * 0x1_0000];
+        distinct[..0x1_0000].fill(0x11);
+        distinct[0x1_0000..0x2_0000].fill(0x22);
+        distinct[0x2_0000..].fill(0x33);
+        assert_eq!(t.write_mapped(0xA000_0000, &distinct), Some(true));
+        assert!(backing_a[2 * 0x1_0000..3 * 0x1_0000].iter().all(|&b| b == 0x11));
+        assert!(backing_a[..0x1_0000].iter().all(|&b| b == 0x22));
+        assert!(backing_b[..0x1_0000].iter().all(|&b| b == 0x33));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sparse_view_signs_and_coalesces_memory_entry_spans_while_rejecting_missing_entries() {
+        let t = PoolTable::default();
+        let entry_pool = PoolInfo {
+            id: 10,
+            base: 0x2000_0000,
+            len: 0x10_0000,
+            memory_entry: Some(77),
+        };
+        let plain_pool = pool(11);
+        t.pool_created(&entry_pool);
+        t.pool_created(&plain_pool);
+
+        // Unmapped range stays None.
+        assert_eq!(t.view_signature(0xB000_0000, 0xC000), None);
+        assert_eq!(t.alias_backing(0xB000_0000, 0xC000), None);
+
+        // Two adjacent 16 KiB mappings in `entry_pool`, a 16 KiB gap, and another 16 KiB mapping.
+        t.mapped(0xB000_0000, 0x4000, &entry_pool, 0x1_0000);
+        t.mapped(0xB000_4000, 0x4000, &entry_pool, 0x1_4000);
+        t.mapped(0xB000_C000, 0x4000, &entry_pool, 0x0_4000);
+
+        assert_eq!(t.signature(0xB000_0000, 0x1_0000), None);
+        let sig = t.view_signature(0xB000_0000, 0x1_0000).expect("sparse sig");
+        assert_eq!(
+            t.alias_backing(0xB000_0000, 0x1_0000),
+            Some(AliasBacking::Sparse(
+                sig,
+                vec![
+                    MappedSpan {
+                        alias_offset: 0,
+                        memory_entry: 77,
+                        pool_offset: 0x1_0000,
+                        len: 0x8000,
+                    },
+                    MappedSpan {
+                        alias_offset: 0xC000,
+                        memory_entry: 77,
+                        pool_offset: 0x0_4000,
+                        len: 0x4000,
+                    },
+                ]
+            ))
+        );
+
+        // Unaligned view range covering the tail of the first mapping and part of the gap still
+        // yields a sparse signature for `follow_title_pages`.
+        assert!(t.view_signature(0xB000_7F80, 0x4100).is_some());
+
+        // Filling the gap turns it contiguous and changes the signature.
+        t.mapped(0xB000_8000, 0x4000, &entry_pool, 0x2_0000);
+        let contig_sig = t.signature(0xB000_0000, 0x1_0000).expect("contiguous sig");
+        assert_ne!(contig_sig, sig);
+        assert_eq!(t.view_signature(0xB000_0000, 0x1_0000), Some(contig_sig));
+        assert_eq!(
+            t.alias_backing(0xB000_0000, 0x1_0000),
+            Some(AliasBacking::Contiguous(contig_sig))
+        );
+
+        // An overlapping pool without `memory_entry` forbids sparse views when a gap exists.
+        t.mapped(0xC000_0000, 0x4000, &entry_pool, 0);
+        t.mapped(0xC000_8000, 0x4000, &plain_pool, 0);
+        assert_eq!(t.view_signature(0xC000_0000, 0xC000), None);
+        assert_eq!(t.alias_backing(0xC000_0000, 0xC000), None);
     }
 }
 

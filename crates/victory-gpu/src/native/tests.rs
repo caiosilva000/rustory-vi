@@ -280,6 +280,73 @@ fn a_buffer_view_across_title_pages_out_of_pool_order_reads_the_title_mapping() 
     drop(slots);
 }
 
+/// A heap entry of a view one pool run holds points into the pool's buffer at the pages the
+/// title had there when it was written. The title maps other pool pages at the same addresses
+/// (it frees memory and takes it again) and writes the same record for its view: the entry kept
+/// the old pages, which belong to something else by then, so shaders read that and wrote into
+/// it (a world run, 2026-11-27: 2,048 such views moved in 300 s). It is followed as a wrap is.
+#[test]
+fn a_view_one_pool_run_holds_follows_title_pages_remapped_under_it() {
+    let Some(h) = host() else { return };
+    let page = page_size().max(16384);
+    let pool = Alias::new(5 * page).unwrap();
+    let info = PoolInfo { id: 1, base: pool.primary as usize, len: pool.len, memory_entry: None };
+    h.memory().pool_created(&info);
+    // Title page 0, pool page 2, holds the source; title page 1, pool page 3, takes the output.
+    let title = TitlePages::new(&h, &pool, &info, &[2 * page, 3 * page], page);
+    let (src, dst) = (0, page);
+    title.write(src, &(0..64u32).collect::<Vec<_>>());
+    // Pool page 4 holds other words.
+    // SAFETY: inside the pool's own mapping; the GPU is idle.
+    unsafe { std::ptr::copy_nonoverlapping((100..164u32).collect::<Vec<_>>().as_ptr(), pool.primary.add(4 * page).cast(), 64) };
+    let slots = vec![0u32; 8 * 8];
+    let start = slots.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
+    let placed = |at: usize| {
+        let mut d = [0u32; 16];
+        d[1] = 1; // buffer view
+        d[6] = 64; // elements
+        d[8] = 1; // raw (SRV flags word)
+        d[10] = (title.va + at as u64) as u32;
+        d[11] = ((title.va + at as u64) >> 32) as u32;
+        d
+    };
+    let mut resource = [0u32; 14];
+    resource[0] = 1; // buffer
+    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &resource, &placed(src), start);
+    let mut uav = placed(dst);
+    (uav[4], uav[6]) = (64, 0);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &uav, start + 32);
+    assert!(h.mirror(start).unwrap());
+    assert!(h.mirror(start + 32).unwrap());
+    let pso = h.compute_pipeline(&fixture("heap_rw"), [64, 1, 1]).unwrap();
+    // dst[i] = src[i] * 3 + 1 through the heap's views; dst starts at a canary.
+    let pass = || {
+        title.write(dst, &[0xCAFE_CAFEu32; 64]);
+        let mut l = NativeList::default();
+        l.set_heaps(Some(&heap), None);
+        l.set_compute_pipeline(&pso);
+        l.set_compute_root_constants(0, &[3, 1]);
+        l.set_compute_root_table(1, &heap, 0);
+        l.dispatch(1, 1, 1).unwrap();
+        run(&h, &[&l]);
+        title.read::<u32>(dst, 64)
+    };
+    assert_eq!(pass(), (0..64u32).map(|i| i * 3 + 1).collect::<Vec<_>>());
+    // The source's title page is pool page 4 now: the view reads it.
+    title.remap(&h, &info, &pool, 0, 4 * page, page);
+    assert_eq!(pass(), (0..64u32).map(|i| (i + 100) * 3 + 1).collect::<Vec<_>>(), "the view still read the old pool page");
+    // The output's title page is pool page 0 now: the store lands there, not in pool page 3.
+    // SAFETY: inside the pool's own mapping; the GPU is idle.
+    unsafe { std::ptr::write_bytes(pool.primary.add(3 * page), 0, 256) };
+    title.remap(&h, &info, &pool, 1, 0, page);
+    assert_eq!(pass(), (0..64u32).map(|i| (i + 100) * 3 + 1).collect::<Vec<_>>(), "the store went to the old pool page");
+    // SAFETY: as above; read after the fence wait.
+    let old = unsafe { std::slice::from_raw_parts(pool.primary.add(3 * page).cast::<u32>(), 64) };
+    assert_eq!(old, [0u32; 64], "the old pool page, someone else's by now, was written");
+    drop(slots);
+}
+
 /// A wrap keeps the physical pages it was made over: once the title maps other pool pages at
 /// those title addresses, or unmaps them, the GPU still reads the old pages through it (no fault,
 /// no zeros; seen on an M5 Pro, macOS 27). The host mirrors such a heap entry again before the
@@ -384,12 +451,13 @@ fn copies_of_a_wrapped_view_are_followed_with_one_walk() {
     crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &uav, start + 96);
     assert!(h.mirror(start + 96).unwrap());
     let walks = || super::host::SIGNATURES.with(|n| n.replace(0));
-    // A pool-table change elsewhere: one walk for the three copies, none moved.
+    // A pool-table change elsewhere: one walk for the three copies and one for the output's view
+    // (one pool run holds it, and it is followed too), none moved.
     h.memory().pool_created(&PoolInfo { id: 2, base: 0x1000, len: 0x1000, memory_entry: None });
     walks();
     run(&h, &[]);
-    assert_eq!(walks(), 1);
-    // Remapped under them: still one walk, and the copy the program reads follows.
+    assert_eq!(walks(), 2);
+    // Remapped under them: still one walk a range, and the copy the program reads follows.
     let pso = h.compute_pipeline(&fixture("heap_rw"), [64, 1, 1]).unwrap();
     title.remap(&h, &info, &pool, 1, 4 * page, page);
     title.write(dst, &[0xCAFE_CAFEu32; 64]);
@@ -401,10 +469,170 @@ fn copies_of_a_wrapped_view_are_followed_with_one_walk() {
     l.dispatch(1, 1, 1).unwrap();
     walks();
     run(&h, &[&l]);
-    assert_eq!(walks(), 1);
+    assert_eq!(walks(), 2);
     let expect: Vec<u32> = (0..64u32).map(|i| if i < 32 { i * 3 + 1 } else { (i + 68) * 3 + 1 }).collect();
     assert_eq!(title.read::<u32>(dst, 64), expect);
     drop(slots);
+}
+
+/// A buffer view backed by real `PagePool`s (`memory_entry = Some(...)`) that spans an unmapped
+/// title-memory gap uses a private Mach-VM sparse alias with zeroed holes instead of turning into
+/// the null view, and follows gaps filled, unmapped again, or remapped via `follow_title_pages`.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_sparse_page_pool_buffer_view_reads_mapped_pages_and_zeros_unmapped_gaps() {
+    use victory_platform::mem::{PagePool, Protect};
+
+    let Some(h) = host() else { return };
+    let page = page_size().max(16384);
+    let pool = PagePool::new(5 * page).unwrap();
+    let pool_base = pool.base().unwrap();
+    let info = PoolInfo {
+        id: 1,
+        base: pool_base as usize,
+        len: pool.len(),
+        memory_entry: Some(pool.memory_entry()),
+    };
+    h.memory().pool_created(&info);
+
+    // Populate pool pages cleanly through the pool's permanent RW mapping:
+    // - pool page 2 tail [page - 128..page): 0..32
+    // - pool page 1 tail [page - 128..page): 200..232
+    // - pool page 4 head [0..128): 100..132
+    // SAFETY: within `pool` (5 * page); GPU is idle.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            (0..32u32).collect::<Vec<_>>().as_ptr(),
+            pool_base.add(2 * page + page - 128).cast(),
+            32,
+        );
+        std::ptr::copy_nonoverlapping(
+            (200..232u32).collect::<Vec<_>>().as_ptr(),
+            pool_base.add(page + page - 128).cast(),
+            32,
+        );
+        std::ptr::copy_nonoverlapping(
+            (100..132u32).collect::<Vec<_>>().as_ptr(),
+            pool_base.add(4 * page).cast(),
+            32,
+        );
+    }
+
+    // Reserve a 3-page title VA range: title page 0 = pool page 2, title page 1 = unmapped hole,
+    // title page 2 = pool page 3 (output).
+    let mut va = 0u64;
+    // SAFETY: allocates a private 3-page reservation we manage cleanly until unmapped below.
+    assert_eq!(unsafe { mach_vm_allocate(mach_task_self(), &mut va, (3 * page) as u64, 1) }, 0);
+    let mut mapped_mask = [true, false, true];
+    let map_title = |title_idx: usize, pool_idx: usize| {
+        // SAFETY: `va + title_idx * page` is inside our reservation; `pool_idx` < 5.
+        unsafe {
+            pool.map(
+                pool_idx * page,
+                page,
+                Some(va as usize + title_idx * page),
+                Protect::READ_WRITE,
+            )
+            .unwrap();
+        }
+        h.memory().mapped(va as usize + title_idx * page, page, &info, pool_idx * page);
+    };
+    let unmap_title = |title_idx: usize, present: &mut [bool; 3]| {
+        if present[title_idx] {
+            // SAFETY: unmaps a page we still own within `va..va + 3 * page`.
+            assert_eq!(
+                unsafe { mach_vm_deallocate(mach_task_self(), va + (title_idx * page) as u64, page as u64) },
+                0
+            );
+            present[title_idx] = false;
+        }
+        h.memory().unmapped(va as usize + title_idx * page, page);
+    };
+    map_title(0, 2);
+    // Explicitly deallocate title page 1 in the title's own VA so it is genuinely unmapped.
+    // SAFETY: unmaps the untouched middle page of the reservation before wrapping.
+    assert_eq!(unsafe { mach_vm_deallocate(mach_task_self(), va + page as u64, page as u64) }, 0);
+    map_title(2, 3);
+
+    let (src, dst) = (page - 128, 2 * page);
+    let slots = vec![0u32; 8 * 8];
+    let start = slots.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
+    let placed = |at: usize| {
+        let mut d = [0u32; 16];
+        (d[1], d[6], d[8]) = (1, 64, 1);
+        d[10] = (va + at as u64) as u32;
+        d[11] = ((va + at as u64) >> 32) as u32;
+        d
+    };
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &resource, &placed(src), start);
+    let mut uav = placed(dst);
+    (uav[4], uav[6]) = (64, 0);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &uav, start + 32);
+    assert!(h.mirror(start).unwrap());
+    assert!(h.mirror(start + 32).unwrap());
+
+    let pso = h.compute_pipeline(&fixture("heap_rw"), [64, 1, 1]).unwrap();
+    let pass = || {
+        // SAFETY: `pool_base + 3 * page` is `pool_page 3` (`dst`), mapped while GPU is idle.
+        unsafe {
+            std::ptr::slice_from_raw_parts_mut(pool_base.add(3 * page).cast::<u32>(), 64)
+                .as_mut()
+                .unwrap()
+                .fill(0xCAFE_CAFE);
+        }
+        let mut l = NativeList::default();
+        l.set_heaps(Some(&heap), None);
+        l.set_compute_pipeline(&pso);
+        l.set_compute_root_constants(0, &[3, 1]);
+        l.set_compute_root_table(1, &heap, 0);
+        l.dispatch(1, 1, 1).unwrap();
+        run(&h, &[&l]);
+        // SAFETY: GPU finished (`run` waits on fence).
+        unsafe { std::slice::from_raw_parts(pool_base.add(3 * page).cast::<u32>(), 64).to_vec() }
+    };
+
+    // 1. Initially sparse: mapped first half reads 0..32 -> i*3+1; unmapped second half reads 0 -> 1.
+    let expected_sparse: Vec<u32> = (0..64u32).map(|i| if i < 32 { i * 3 + 1 } else { 1 }).collect();
+    assert_eq!(pass(), expected_sparse, "sparse view must read mapped half and zero-fill unmapped gap");
+
+    // 2. Map the gap (title page 1 -> pool page 4 holding 100..132): view promotes cleanly.
+    map_title(1, 4);
+    mapped_mask[1] = true;
+    let expected_filled: Vec<u32> =
+        (0..64u32).map(|i| if i < 32 { i * 3 + 1 } else { (i + 68) * 3 + 1 }).collect();
+    assert_eq!(pass(), expected_filled);
+
+    // 3. Unmap title page 1 again: reverts cleanly back to sparse Mach-VM alias.
+    unmap_title(1, &mut mapped_mask);
+    assert_eq!(pass(), expected_sparse);
+
+    // 4. Remap mapped title page 0 -> pool page 1 (200..232) while page 1 stays a gap.
+    map_title(0, 1);
+    let expected_remapped: Vec<u32> =
+        (0..64u32).map(|i| if i < 32 { (i + 200) * 3 + 1 } else { 1 }).collect();
+    assert_eq!(pass(), expected_remapped);
+
+    // 5. Unmap title page 0 as well (all unmapped): reverts to the null view (all 1s).
+    unmap_title(0, &mut mapped_mask);
+    assert_eq!(pass(), vec![1; 64]);
+
+    // Clean up host / Metal objects before releasing title pages and the backing PagePool.
+    drop(pso);
+    drop(heap);
+    drop(h);
+    drop(slots);
+    for (idx, mapped) in mapped_mask.into_iter().enumerate() {
+        if mapped {
+            // SAFETY: unmaps the remaining mapped pages in `va..va + 3 * page`.
+            unsafe {
+                mach_vm_deallocate(mach_task_self(), va + (idx * page) as u64, page as u64);
+            }
+        }
+    }
+    drop(pool);
 }
 
 fn run(h: &Host, lists: &[&NativeList<Metal>]) {
@@ -443,6 +671,64 @@ fn compute_dispatch_writes_title_memory() {
         "{:?}",
         &out[..8]
     );
+}
+
+#[test]
+fn a_small_buffer_view_and_copy_wrap_only_the_pool_blocks_they_need() {
+    if host().is_none() {
+        return;
+    }
+    const MIB: usize = 1 << 20;
+    for bounded in [false, true] {
+        let metal = Metal::new().unwrap().with_residency_sets(false).with_bounded_title_buffers(bounded);
+        let h = Host::new(metal);
+        let pool = Pool::new(&h, (64 * MIB) / page_size().max(16384));
+        let (src, dst) = (0x1000, 20 * MIB);
+        pool.write(src, &[0x55u32; 16]);
+
+        let mut slots = [0u32; 8];
+        let start = slots.as_mut_ptr() as u64;
+        let _heap = h.heap(HeapKind::Resource, start, 1).unwrap();
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        let mut view = [0u32; 16];
+        (view[1], view[6], view[8]) = (1, 16, 1);
+        let address = pool.va(src);
+        (view[10], view[11]) = (address as u32, (address >> 32) as u32);
+        crate::descriptor::create_placed_srv(std::ptr::null_mut(), &resource, &view, start);
+        assert!(h.mirror(start).unwrap());
+        let view_bytes = if bounded { 16 * MIB } else { pool.mem.len };
+        assert_eq!(h.backend.memory_usage().title_buffers, view_bytes as u64);
+
+        let mut l = NativeList::default();
+        l.copy_buffer_region(pool.va(dst), pool.va(src), 64);
+        l.copy_buffer_region(pool.va(dst + 64), pool.va(src), 64);
+        run(&h, &[&l]);
+        assert_eq!(pool.read::<u32>(dst, 32), vec![0x55; 32]);
+        let expected = if bounded { 32 * MIB } else { pool.mem.len };
+        assert_eq!(h.backend.memory_usage().title_buffers, expected as u64);
+    }
+}
+
+#[test]
+fn a_whole_pool_shader_sees_the_previous_write_through_a_bounded_buffer() {
+    if host().is_none() {
+        return;
+    }
+    let metal = Metal::new().unwrap().with_residency_sets(false).with_bounded_title_buffers(true);
+    let h = Host::new(metal);
+    let pool = Pool::new(&h, (48 << 20) / page_size().max(16384));
+    let (src, dst) = (0x1000, 0x2000);
+    let pso = h.compute_pipeline(&fixture_affine(), [64, 1, 1]).unwrap();
+    let mut l = NativeList::default();
+    l.fill(pool.va(src), 64 * 4, 1);
+    l.set_compute_pipeline(&pso);
+    l.set_compute_root_constants(0, &[2, 7]);
+    l.set_compute_root_view(1, pool.va(src));
+    l.set_compute_root_view(2, pool.va(dst));
+    l.dispatch(1, 1, 1).unwrap();
+    run(&h, &[&l]);
+    assert_eq!(pool.read::<u32>(dst, 64), vec![0x0101_0101 * 2 + 7; 64]);
 }
 
 fn fixture_affine() -> Vec<u8> {

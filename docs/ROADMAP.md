@@ -1,6 +1,6 @@
 # Roadmap and open problems
 
-Updated 27 November 2026. Each problem lists what is already known, so you don't have to rediscover it. The deep detail, with addresses and every diagnostic switch, is in [native-host.md](native-host.md).
+Updated 29 November 2026. Each problem lists what is already known, so you don't have to rediscover it. The deep detail, with addresses and every diagnostic switch, is in [native-host.md](native-host.md).
 
 **Where it stands:** the game boots, plays its boot movie, shows the start screen and every setup screen, loads story mode and reaches the prologue. It crashes a few seconds into the prologue. Getting the prologue to play through is the top priority.
 
@@ -32,7 +32,7 @@ Two problems stop it, in this order:
 
 ## 3. Shader translation gaps ([#4](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/4))
 
-Refused shaders drop their draws and dispatches. Unique refused shaders in the story load fell from 526 to about 150 on 27 November, and more fixes have landed since. Refusals now name their exact cause. The largest groups left:
+Refused shaders drop their draws and dispatches. Unique refused shaders in the story load fell from 526 to about 150 on 27 November, and further translation fixes on 29 November brought offline corpus coverage to 3,967 / 4,110 overall (143 refused; 1,702 / 1,780 world-bound shaders, zero regressions). Refusals now name their exact cause. The largest groups left:
 - a descriptor loaded from title memory at an address in a root constant (bindless; needs the host to map the address to a heap index);
 - a lane-mask join of an untracked mask;
 - cross-lane operations and LDS shared between the two host waves of a console wave, inside real per-lane branches (needs if-conversion so both host waves always arrive);
@@ -40,7 +40,7 @@ Refused shaders drop their draws and dispatches. Unique refused shaders in the s
 
 Fixed on 27 November: compute root constants, sized from the root signature's `Num32BitValues` (#114); `v_pk_fmac_f16` constants; wave64 lane-mask joins; `s_absdiff_i32`; signed BC6H; ExecuteIndirect with a count buffer. A batch on `fix/shader-refusals-2` also covers samplers built from constant bit masks, the thread-group info SGPR, and LDS behind uniform branches; it is being merged.
 
-Since then: image stores of some channels (#94) and whole-wave float products (`WaveActiveProduct`, `v_mul_f32`).
+Since then: image stores of some channels (#94), whole-wave float products (`WaveActiveProduct`, `v_mul_f32`), Wave32 64-bit pair move/XOR swaps carrying half-masks, restored-mask `v_writelane_b32`/`v_readlane_b32` spill paths, and dominated `unneeded_edges` propagation.
 
 Translated shaders, pipelines and refusals are cached on disk between runs.
 
@@ -53,8 +53,9 @@ The whole game executable (about 440,000 functions) lifts to C in seconds and co
 ## 5. Everything after that
 
 - Reverb: the audio DSP's convolution has a synthetic CPU fallback behind `VICTORY_GUESS_DSP=1` (a fixed decaying-noise tail, not the title's own impulse response); default behaviour is unchanged (silence) until a real run judges whether it sounds right ([#17](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/17)). The hardware's impulse-response layout is still undocumented; `VICTORY_TRACE_DSP=1` logs the title's own `ir` data to help settle it.
-- The Brightness logo draws as half a rectangle ([#16](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/16)).
+- The Brightness logo draws as half a rectangle ([#16](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/16)); indexed and indirect rectangle-list draws remain deferred in `glue.rs` because `lower/rect.rs` extrapolates fourth corners using sequential `vertex_id / 3` and `vertex_id % 3`.
 - Mesh-shader pipelines: direct and indirect mesh dispatches run on the native host (#353 for the direct ones), under a guessed record layout and a guessed `DispatchMeshX` group count.
+- Sparse title buffer views spanning unmapped gaps now back valid `PagePool` (`memory_entry`) subranges via zero-filled-gap Mach-VM aliases on macOS instead of falling back to null views.
 - Culling, depth, stencil and write mask in guessed pipelines are still partly guessed.
 
 ## Solved recently

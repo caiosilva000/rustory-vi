@@ -75,6 +75,7 @@ pub(crate) fn with_title<R>(f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
                 let (gpu_optimal, standard) = console.title_memory();
                 let budget =
                     super::textures::texture_budget(std::env::var("VICTORY_METAL_TEXTURE_BUDGET_MB").ok().as_deref());
+                let lazy = super::textures::lazy_textures(std::env::var("VICTORY_LAZY_TEXTURES").ok().as_deref());
                 let suggested = super::textures::suggested_texture_budget(
                     metal.recommended_working_set(),
                     (gpu_optimal + standard) as u64,
@@ -85,10 +86,12 @@ pub(crate) fn with_title<R>(f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
                     recommended_working_set_mib = metal.recommended_working_set() / (1 << 20),
                     texture_budget_mib = budget >> 20,
                     suggested_texture_budget_mib = suggested >> 20,
+                    lazy_textures = lazy,
                     "native host: Metal"
                 );
                 let mut title = Title::new(metal, pools().clone());
                 title.set_texture_budget(budget);
+                title.set_lazy_textures(lazy);
                 *guard = Some(Shared(title));
                 start_timer();
             }
@@ -122,7 +125,7 @@ fn refresh(t: &mut MetalTitle) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_none_or(|l| l.elapsed().as_secs() >= 5) {
+        if last.is_none_or(|l| l.elapsed().as_secs() >= 2) {
             let stuck = t.stuck(std::time::Duration::from_secs(2));
             if !stuck.is_empty() {
                 *last = Some(std::time::Instant::now());
@@ -946,12 +949,23 @@ fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHea
 }
 
 /// The title wrote a view at `handle` (the call `descriptor::mirror` is on Windows).
+/// Non-shader-visible staging descriptors never leave the title's CPU heaps until copied or
+/// written into a shader-visible heap (`HEAPS`), so skipping them here avoids premature texture
+/// realization and `deferred` bloat across ~24k world-streaming staging views.
 pub(crate) fn mirror(handle: u64) {
+    let shader_visible = HEAPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|h| (h.0..h.1).contains(&handle));
+    if !shader_visible {
+        return;
+    }
     with_title(|t| {
         match crate::descriptor::view(handle) {
             // A texture the title placed in its own memory has no resource object: the host
             // makes one the first time a view names it.
-            Some(crate::descriptor::View::Placed(_, res, d)) if res[0] > 1 => {
+            Some(crate::descriptor::View::Placed(unordered, res, d)) if res[0] > 1 => {
                 let address = u64::from(d[10]) | u64::from(d[11]) << 32;
                 let key = super::textures::placed_key(address, &res);
                 if !t.host.knows(key)
@@ -961,14 +975,20 @@ pub(crate) fn mirror(handle: u64) {
                     t.texture_placed(address, key, pool.id, info.size);
                     if !t.alias_placed(address, key, &info) {
                         t.texture_created(key, info);
-                        t.realize(key);
+                        // An unordered view is written by the GPU: made now, whatever is lazy.
+                        if unordered {
+                            t.realize(key);
+                        } else {
+                            t.name_for_view(key);
+                        }
                     }
                 }
             }
             // A view of a texture object that no list has used yet.
-            Some(
-                crate::descriptor::View::Shader(r, _) | crate::descriptor::View::Unordered(r, ..),
-            ) => {
+            Some(crate::descriptor::View::Shader(r, _)) => {
+                t.name_for_view(r);
+            }
+            Some(crate::descriptor::View::Unordered(r, ..)) => {
                 t.realize(r);
             }
             _ => {}
@@ -1011,6 +1031,7 @@ fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats) -> Pipe<Metal> 
         for (_, s) in stages.iter().filter(|(_, s)| !s.native_ready()) {
             crate::pipeline::prewarm_next(s);
         }
+        t.shaders.put_off += 1;
         let n = PUT_OFF.fetch_add(1, Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
             tracing::info!(frame, put_off = n, "pipelines put off for their translations so far");
@@ -1118,7 +1139,7 @@ fn a_compiler_crash_spends_the_frame_budget() {
 /// 20 ms window let 12 pipelines of one frame fail within 0.22 s, each refused and remembered as
 /// a crash of its own.
 fn compile_wait(t: &MetalTitle) -> std::time::Duration {
-    const ARCHIVED: std::time::Duration = std::time::Duration::from_millis(20);
+    const ARCHIVED: std::time::Duration = std::time::Duration::from_millis(5);
     /// The frame last past its budget, and the pipelines put off before that.
     static PAST: Mutex<(u64, u64)> = Mutex::new((0, 0));
     let left = frame_left();
@@ -1485,6 +1506,7 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
         && let Some(s) = crate::pipeline::compute_shader(key as This)
         && !s.threads_ready()
     {
+        t.shaders.put_off += 1;
         put_off(format!("{} threads", s.hash), move || drop(s.native_threads_shader()));
         return Pipe::Refused;
     }
@@ -1523,6 +1545,19 @@ fn make_host_pipe(
     let integer = graphics.as_ref().and_then(|g| g.color_formats().ok()).map_or(0, |c| super::shaders::integer_targets(&c));
     let mut hosts = Vec::new();
     for (stage, shader) in &stages {
+        if frame_left().is_zero() && !shader.native_ready() {
+            crate::pipeline::prewarm_next(shader);
+            t.shaders.put_off += 1;
+            let n = PUT_OFF.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    frame = crate::frame::current(),
+                    put_off = n,
+                    "pipelines put off for their translations so far"
+                );
+            }
+            return Pipe::Refused;
+        }
         let made = shader.native().map(Arc::clone).map_err(str::to_owned);
         let made = match made {
             Ok(_) if *stage == "pixel" && integer != 0 => {
@@ -1751,6 +1786,7 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool) -> P
     let spent = frame_left().is_zero();
     if spent && rect && !g.vs_source.rect_ready() {
         let s = g.vs_source.clone();
+        t.shaders.put_off += 1;
         put_off(format!("{} rect", s.hash), move || drop(s.native_rect()));
         return Pipe::Refused;
     }
@@ -1779,8 +1815,9 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool) -> P
                 copy[new as usize] = orig as u8 + 1;
             }
         }
-        if spent && !g.vs_source.extra_cached(rect, extra, copy) {
+        if frame_left().is_zero() && !g.vs_source.extra_cached(rect, extra, copy) {
             let s = g.vs_source.clone();
+            t.shaders.put_off += 1;
             put_off(format!("{} {rect} {extra} {copy:?}", s.hash), move || drop(s.translate_extra(rect, extra, copy)));
             return Pipe::Refused;
         }

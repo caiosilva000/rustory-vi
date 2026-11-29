@@ -242,8 +242,9 @@ impl Clock {
                 if let Some(event) = event {
                     signal(event);
                 }
-                // A late tick does not bring the next one closer than half a wait.
-                next = (next + wait).max(Instant::now() + wait / 2);
+                // A delayed wake can correct small scheduling errors without firing two passes
+                // close together. The title needs time to produce its next block of sound.
+                next = (next + wait).max(Instant::now() + (wait - wait / 10));
                 std::thread::sleep(next.saturating_duration_since(Instant::now()));
             }
         });
@@ -384,21 +385,7 @@ extern "win64" fn stream_service(_this: *mut Stream, iid: *const c_void, out: *m
 
 extern "win64" fn stream_start(this: *mut Stream) -> HRESULT {
     // SAFETY: the title's object.
-    let s = unsafe { &*this };
-    let event = {
-        let mut state = lock(&s.shared.state);
-        if state.running {
-            return super::AUDCLNT_E_NOT_STOPPED;
-        }
-        state.running = true;
-        state.event
-    };
-    // A period of slack against the device, then the title's first pass.
-    s.shared.push(&[0.0; PERIOD * DEVICE_CHANNELS]);
-    if event != 0 {
-        signal(event);
-    }
-    S_OK
+    unsafe { &*this }.shared.start_spatial()
 }
 
 extern "win64" fn stream_stop(this: *mut Stream) -> HRESULT {

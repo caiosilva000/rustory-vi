@@ -626,19 +626,22 @@ impl<'a> Tracer<'a> {
                 }
                 for inst in &block.insts {
                     for (k, &(_, v)) in inst.writes.iter().enumerate() {
+                        if pinning && o[v.0 as usize] == Some(Term::Value(v)) {
+                            continue;
+                        }
                         let reload = self
                             .spilled
                             .get(&v)
                             .map(|pd| self.first_spilled[pd])
                             .filter(|&first| first != v)
                             .map(Moved::Value);
-                        let new = match reload
-                            .or_else(|| copy_source(inst, k))
-                            .or_else(|| self.restored(inst))
-                        {
+                        let new = match reload.or_else(|| copy_source(inst, k)) {
                             Some(Moved::Const(c)) => Some(Term::Const(c)),
                             Some(Moved::Value(s)) => o[s.0 as usize],
-                            None => self.xor_undone(inst, k, &o).or(Some(Term::Value(v))),
+                            None => self
+                                .restored(inst, v, &o)
+                                .or_else(|| self.xor_undone(inst, k, &o))
+                                .or(Some(Term::Value(v))),
                         };
                         if new.is_some() && new != o[v.0 as usize] {
                             o[v.0 as usize] = new;
@@ -2829,7 +2832,9 @@ impl Tracer<'_> {
         None
     }
 
-    fn restored(&self, inst: &Inst) -> Option<Moved> {
+    /// For `v_readlane_b32` of a constant lane: the origin term spilled to that
+    /// lane, found by following the VGPR's `v_writelane_b32` writes under `o`.
+    fn restored(&self, inst: &Inst, own: Value, o: &[Option<Term>]) -> Option<Term> {
         let Fields::Valu(v) = &inst.fields else {
             return None;
         };
@@ -2839,53 +2844,71 @@ impl Tracer<'_> {
         let [Operand::Vector { reg, .. }, lane] = v.src[..] else {
             return None;
         };
-        self.spilled(inst.read(Reg::V(reg))?, lane_of(lane)?, &mut Vec::new())
+        let mut memo = std::collections::HashMap::new();
+        self.spilled(inst.read(Reg::V(reg))?, lane_of(lane)?, own, o, &mut memo)
             .ok()
             .flatten()
     }
 
-    /// What lane `lane` of VGPR value `v` holds: `Ok(None)` for a phi in
-    /// `seen` (already being resolved), `Err` if not a spilled SGPR.
-    fn spilled(&self, v: Value, lane: u32, seen: &mut Vec<Value>) -> Result<Option<Moved>, ()> {
-        if let Some((b, i)) = self.phis[v.0 as usize] {
-            if seen.contains(&v) {
-                return Ok(None);
-            }
-            seen.push(v);
-            let mut found = None;
-            for &a in &self.p.blocks[b].phis[i].args {
-                if let Some(m) = self.spilled(a, lane, seen)? {
-                    if found.is_some_and(|f| f != m) {
-                        return Err(());
-                    }
-                    found = Some(m);
+    /// What lane `lane` of VGPR value `v` holds: `Ok(None)` for a cycle or undecided
+    /// edge (already in `memo` or not yet resolved in `o`), `Err` if not one agreed origin.
+    fn spilled(
+        &self,
+        mut v: Value,
+        lane: u32,
+        own: Value,
+        o: &[Option<Term>],
+        memo: &mut std::collections::HashMap<Value, Result<Option<Term>, ()>>,
+    ) -> Result<Option<Term>, ()> {
+        loop {
+            if let Some((b, i)) = self.phis[v.0 as usize] {
+                if let Some(&res) = memo.get(&v) {
+                    return res;
                 }
+                // Cycle guard while resolving this phi's incoming paths.
+                memo.insert(v, Ok(None));
+                let mut found = None;
+                for &a in &self.p.blocks[b].phis[i].args {
+                    let res = self.spilled(a, lane, own, o, memo);
+                    let Ok(opt) = res else {
+                        memo.insert(v, Err(()));
+                        return Err(());
+                    };
+                    if let Some(t) = opt {
+                        if found.is_some_and(|f| f != t) {
+                            memo.insert(v, Err(()));
+                            return Err(());
+                        }
+                        found = Some(t);
+                    }
+                }
+                memo.insert(v, Ok(found));
+                return Ok(found);
             }
-            return Ok(found);
-        }
-        let inst = self.def(v).ok_or(())?;
-        let Fields::Valu(w) = &inst.fields else {
-            return Err(());
-        };
-        let (Some(Operand::Vector { reg, .. }), [value, at]) = (w.dst, &w.src[..]) else {
-            return Err(());
-        };
-        if inst.name() != "v_writelane_b32" {
-            return Err(());
-        }
-        if lane_of(*at).ok_or(())? != lane {
-            return self.spilled(inst.read(Reg::V(reg)).ok_or(())?, lane, seen);
-        }
-        match *value {
-            Operand::Scalar { code, .. } if code != NULL => {
-                inst.read(Reg::S(code)).map(Moved::Value)
+            let inst = self.def(v).ok_or(())?;
+            let Fields::Valu(w) = &inst.fields else {
+                return Err(());
+            };
+            let (Some(Operand::Vector { reg, .. }), [value, at]) = (w.dst, &w.src[..]) else {
+                return Err(());
+            };
+            if inst.name() != "v_writelane_b32" {
+                return Err(());
             }
-            Operand::Literal(x) => Some(Moved::Const(x)),
-            Operand::Const(c) => inline(c).map(Moved::Const),
-            _ => None,
+            if lane_of(*at).ok_or(())? != lane {
+                v = inst.read(Reg::V(reg)).ok_or(())?;
+                continue;
+            }
+            return Ok(match *value {
+                Operand::Scalar { code, .. } if code != NULL => {
+                    let s = inst.read(Reg::S(code)).ok_or(())?;
+                    o[s.0 as usize].filter(|&t| t != Term::Value(own))
+                }
+                Operand::Literal(x) => Some(Term::Const(x)),
+                Operand::Const(c) => Some(Term::Const(inline(c).ok_or(())?)),
+                _ => return Err(()),
+            });
         }
-        .map(Some)
-        .ok_or(())
     }
 }
 

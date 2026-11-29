@@ -452,6 +452,7 @@ fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
         view_addresses,
         heap,
         heap_writes,
+        heap_textures,
         view_marks,
         splits,
         table_entries,
@@ -504,7 +505,9 @@ fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
             | u32::from(*view_addresses) << 2
             | u32::from(*heap) << 3
             | u32::from(*heap_writes) << 4
-            | u32::from(*view_marks) << 5,
+            | u32::from(*view_marks) << 5
+            // An older record with the bit absent conservatively assumes texture access.
+            | u32::from(*heap && !*heap_textures) << 6,
     );
     word(&mut out, splits.len() as u32);
     for &(a, b) in splits {
@@ -614,6 +617,7 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         view_addresses: memory & 4 != 0,
         heap: memory & 8 != 0,
         heap_writes: memory & 16 != 0,
+        heap_textures: memory & 8 != 0 && memory & 64 == 0,
         view_marks: memory & 32 != 0,
     }))
 }
@@ -649,6 +653,7 @@ mod tests {
             view_addresses: true,
             heap: true,
             heap_writes: true,
+            heap_textures: false,
             view_marks: true,
         }
     }

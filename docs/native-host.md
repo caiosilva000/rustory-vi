@@ -992,6 +992,11 @@ released at the first submission after the pool is (`NativeHost::released_pools`
 
 #### A byte budget on host texture copies (#294)
 
+`VICTORY_LAZY_TEXTURES=1` puts off creating sampled textures until a submitted descriptor table
+names them. Shaders that index the heap directly to access textures still make every deferred
+texture available. Buffer-only access to the heap leaves those textures deferred. The option is
+off by default.
+
 Every host texture copy of a title texture is made when a view first names it (`Title::realize`,
 from `glue::mirror` for every view the device writes, staging heaps included) and stayed until the
 title released the texture. Nothing bounded their total: on a 16 GB M4, Series S (#8), the host made
@@ -1995,6 +2000,16 @@ CPU hashing/detiling work. `Title::realize` and `Title::sync_keys` now exclude `
 from `watch`, `VICTORY_MAGENTA`, `unloaded`, and CPU detile/upload (test: `victory-gpu`
 `native::texture_tests::depth_textures_are_not_watched_or_uploaded_from_cpu_memory`).
 
+## Views of the reflection history
+
+The reflection history is written as `R32_UINT` and read as `R9G9B9E5` through a placed view
+of the same title address. With automatic layout, the render-target flags on the writer and the
+read-only flags on the view lead to different inferred swizzles. The native host uses the
+writable object's Metal texture for this view when there is a unique matching shape and only
+that inferred swizzle differs. Explicit layouts still have to match. The Metal regression
+checks that the bound view sees the same texel bits as the writer. The whole-game picture has
+yet to be checked with this change.
+
 ## Depth textures compute writes: colour twins (#258)
 
 The tiled light draws test equal against a 1280x720 depth target of DXGI format 118, the console's `D16_UNORM_S8_UINT` (119 and 120 are its `R16_UNORM_X8` and `X16_G8_UINT` reads; the host keeps it as 32-bit float depth with stencil). Compute programs write that material depth through unordered views: `R16_UNORM` views of its depth plane and `R8_UINT` views of its stencil plane (`VICTORY_TRACE_TARGETS=1` lists it among the UAVs of `f0c91b4d2578f5bf`, 160x90 groups, `570f1473f4641b30` and `bad01f53f53248e5`). A colour view of a depth texture is the depth texture itself (`create_texture_view` keeps its own format), so compute wrote the depth texture directly. Metal does not support shader writes to a depth texture, and on an M4 Pro the result is this: a blit copy of the depth plane reads what compute wrote, but a later render pass's depth test does not see it. A full-screen draw tested `LessEqual` against compute-written depths failed at every pixel, where it should have passed at 10 of 16 columns (the test below, run on main).
@@ -2195,6 +2210,71 @@ traced run of 3 world frames, `VICTORY_TRACE_PASSES`, Series S, M5 Pro):
 - Next run: `VICTORY_DEBUG_PS=id` with the pass trace names the pixel program, so the draws and the
   vertex program, of each shard.
 
+## Bounded Metal pool buffers
+
+`VICTORY_BOUNDED_POOL_BUFFERS=0` restores whole-pool buffers for comparison. By default, descriptors, copies and fills,
+and indirect argument records wrap only the 16 MiB blocks that contain their known byte ranges.
+Views in the same blocks share a wrap. Computed shader addresses use 64 MiB windows, with one
+additional 64 KiB page for accesses across a window boundary. The page table names only windows
+intersecting valid mappings. Virtual aliases share a window. Root views still use the wide bounds
+required by their offset arithmetic. Stock view slots remain available if the small windows fill
+their own reserved slots. When a whole-pool buffer is made, future views reuse it and older
+wraps live only as long as their descriptors or in-flight commands need them.
+When an existing wrap contains a new view's full span, both views use that Metal buffer. The
+computed-address regression checks that a later sized copy reuses a shader's window without
+making a second buffer over its pages. [Halfwave's shared-range work](https://github.com/halfwave50/VIctory-macOS-halfwave50/commit/e251a78)
+
+Distinct Metal resources can refer to the same physical pages. The experiment orders command
+buffers and encoders explicitly and uses buffer barriers between draws and dispatches. A Metal
+regression checks that a whole-pool shader sees a write through a bounded buffer. Another measures
+16 MiB wrapped for a 64-byte descriptor in a 64 MiB pool, then 32 MiB to copy into a second block.
+
+The caller in the `pool wrapped for the GPU` trace distinguishes views that have a known byte
+range from the pointer-based shaders. `shader table physical coverage` counts each mapped pool
+byte once across its aliases. On the 24 GB test Mac, a descriptor requested the 3.9 GiB pool while
+about 467 MiB was resident in the control run. Later in the run, the shader page table
+also needed several other pools.
+
+In the earlier launcher comparison, with bounded buffers and lazy
+textures, the same frame counter (640) measured 3,162 MiB of Metal title buffers versus 7,241 MiB
+with lazy textures alone. Those builds still used whole pools for the shader page table, and at
+frame 1,549 the swap guard stopped the run. A synthetic Metal test covers computed loads, stores
+and an atomic in a 256 MiB pool, using just 64 MiB plus the overlap page. The game can still map
+most of a pool, in which case the page table needs most of its backing. Use `--low-memory` to also
+defer texture uploads under either console profile.
+
+In two guarded Series S runs on the 24 GiB M5 Pro, the first computed-address shader found about
+7.26 GiB of the 7.43 GiB pools mapped, including every byte of the 3.88 GiB pool. The run starting
+at 3.58 GiB of system swap passed that shader at frame 1,519 and reached frame 1,664. Between
+frames 1,472 and 1,664, textures grew from 2.09 to 8.22 GiB after shaders indexing the descriptor
+heap directly triggered bulk realization. The swap growth guard stopped the run at 5.81 GiB of
+system swap. Gameplay and its frame rate were unverified. The mapped ranges explain why the
+bounded buffers alone cannot prevent the pressure at this transition.
+
+Another guarded Series S run used a 4 GiB budget for reclaimable host texture copies. It held
+3.86 GiB of Metal textures at frame 1,664 and 3.99 GiB at the last sampled frame, 1,728. The
+150-second timer ended the process while it was still compiling world pipelines. The swap guard
+did not trip. This was a headless run with a different starting swap level and did not verify
+gameplay or its frame rate.
+
+## Native compatibility fixes from November 28
+
+- Wave64 mesh shaders exchange the first active lane's value across the two 32-lane host waves
+  in blocks every thread reaches. A partial last wave reads only slots written by actual threads.
+  This fixes a source of corrupted geometry when the upper half used a different meshlet's counts.
+  [Native VIctory #518](https://github.com/LakshanSivakumar/Native-Victory-macOS/pull/518)
+- Buffer descriptors over a contiguous pool range follow title remaps, just as scattered views
+  do. The host records the resolved offset and its mapping signature together. A Metal regression
+  remaps the input and output under unchanged descriptors and checks where the GPU reads and writes.
+  [Native VIctory #513](https://github.com/LakshanSivakumar/Native-Victory-macOS/pull/513)
+- The POSIX host exports `WaitOnAddress`, `WakeByAddressSingle`, and `WakeByAddressAll`. Waits
+  compare 1, 2, 4, or 8 bytes, and wakes target the exact address even when two addresses share
+  a waiter list. [Native VIctory #556](https://github.com/LakshanSivakumar/Native-Victory-macOS/pull/556)
+
+A guarded Series S run on the 24 GiB M5 Pro reached the shader page-table setup at frame 1,802.
+The swap growth guard stopped the run at the world transition, after system swap grew by 2,527
+MiB. This run did not verify the appearance of world geometry or gameplay speed.
+
 ## The runs of 27 November on a 24 GB Mac
 
 Three Series S runs on an M5 Pro with 24 GB (`20261127-201909`, `20261127-205609`, 46 s and 112 s), `VICTORY_TRACE_TEXTURE_MEMORY=1`, with the code of commit `8f62fce` and the memory work of that day on top. That work (ranged and lazy texture realization, coverage-based eviction, a paced scanner, the placed-texture release, the audio lead below) is kept whole on branch `backup/27-nov-before-upstream` (commit `d33aa8f`); upstream's newer code replaced the overlapping part when it came in, and its own texture budget (`VICTORY_METAL_TEXTURE_BUDGET_MB`) replaced ours.
@@ -2212,3 +2292,76 @@ The wrap cannot simply be made smaller. The page table of the pool-offset contra
 **World entry (the code of that day).** `205609` reached frame 1,482 at 81 s and stayed in that frame: hundreds of compute pipelines bound for the first time, 146 title shaders refused and their work dropped (`cross-lane operation between host waves in divergent code`, `structured buffer of unknown stride`, `descriptor outside the heaps`, `LDS ...`), a title wait on memory `0x18437f990` (`cmp 7 ref 0x5cd`, the value read 0) held for 7.2 s, two access violations, the title's own crash handler, and the host stopped (`unhandled exception 0xc0000005 at image+0x55e56f8`). Upstream's newer code is what this folder has now; it has not been run on this Mac.
 
 **The converter.** Upstream's host needs Apple's Metal Shader Converter 3.0 or newer (it exports `IRCompilerSetFunctionConstantResourceSpace`; older ones leave every texture shader reading nothing, #295) and loads it as x86_64, like the game. On this Mac the Parallels copy (universal, 82 MB) is older and fails at the first shader; the copies in `D3DMetal.framework` folders (UTM, CrossOver, Heroic; 28 to 29 MB) are 3.0 or newer but x86_64 only, so they run the game and the tests as Intel under Rosetta (the whole `victory-gpu` suite, 421 tests, and `victory-metal`, 42 and 31 more, pass with UTM's copy), and not the arm64 tests. `tools/macos/run-native.sh` checks both and, when `VICTORY_MSC_DYLIB` is not set, takes the first copy on the Mac that qualifies.
+
+## Intro audio on 28 November
+
+Spatial audio's start call could signal the title immediately before the periodic clock signaled
+it again. Starting a stream now leaves all signals to the clock and queues three 10 ms blocks
+from the title at the nominal rate before sending them to CoreAudio. If the queue runs low after
+startup, the clock can refill it at 7.5 ms intervals when fewer than two blocks remain and limits
+how close the next signal can come after a late wakeup.
+
+In Series S intro runs on the 24 GB M5 Pro, the WASAPI capture before CoreAudio contained a
+21 ms silent gap after the first sound and two 10 ms gaps just after the stream changed. In
+the 90-second run with the fix, neither stream had a gap of 10 ms or more once sound began,
+and WASAPI reported zero underruns. CoreAudio still reported late callbacks in two one-second
+windows. The capture measures the signal before Bluetooth transmission.
+
+## Prologue transition on 28 November
+
+In the windowed Series S run on the 24 GB M5 Pro, the intro held close to 30 fps.
+Near the prologue it fell to 12–21 fps in the last sampled frame windows.
+The host logged 292 shader refusals and continued compiling Metal libraries after the frame
+counter slowed. The launcher stopped the run when swap reached 7,186 MiB. The log shows
+no failed Metal command buffer before that stop.
+
+The most common refusal came from size queries that load the first four dwords of an image
+descriptor. The translator now recognizes the paired width and base-mip extracts in an aligned
+four-dword load. When the shader also checks the image's second dword for zero, its texture type
+distinguishes a populated image from a null entry even when both low width bits are zero.
+Arbitrary reads of the omitted descriptor fields still refuse. In an offline comparison of
+328 containers from the windowed run, 53 previously refused shaders translated. A separate
+1,024-container sample gained another 20 translations. All 974 previously translated outputs
+were unchanged across the two samples. The Metal heap test runs the query against a null slot
+and a texture with both low width bits clear.
+
+The guarded headless reproduction stopped during the world load. Its last sampled frame was
+1,856, when Metal reported 18.31 GB allocated, including 12.41 GB of title buffer views and
+5.50 GB of textures. A larger pool wrap now removes fully covered smaller wraps from the host
+cache. Heap descriptors and commands in flight keep their own references until they finish with
+them. The Metal regression checks that creating a 64 MiB page-table window releases an overlapping
+16 MiB copy wrap once that copy has completed, and that both accesses still read the same data.
+
+In the patched headless replay, the old descriptor refusal fell from 111 occurrences to one.
+At frame 1,792, tracked title buffer wraps fell from 11,801 to 8,233 MiB, while total Metal
+allocation fell from 16,157 to 15,769 MiB. The replay used a warmed shader and Metal library
+cache and a 7,680 MiB swap cutoff, up from 7,168 MiB in the baseline. It reached frame 1,856
+at about 1.1 fps in the last 64-frame window. Metal then reported one command buffer timeout
+and three buffers discarded during recovery. The 175-second timer stopped the run. The log
+does not identify the encoder that caused the timeout. The swap level after the replay left
+too little headroom for another run at that cutoff. An encoder-status trace
+(`VICTORY_TRACE_GPU_FAILS=1`, `VICTORY_TRACE_COMMITS=1`) is needed to attribute it.
+
+## Shader coverage and sparse title views on 29 November
+
+Across the 4,110-shader corpus (1,780 bound in the world run), `victory-shader` now translates
+3,967 shaders with 143 refused (+340 overall, +149 world-bound for 1,702 / 1,780 world shaders,
+zero output regressions vs baseline). Key translator fixes cover:
+
+- Wave32 64-bit pair copies and 3-XOR swaps (`s_mov_b64`, `s_xor_b64` in `structure.rs`) carrying a
+  lane mask in one 32-bit half and scalar data in the other, plus unvisited `EXEC` loop phis.
+- `unneeded_edges()` in `emit/lower.rs` following reversed `v_writelane_b32` spill-restore consumers
+  and bounded acyclic forward-RPO dominance (`dead_relay`) through multi-pred joins.
+- `RetrySpills` / `bad_spills` fallback keyed by `(Value, lane, mask_ok)` and `v_readlane_b32`
+  scalar reads of restored lane masks (`st.restored`).
+
+On macOS (`victory-platform` + `victory-gpu`), buffer views that span unmapped gaps yet lie over
+`PagePool` allocations exposing `PoolInfo.memory_entry = Some(entry)` now wrap a private
+`KERNEL_PAGE`-aligned Mach-VM `SparseMapping` (`mach_vm_allocate` zero-filled gaps overlaid with
+`PagePool::map_entry` spans) instead of falling back to the null view. Metal `newBufferWithBytesNoCopy`
+keeps each `SparseMapping` alive via an Obj-C deallocator block until every GPU command buffer
+referencing it finishes, while `follow_title_pages` and `forget_released` track contiguous-to-sparse
+and remap/unmap transitions; fully unmapped ranges and pools without `memory_entry` continue to use
+null views. Indexed and indirect rectangle-list draws remain deferred in `glue.rs`: `lower/rect.rs`
+extrapolates fourth corners from sequential `vertex_id / 3` and `vertex_id % 3`, which would require
+index-buffer pulling and vertex ABI changes for indexed draws.

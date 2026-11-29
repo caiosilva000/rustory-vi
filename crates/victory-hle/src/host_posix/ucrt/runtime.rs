@@ -277,25 +277,30 @@ pub extern "system" fn _c_exit() {}
 
 pub extern "system" fn exit(code: i32) {
     _cexit();
+    victory_core::run_shutdown();
     std::process::exit(code);
 }
 
 pub extern "system" fn _exit(code: i32) {
+    victory_core::run_shutdown();
     // SAFETY: ends the process.
     unsafe { libc::_exit(code) }
 }
 
 pub extern "system" fn quick_exit(code: i32) {
     run_handlers(&AT_QUICK_EXIT);
+    victory_core::run_shutdown();
     // SAFETY: ends the process.
     unsafe { libc::_exit(code) }
 }
 
 pub extern "system" fn abort() {
+    victory_core::run_shutdown();
     std::process::abort();
 }
 
 pub extern "system" fn terminate() {
+    victory_core::run_shutdown();
     std::process::abort();
 }
 
@@ -335,6 +340,7 @@ pub extern "system" fn _getpid() -> i32 {
 
 pub extern "system" fn _wassert(_msg: usize, _file: usize, _line: u32) {
     tracing::error!("title assertion failed");
+    victory_core::run_shutdown();
     std::process::abort();
 }
 
@@ -367,6 +373,7 @@ pub extern "system" fn raise(sig: i32) -> i32 {
     match handler {
         SIG_IGN => 0,
         SIG_DFL => {
+            victory_core::run_shutdown();
             if sig == SIGABRT || sig == 6 {
                 std::process::abort();
             }

@@ -45,6 +45,8 @@ pub struct TextureInfo {
     /// Array length, or depth for 3D.
     pub depth_or_layers: u32,
     pub flags: u32,
+    /// The title left the layout unspecified. The layout below is inferred from the flags.
+    pub automatic_layout: bool,
     /// The layout of plane 0 (depth, for depth and stencil).
     pub layout: Layout,
     pub memory: *const u8,
@@ -432,20 +434,55 @@ fn download<B: ResourceBackend>(
     tiled: &mut [u8],
 ) -> Result<(), String> {
     let layout = &info.layout;
+    if !layout.addressable() {
+        return Err("unaddressable texture layout".into());
+    }
+    let Some(desc) = info.host_desc() else {
+        return Err("unsupported host texture format".into());
+    };
+    let skip = info.dropped_levels();
+    if skip >= layout.mips.len() {
+        return Err("no host mip levels left to download".into());
+    }
     let slices = if info.dimension == Dimension::Tex3d {
         1
     } else {
         layout.slices
     };
     let n = layout.desc.element_bytes as usize;
-    for mip in 0..layout.mips.len() as u32 {
+    for mip in skip as u32..layout.mips.len() as u32 {
+        let host_mip = mip as usize - skip;
+        let w = (desc.width >> host_mip).max(1);
+        let h = (desc.height >> host_mip).max(1);
+        let d = if desc.dim == TexDim::D3 {
+            (desc.depth_or_layers >> host_mip).max(1)
+        } else {
+            1
+        };
         let m = &layout.mips[mip as usize];
         let row = m.width as usize * n;
         let slice_pitch = row * m.height as usize;
         let depth = layout.subresource_depth(mip).max(1) as usize;
+        let min_row = desc.format.row_bytes(w);
+        let min_rows = h.div_ceil(desc.format.block().0);
+        let need_len = (d - 1) * slice_pitch + (min_rows - 1) * row + min_row;
         let mut linear = vec![0u8; slice_pitch * depth];
+        // Guard before calling `read_texture` so a format/pitch mismatch cannot leave `linear`
+        // zeroed and overwrite GPU-written memory with zeros.
+        if m.width == 0
+            || m.height == 0
+            || depth == 0
+            || row < min_row
+            || (d > 1 && slice_pitch < min_rows * row)
+            || linear.len() < need_len
+        {
+            return Err(format!(
+                "readback transfer mismatch at mip {mip}: row={row} min_row={min_row} slice_pitch={slice_pitch} len={}",
+                linear.len()
+            ));
+        }
         for slice in 0..slices {
-            backend.read_texture(tex, mip as usize, slice as usize, &mut linear, row, slice_pitch);
+            backend.read_texture(tex, host_mip, slice as usize, &mut linear, row, slice_pitch);
             from_host(info.format, &mut linear);
             layout
                 .tile(tiled, mip, slice, &linear, row, slice_pitch)
@@ -1041,6 +1078,41 @@ pub fn placed_key(address: u64, description: &[u32; 14]) -> usize {
     (u64::from_le_bytes(b.as_bytes()[..8].try_into().expect("8 bytes")) | 1 << 63) as usize
 }
 
+#[cfg(target_os = "macos")]
+fn is_writable_range(at: usize, len: usize) -> bool {
+    use victory_platform::mem::{Protect, next_region};
+
+    if len == 0 {
+        return true;
+    }
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
+    let mut cur = at;
+    while cur < end {
+        let Some(region) = next_region(cur) else {
+            return false;
+        };
+        if region.base > cur {
+            return false;
+        }
+        if region.protect.0 & Protect::READ_WRITE.0 != Protect::READ_WRITE.0 {
+            return false;
+        }
+        let stop = region.base.saturating_add(region.len);
+        if stop <= cur {
+            return false;
+        }
+        cur = stop.min(end);
+    }
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_writable_range(_at: usize, _len: usize) -> bool {
+    true
+}
+
 impl<B: PresentBackend> Title<B> {
     /// Turns copying GPU-written textures back into title memory on or off.
     pub fn set_texture_back(&mut self, on: bool) {
@@ -1070,6 +1142,9 @@ impl<B: PresentBackend> Title<B> {
         let pools = self.host.memory();
         // Not a texture (a buffer view), or released since: nothing to copy.
         let Some(t) = self.textures.get_mut(&key) else { return };
+        if t.partial {
+            return;
+        }
         let info = &t.info;
         // Render and depth targets are left out: nothing says the title reads one.
         if info.flags & UNORDERED_ACCESS == 0 || info.render_target() {
@@ -1083,7 +1158,9 @@ impl<B: PresentBackend> Title<B> {
             return;
         }
         let mut tiled = vec![0u8; info.size];
-        let _ = read_into(Some(&pools), info.memory as usize, &mut tiled, t.partial);
+        if read_into(Some(&pools), info.memory as usize, &mut tiled, t.partial) {
+            return;
+        }
         // The title wrote the memory since the host texture was filled from it: its bytes stay,
         // and the next submission uploads them.
         if t.last != Some(blake3::hash(&tiled)) {
@@ -1099,10 +1176,19 @@ impl<B: PresentBackend> Title<B> {
         if t.last == Some(hash) {
             return;
         }
-        // Through the pool's own mapping; `None` when the title unmapped the memory meanwhile.
-        let Ok((_buffer, at)) = self.host.resolve(info.memory as u64, info.size as u64) else { return };
-        // SAFETY: `resolve` gives `size` mapped, writable bytes of the pool; the buffer is kept.
-        unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), at.cast_mut(), tiled.len()) };
+        match pools.write_mapped(info.memory as usize, &tiled) {
+            Some(true) => {}
+            Some(false) => return,
+            None => {
+                // Non-pool allocations (`own_buffer`): write only if all VM pages are writable.
+                let Ok((_buffer, at)) = self.host.resolve(info.memory as u64, info.size as u64) else { return };
+                if !is_writable_range(at as usize, tiled.len()) {
+                    return;
+                }
+                // SAFETY: `resolve` and `is_writable_range` proved `[at, at + len)` is mapped RW.
+                unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), at.cast_mut(), tiled.len()) };
+            }
+        }
         // What the host texture holds, so the scanner's sighting of this write uploads nothing.
         t.last = Some(hash);
         if self.back.logged.insert(key) {
@@ -1115,6 +1201,7 @@ impl<B: PresentBackend> Title<B> {
     /// when work next goes to the GPU.
     pub fn texture_created(&mut self, key: usize, info: TextureInfo) {
         self.pending.insert(key, info);
+        self.host.set_pending(key, true);
     }
 
     /// Makes the host texture of title texture `key` if it has none yet and registers it for
@@ -1126,6 +1213,7 @@ impl<B: PresentBackend> Title<B> {
         let Some(info) = self.pending.remove(&key) else {
             return false;
         };
+        self.host.set_pending(key, false);
         let Some(desc) = info.host_desc() else {
             // Loud once per format: views of it get no texture and their draws sample nothing.
             static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
@@ -1507,6 +1595,7 @@ impl<B: PresentBackend> Title<B> {
         self.covered.remove(&key);
         if let Some(t) = self.textures.remove(&key) {
             self.budget.live -= t.info.size as u64;
+            self.budget.min_deferred_room = 0;
             let at = t.info.memory as usize;
             if let Some(keys) = self.at_memory.get_mut(&at) {
                 keys.retain(|&k| k != key);
@@ -1542,6 +1631,8 @@ impl<B: PresentBackend> Title<B> {
             self.host.release_resource(placed);
         }
         self.pending.remove(&key);
+        // One put off and released before any draw named it: nothing is waiting for it.
+        self.host.forget_deferred(key);
         self.unloaded.remove(&key);
         self.hot_keys.retain(|&k| k != key);
         self.blank_keys.retain(|&k| k != key);
@@ -1624,26 +1715,35 @@ impl<B: PresentBackend> Title<B> {
         }
     }
 
-    /// A placed R9G9B9E5 texture `key` laid out exactly as a live R32_UINT resource object at the
-    /// same memory (the title reads as floats what compute wrote as integers): `key` names the
-    /// object's host texture, which its views cast, instead of a copy only title memory fills.
-    /// `false` (nothing done) for any other placed texture.
+    /// A placed R9G9B9E5 view of an R32_UINT object at the same address names the object's host
+    /// texture when their layouts agree. For a read-only view with automatic layout, use the
+    /// unique writable object's layout when only the inferred swizzle differs. The reflection
+    /// history's writer has render-target flags, which choose a different swizzle than its SRV.
     pub fn alias_placed(&mut self, address: u64, key: usize, info: &TextureInfo) -> bool {
-        let over = |o: &TextureInfo| {
-            o.format == 42 && o.memory == info.memory && o.size == info.size && o.layout == info.layout
-        };
-        // Object keys are addresses; placed keys have the top bit set ([`placed_key`]).
-        let object = |k: usize| k >> 63 == 0;
         if info.format != 67 {
             return false;
         }
-        let Some(obj) = self
-            .textures
-            .iter()
-            .map(|(&k, t)| (k, &t.info))
-            .chain(self.pending.iter().map(|(&k, i)| (k, i)))
-            .find(|&(k, i)| object(k) && over(i))
-            .map(|(k, _)| k)
+        let candidates = || {
+            self.textures.iter().map(|(&k, t)| (k, &t.info))
+                .chain(self.pending.iter().map(|(&k, i)| (k, i)))
+                // Object keys are addresses; placed keys have the top bit set.
+                .filter(|&(k, i)| k >> 63 == 0 && i.format == 42 && i.memory == info.memory)
+        };
+        let writable = RENDER_TARGET | DEPTH_STENCIL | UNORDERED_ACCESS;
+        let Some((obj, _)) = candidates()
+            .find(|&(_, i)| i.size == info.size && i.layout == info.layout)
+            .or_else(|| {
+                if !info.automatic_layout || info.flags & writable != 0 {
+                    return None;
+                }
+                let mut matching = candidates().filter(|&(_, i)| {
+                    let mut shape = info.layout.desc;
+                    shape.swizzle = i.layout.desc.swizzle;
+                    i.flags & (RENDER_TARGET | UNORDERED_ACCESS) != 0 && i.layout.desc == shape
+                });
+                let first = matching.next()?;
+                matching.next().is_none().then_some(first)
+            })
         else {
             return false;
         };
@@ -2124,6 +2224,12 @@ pub struct Budget {
     /// of those submissions name each: never given up until the submission is handed to its queue
     /// ([`Title::keep_named`], [`Title::let_named_go`]).
     named: HashMap<usize, u32>,
+    /// `VICTORY_LAZY_TEXTURES`: a sampled texture is not made when a view first names it but when
+    /// a submission's tables do ([`Title::name_for_view`]).
+    pub lazy: bool,
+    /// Minimum bytes of headroom needed before retrying bulk `deferred_keys` realization under
+    /// `limit` (reset whenever a texture is deferred or freed).
+    min_deferred_room: u64,
 }
 
 impl Budget {
@@ -2135,6 +2241,11 @@ impl Budget {
 
 /// Submissions between checks while over budget with too little to give up.
 pub(super) const RECHECK: u64 = 64;
+
+/// `VICTORY_LAZY_TEXTURES`: on for `1`, `on` and `true`, off for anything else or when unset.
+pub fn lazy_textures(var: Option<&str>) -> bool {
+    var.is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+}
 
 /// The budget when Metal's working set leaves the title's memory too little (Series X on 16 GB).
 /// Guess: about what a world frame samples; a smaller one would give up and remake textures each
@@ -2195,6 +2306,43 @@ impl<B: PresentBackend> Title<B> {
     /// Sets the texture budget in bytes (0: none).
     pub fn set_texture_budget(&mut self, bytes: u64) {
         self.budget.limit = bytes;
+        self.budget.min_deferred_room = 0;
+    }
+
+    /// Turns on putting sampled textures off until a draw names them (`VICTORY_LAZY_TEXTURES`).
+    pub fn set_lazy_textures(&mut self, on: bool) {
+        self.budget.lazy = on;
+    }
+
+    /// The title wrote a view of texture `key` that shaders sample. The texture is made now, or,
+    /// with `VICTORY_LAZY_TEXTURES`, put off: nothing is made for it until a submission whose
+    /// draws bind a table that names it, or one whose shader indexes the heap by itself
+    /// ([`Self::keep_named`]), and the entries that name it show nothing until then. A whole
+    /// world's heaps name some 20,000 textures (7 GB of host copies by frame 1,280 on the 24 GB
+    /// Mac of 27 November, 3.7 GB of them in the last ten seconds, and the swap guard stopped the
+    /// run) where a frame samples a few hundred.
+    pub fn name_for_view(&mut self, key: usize) -> bool {
+        if self.budget.lazy && self.deferrable(key) {
+            self.host.defer_texture(key);
+            self.budget.min_deferred_room = 0;
+            return true;
+        }
+        self.realize(key)
+    }
+
+    /// Whether texture `key` may wait for a draw that names it: made by the title and not made
+    /// yet, one the host can represent, and only ever sampled (not a render target, depth, or
+    /// one written through unordered access, which the GPU fills).
+    fn deferrable(&self, key: usize) -> bool {
+        if self.textures.contains_key(&key) || self.copies_of.contains_key(&key) || self.host.knows(key) {
+            return false;
+        }
+        let Some(info) = self.pending.get(&key) else {
+            return false;
+        };
+        !info.render_target()
+            && info.flags & UNORDERED_ACCESS == 0
+            && info.host_desc().is_some_and(|desc| !desc.format.is_depth())
     }
 
     /// Whether `t` (title texture `key`) may be given up: a sampled texture filled only from title
@@ -2246,7 +2394,7 @@ impl<B: PresentBackend> Title<B> {
     /// trace due. Checked before the lists' snapshots are taken for it.
     pub(super) fn names_wanted(&self) -> bool {
         let over = self.budget.limit > 0 && self.budget.live > self.budget.limit;
-        over || self.host.any_evicted() || self.budget.trace_due()
+        over || self.host.any_evicted() || self.host.any_wanted() || self.budget.trace_due()
     }
 
     pub(super) fn keep_named<'a>(&mut self, lists: impl Iterator<Item = &'a NativeList<B>>) -> HashSet<usize>
@@ -2261,16 +2409,92 @@ impl<B: PresentBackend> Title<B> {
         let held: Vec<Rc<NativeList<B>>> = self.held.segments().cloned().collect();
         let mut all: Vec<&NativeList<B>> = lists.collect();
         all.extend(held.iter().map(|l| &**l));
-        let named = self.host.resources_named(all.into_iter());
+        // Direct texture access can read views its tables do not name. Buffer-only heap access
+        // leaves the textures deferred.
+        let indexing = if self.budget.lazy && self.host.deferred_count() > 0 {
+            self.host.heap_indexing_shader(all.iter().copied())
+        } else {
+            None
+        };
+        let mut named = self.host.resources_named(all.into_iter());
         for &key in &named {
-            if self.host.is_evicted(key) {
+            if self.host.is_evicted(key) || self.pending.contains_key(&key) {
                 self.realize(key);
             }
+        }
+        if let Some(shader) = indexing {
+            self.realize_deferred_for_heap(&shader, &mut named);
         }
         for &key in &named {
             *self.budget.named.entry(key).or_default() += 1;
         }
         named
+    }
+
+    /// Realizes deferred textures for a `heap_textures` shader that can index them directly.
+    /// When `budget.limit > 0`, realizes smallest first up to the budget so bulk realization
+    /// cannot blow past low-memory limits, and caches `min_deferred_room` so later frames skip
+    /// scanning thousands of remaining deferred keys until memory opens or a new texture defers.
+    fn realize_deferred_for_heap(&mut self, shader: &str, named: &mut HashSet<usize>) {
+        let room = self.budget.limit.saturating_sub(self.budget.live);
+        if self.budget.limit > 0 && room < self.budget.min_deferred_room {
+            return;
+        }
+        let mut every = self.host.deferred_keys();
+        let total = every.len();
+        let mut realized = 0usize;
+        let mut kept_deferred = 0usize;
+        if self.budget.limit > 0 {
+            every.sort_by_key(|k| (self.pending.get(k).map_or(usize::MAX, |i| i.size), *k));
+            let mut min_skipped = u64::MAX;
+            for key in every {
+                if named.contains(&key) {
+                    continue;
+                }
+                let Some(info) = self.pending.get(&key) else { continue };
+                let size = info.size as u64;
+                let fits = self.budget.live.saturating_add(size) <= self.budget.limit
+                    || self.identical_copy(info).is_some();
+                if fits && self.realize(key) {
+                    named.insert(key);
+                    realized += 1;
+                } else {
+                    kept_deferred += 1;
+                    min_skipped = min_skipped.min(size);
+                }
+            }
+            self.budget.min_deferred_room = if kept_deferred > 0 { min_skipped } else { 0 };
+        } else {
+            for key in every {
+                if self.host.is_evicted(key) || self.pending.contains_key(&key) {
+                    self.realize(key);
+                }
+                named.insert(key);
+            }
+            realized = total;
+        }
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+            tracing::info!(
+                deferred = total,
+                realized,
+                kept_deferred,
+                budget_mb = self.budget.limit >> 20,
+                live_mb = self.budget.live >> 20,
+                shader,
+                "lazy textures: a shader that indexes the resource heap by itself makes every texture put off"
+            );
+        }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn pending_size_for_test(&self, key: usize) -> usize {
+        self.pending.get(&key).map_or(0, |i| i.size)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn budget_live_for_test(&self) -> u64 {
+        self.budget.live
     }
 
     /// The submission that [`Self::keep_named`] returned `named` for is with its queue: what only
@@ -2494,6 +2718,7 @@ mod tests {
                     height,
                     depth_or_layers: depth,
                     flags: UNORDERED_ACCESS,
+                    automatic_layout: false,
                     size: want.len(),
                     layout,
                     memory: std::ptr::null(),
@@ -2867,6 +3092,7 @@ mod tests {
                 height: 4,
                 depth_or_layers: 1,
                 flags: 0,
+                automatic_layout: false,
                 layout: layout.clone(),
                 memory: mem.as_ptr(),
                 size: mem.len(),
@@ -3020,6 +3246,7 @@ mod tests {
                             height: 128,
                             depth_or_layers: 1,
                             flags: 0,
+                            automatic_layout: false,
                             layout: layout.clone(),
                             memory: ptr,
                             size: SIZE,
@@ -3109,5 +3336,23 @@ mod drop_top_mip_tests {
         assert_eq!(host_mip_range(3, 2, 1, 10), (2, 2));
         // A count past the end is clamped to the host's levels.
         assert_eq!(host_mip_range(5, 99, 1, 10), (4, 6));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn writable_range_rejects_read_only_vm_pages() {
+        use victory_platform::mem::{Protect, alloc, page_size, protect, release};
+
+        let page = page_size();
+        // SAFETY: `alloc` returns a fresh `2 * page` READ_WRITE allocation freed via `release`.
+        let ptr = unsafe { alloc(None, 2 * page, Protect::READ_WRITE).unwrap() };
+        assert!(super::is_writable_range(ptr as usize, 2 * page));
+        // Protect the second page read-only; the range as a whole is no longer writable.
+        // SAFETY: `ptr.add(page)..+page` lies inside the allocated range.
+        unsafe { protect(ptr.add(page), page, Protect::READ).unwrap() };
+        assert!(!super::is_writable_range(ptr as usize, 2 * page));
+        assert!(super::is_writable_range(ptr as usize, page));
+        // SAFETY: `ptr` was allocated with `2 * page`.
+        unsafe { let _ = release(ptr, 2 * page); }
     }
 }

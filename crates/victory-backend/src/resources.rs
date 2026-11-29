@@ -255,6 +255,11 @@ pub trait ResourceBackend: ComputeBackend {
         BackendCapabilities::default()
     }
 
+    /// Whether the backend orders accesses that may alias through separate title-memory buffers.
+    fn bounded_title_buffers(&self) -> bool {
+        false
+    }
+
     /// Bytes this texture actually allocates on the device (Metal:
     /// `allocatedSize`). `0` when the backend cannot say; the host then
     /// reports title bytes only.

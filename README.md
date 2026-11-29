@@ -1,7 +1,7 @@
-<h1 align="center">Native VIctory for macOS</h1>
+<h1 align="center">Rustory VI</h1>
 
 <p align="center">
-A <b>native</b> macOS port of <a href="https://github.com/Marvisak/VIctory">VIctory</a>, the Xbox Series emulator for GTA VI.<br>
+A local build of <a href="https://github.com/LakshanSivakumar/Native-Victory-macOS">Native VIctory for macOS</a>, a Rust Xbox Series runtime with a direct Metal backend.<br>
 No Wine, no CrossOver, no Game Porting Toolkit: the game's code runs in our own process, and its GPU work goes straight to Metal.
 </p>
 
@@ -80,14 +80,10 @@ You need:
 - Apple's free [Metal Shader Converter](https://developer.apple.com/metal/shader-converter/) 3.0 or newer (download and run the installer; older ones are refused, #295);
 - your own copy of the Xbox Series game files.
 
-**1. Get the code and build it.**
+**1. Build Rustory VI from this checkout.**
 
 ```bash
-git clone https://github.com/LakshanSivakumar/Native-Victory-macOS.git
-```
-
-```bash
-cd Native-Victory-macOS && tools/macos/native-setup.sh
+tools/macos/native-setup.sh
 ```
 
 The setup script checks Rosetta, the Xcode command line tools, rustup and the Metal Shader Converter. It tells you exactly what to install if anything is missing, then builds `victory`.
@@ -114,6 +110,8 @@ Point it at the folder that holds `game_scarlett_master.exe`. A window opens; af
 **Controllers.** An Xbox pad, a PS4 DualShock 4 or a PS5 DualSense connected to the Mac (USB, or Bluetooth through System Settings → Bluetooth; on a DualShock 4 hold Share and PS until the light bar flashes to pair) drives the gamepad while the window is in front. The keyboard still works alongside it. On a PlayStation pad Cross, Circle, Square and Triangle are A, B, X and Y, Options is Menu, and Share or a touchpad click is View. With several controllers connected, the one you used last wins. The run log names the controller it picked (`controller: drives the pad`); if it says none, check that macOS sees the controller in System Settings → Game Controllers.
 
 Add `--headless` to run without a window, or `--seconds 60` to stop after a minute.
+Metal maps only the needed buffer ranges when it can determine their bounds. `--low-memory`
+also defers sampled texture uploads until needed. Both use the selected console profile.
 
 **3. Tell us what happened.** Open a [Tester report](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/new?template=tester-report.yml) and attach the log. `tools/macos/tester-report.sh` does the work for you: it writes a copy of the newest log with your home folder, user name and Mac's name replaced, gzips it into `~/victory-reports/`, and prints the report text with your Mac, commit and a run summary filled in. Only those exact names are replaced: other paths, such as an external disk named after you (`/Volumes/Alex SSD`), are not changed, so read the file before you attach it. It never uploads anything; you paste the text and attach the `.gz` file yourself. Reports from different Macs (M1 to M5, 8 GB to 128 GB) are very useful.
 
@@ -147,4 +145,4 @@ Not affiliated with or endorsed by Rockstar Games, Take-Two Interactive, Microso
 
 ## Credits
 
-Native VIctory for macOS builds on [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors, and on [VIctory for macOS](https://github.com/pragyaangaur/VIctory-macOS) by Pragyaan Gaur and its contributors. Their full history is kept in this repository. Licensed under the [GPL-3.0](LICENSE).
+Rustory VI builds on [Native VIctory for macOS](https://github.com/LakshanSivakumar/Native-Victory-macOS) by Lakshan Sivakumar and its contributors, [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors, and [VIctory for macOS](https://github.com/pragyaangaur/VIctory-macOS) by Pragyaan Gaur and its contributors. Their full history is kept in this repository. Licensed under the [GPL-3.0](LICENSE).

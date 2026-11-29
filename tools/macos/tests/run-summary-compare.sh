@@ -133,7 +133,7 @@ lines 15, log span 12.0s, last frame 384
   no audio lines
 
 -- how it ended
-  no unhandled exception or watchdog line (killed by --seconds or clean exit)
+  stopped by --seconds
   last frame reached: 384
 
 OUT

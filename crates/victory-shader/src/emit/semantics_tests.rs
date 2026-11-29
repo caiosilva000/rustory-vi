@@ -318,6 +318,7 @@ fn lower_program(words: &[u32]) -> Result<HostShader, String> {
         view_addresses: lowered.view_addresses,
         heap: lowered.heap,
         heap_writes: lowered.heap_writes,
+        heap_textures: lowered.heap_textures,
         view_marks: lowered.view_marks,
     })
 }
@@ -3301,6 +3302,40 @@ fn lds_bytes_and_halves_match_the_hardware() {
         }),
         probe(writes, inputs, INT, move |i| {
             vec![i[3] & 0xFF | byte(i[0], 0) << 8 | (i[1] & 0xFFFF) << 16]
+        }),
+    ]));
+}
+
+/// `v_cvt_pk_u16_u32` and `v_cvt_pk_i16_i32`: two 32-bit integers packed into
+/// two 16-bit halves with unsigned (`0..=65535`) or signed (`-32768..=32767`)
+/// saturation.
+#[test]
+fn integer_packing_matches_the_hardware() {
+    let vals = [
+        0u32,
+        1,
+        32767,
+        32768,
+        40000,
+        65535,
+        65536,
+        0x7FFF_FFFF,
+        (-1i32) as u32,
+        (-32768i32) as u32,
+        (-32769i32) as u32,
+        (-40000i32) as u32,
+        0x8000_0000,
+    ];
+    let inputs = pairs(&vals, &vals);
+    assert_clean(check(&[
+        probe(vop3(0x36a, 5, [v(1), v(2), 0], NONE), inputs.clone(), INT, |i| {
+            let lo = i[0].min(u32::from(u16::MAX));
+            let hi = i[1].min(u32::from(u16::MAX));
+            vec![lo | (hi << 16)]
+        }),
+        probe(vop3(0x36b, 5, [v(1), v(2), 0], NONE), inputs, INT, |i| {
+            let half = |x: u32| (x as i32).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as u32 & 0xFFFF;
+            vec![half(i[0]) | (half(i[1]) << 16)]
         }),
     ]));
 }

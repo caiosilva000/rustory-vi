@@ -380,6 +380,9 @@ pub struct HostShader {
     /// Whether some of those are unordered access views: it may write
     /// through any of the heap's.
     pub heap_writes: bool,
+    /// Whether those heap-direct views include a texture view. Buffer-only work does not
+    /// need the native host to allocate deferred textures.
+    pub heap_textures: bool,
     /// Whether it marks the pages it writes through buffer views: the host
     /// binds the view-mark table `t`[`VIEW_MARKS`] and the bitmap
     /// `u`[`VIEW_WRITES`] in [`MEMORY_SPACE`] (module notes, "Write
@@ -737,6 +740,7 @@ fn emit_fast(
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
+        heap_textures: l.heap_textures,
         view_marks: l.view_marks,
         splits: l.splits,
         table_entries: l.table_entries,
@@ -1450,6 +1454,7 @@ mod tests {
             view_addresses: false,
             heap: false,
             heap_writes: false,
+            heap_textures: false,
             view_marks: false,
         };
         let file = |var: &str, stage| {
@@ -1469,6 +1474,7 @@ mod tests {
                 view_addresses: false,
                 heap: false,
                 heap_writes: false,
+                heap_textures: false,
                 view_marks: false,
             })
         };

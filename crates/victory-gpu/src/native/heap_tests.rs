@@ -1529,14 +1529,22 @@ const CS_VIEW_ADDRESS: &[u32] = &[
     0xDC30_8000, 0x0110_0000, // global_load_dword v1, v0, s[16:17]
     0xBF8C_3F70, // s_waitcnt vmcnt(0)
     0xE070_0000, 0x8003_0100, // buffer_store_dword v1, off, s[12:15], 0
+    0xF408_0505, 0xFA00_0040, // s_load_dwordx4 s[20:23], s[10:11], 0x40 (image)
+    0xBF8C_C07F,
+    0x9398_FF15, 0x0002_001E, // s_bfe_u32 s24, s21, low two width bits
+    0x9399_FF17, 0x0004_000C, // s_bfe_u32 s25, s23, base mip
+    0xBF00_8015, // s_cmp_eq_i32 s21, 0
+    0x851A_8081, // s_cselect_b32 s26, 1, 0 (null view)
+    0x7E02_0218, 0xE070_0004, 0x8003_0100, // store s24 at byte 4
+    0x7E02_0219, 0xE070_0008, 0x8003_0100, // store s25 at byte 8
+    0x7E02_021A, 0xE070_000C, 0x8003_0100, // store s26 at byte 12
     0xBF81_0000, // s_endpgm
 ];
 
-/// The heap's view addresses (`t1` of the memory space) give a program the title address of a
-/// buffer view in the heap (#306). The native host bound no such table and refused the program
-/// ("needs view addresses or write marks"), as it did 7 compute programs of the world.
+/// The heap's view addresses give a program a buffer address and the image fields used by a
+/// four-dword size query, even while the image has no host texture.
 #[test]
-fn a_compute_shader_reads_title_memory_at_a_heap_views_address() {
+fn a_compute_shader_reads_buffer_addresses_and_partial_image_descriptors() {
     // A raw UAV and a raw SRV (kinds 3 and 0) in a table (root type 3) at user data 4.
     let record = |kind: u8, offset: u8, register: u8| {
         let mut r = [0u8; 32];
@@ -1553,9 +1561,9 @@ fn a_compute_shader_reads_title_memory_at_a_heap_views_address() {
     let f = super::addr_tests::Fixture::new(&t);
     // The word the program finds by the view's address: pool offset 0x2_1000 (`VA_A + 0x1000`).
     f.put(0x2_1000, &[0x1234_5678u32]);
-    let records = vec![0u32; 8 * 2];
+    let records = vec![0u32; 8 * 3];
     let start = records.as_ptr() as u64;
-    let heap = t.host.heap(HeapKind::Resource, start, 2).unwrap();
+    let heap = t.host.heap(HeapKind::Resource, start, 3).unwrap();
     let mut resource = [0u32; 14];
     resource[0] = 1;
     let view_at = |address: u64| {
@@ -1580,7 +1588,19 @@ fn a_compute_shader_reads_title_memory_at_a_heap_views_address() {
     l.set_compute_root_table(0, &heap, 0);
     l.dispatch(1, 1, 1).unwrap();
     super::run(&t.host, &[&l]);
-    assert_eq!(f.get(0x2_0000, 2), [0x1234_5678, super::addr_tests::CANARY]);
+    assert_eq!(f.get(0x2_0000, 5), [0x1234_5678, 0, 0, 1, super::addr_tests::CANARY]);
+
+    // Width minus one has two zero low bits, so a raw read of word 1 would
+    // mistake this valid image for the null descriptor.
+    let mut image = [0u32; 14];
+    (image[0], image[4], image[6], image[7], image[8], image[9]) =
+        (3, 65, 8, (4 << 16) | 1, 28, 1);
+    let mut image_view = view_at(super::addr_tests::VA_A + 0x1000);
+    (image_view[0], image_view[1], image_view[4], image_view[5]) = (28, 4, 2, 1);
+    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &image, &image_view, start + 64);
+    assert!(!t.host.mirror(start + 64).unwrap());
+    super::run(&t.host, &[&l]);
+    assert_eq!(f.get(0x2_0000, 5), [0x1234_5678, 0, 2, 0, super::addr_tests::CANARY]);
     drop(records);
 }
 

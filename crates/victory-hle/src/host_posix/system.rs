@@ -44,23 +44,23 @@ const DAYS_1601_TO_1970: i64 = 134_774;
 
 unsafe extern "C" {
     fn arc4random_buf(buf: *mut c_void, len: usize);
-    fn localtime_r(time: *const i64, out: *mut Tm) -> *mut Tm;
+    pub(super) fn localtime_r(time: *const i64, out: *mut Tm) -> *mut Tm;
 }
 
 /// libc's `struct tm` on macOS.
 #[repr(C)]
-struct Tm {
-    sec: i32,
-    min: i32,
-    hour: i32,
-    mday: i32,
-    mon: i32,
-    year: i32,
-    wday: i32,
-    yday: i32,
-    isdst: i32,
-    gmtoff: i64,
-    zone: *const u8,
+pub(super) struct Tm {
+    pub(super) sec: i32,
+    pub(super) min: i32,
+    pub(super) hour: i32,
+    pub(super) mday: i32,
+    pub(super) mon: i32,
+    pub(super) year: i32,
+    pub(super) wday: i32,
+    pub(super) yday: i32,
+    pub(super) isdst: i32,
+    pub(super) gmtoff: i64,
+    pub(super) zone: *const u8,
 }
 
 // SAFETY (every function below): the title passes the pointers its Windows

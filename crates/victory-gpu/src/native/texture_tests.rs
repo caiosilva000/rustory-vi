@@ -960,6 +960,69 @@ fn a_texture_compute_writes_is_copied_back_into_title_memory() {
     }
 }
 
+/// A GPU-written UAV texture spanning multiple pools (refused by `PoolTable::resolve`) is still
+/// copied back across all mapped pool pages via `PoolTable::write_mapped` (#46).
+#[test]
+fn a_texture_compute_writes_across_multiple_pools_is_copied_back() {
+    if super::host().is_none() {
+        return;
+    }
+    let dxil = include_bytes!("../../../victory-metal/tests/fixtures/tex_fill.dxil");
+    const W: u32 = 128;
+    const H: u32 = 256;
+    let step = (64 << 10).max(page_size());
+    let mem = Alias::new(2 * step).unwrap();
+    let mut t = Title::new(victory_metal::metal::Metal::new().unwrap(), Default::default());
+    let pa = PoolInfo { id: 9132, base: mem.primary as usize, len: step, memory_entry: None };
+    let pb = PoolInfo { id: 9133, base: mem.primary as usize + step, len: step, memory_entry: None };
+    t.host.memory().pool_created(&pa);
+    t.host.memory().pool_created(&pb);
+    t.host.memory().mapped(mem.alias as usize, step, &pa, 0);
+    t.host.memory().mapped(mem.alias as usize + step, step, &pb, 0);
+    t.set_texture_back(true);
+
+    let res = crate::resource::test_texture_at(mem.alias as u64, (u64::from(W), H), 1, 28, Swizzle::LINEAR.0, 4);
+    let info = crate::resource::texture_info(res).unwrap();
+    assert!(info.size > step, "texture must cross both pool mappings");
+    assert!(t.host.resolve(mem.alias as u64, info.size as u64).is_err(), "single-run resolve must reject multi-pool span");
+
+    let key = res as usize;
+    // SAFETY: `mem.alias` covers `2 * step` readable and writable bytes.
+    unsafe { std::ptr::write_bytes(mem.alias, 0, info.size) };
+    let slots = vec![0u32; 8 * 8];
+    let handle = slots.as_ptr() as u64;
+    let uav = [28u32, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+    crate::descriptor::create_uav(std::ptr::null(), res, std::ptr::null(), &uav, handle);
+    t.texture_created(key, info.clone());
+    assert!(t.realize(key));
+    let heap = t.host.heap(HeapKind::Resource, handle, 8).unwrap();
+    let pso = t.host.compute_pipeline(dxil, [8, 8, 1]).unwrap();
+    let mut l = NativeList::default();
+    l.set_heaps(Some(&heap), None);
+    l.set_compute_pipeline(&pso);
+    l.set_compute_root_table(0, &heap, 0);
+    l.dispatch(W / 8, H / 8, 1).unwrap();
+    t.ensure_queue(1).unwrap();
+    t.submit(1, vec![(l, vec![])]);
+    t.signal_queue(1, 21, 0, 1);
+    let start = std::time::Instant::now();
+    while !t.try_wait(21, 0, 1) {
+        assert!(start.elapsed().as_secs() < 10, "the dispatch did not complete");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let mut out = vec![0u8; info.size];
+    assert!(crate::native::safe_read(mem.alias.cast_const(), &mut out));
+    let linear: Vec<u8> = (0..H)
+        .flat_map(|y| (0..W).flat_map(move |x| [x as u8, y as u8, 64, 255]))
+        .collect();
+    let mut want = vec![0u8; info.size];
+    info.layout.tile(&mut want, 0, 0, &linear, W as usize * 4, linear.len()).unwrap();
+    assert!(out == want, "multi-pool texture was not copied back cleanly");
+    t.host.drop_heap(handle);
+    t.host.forget_resource(key);
+    t.texture_released(key);
+}
+
 /// Depth and depth-stencil textures are GPU targets whose CPU tile layout (e.g. a 4-byte or
 /// 2-byte depth plane) does not match Metal's combined texel layout, so they must not be watched
 /// or uploaded from CPU memory even when placed/typeless (not marked as a render target).
@@ -1690,6 +1753,56 @@ fn a_placed_rgb9e5_view_over_an_r32_uint_object_shares_its_texture() {
     with_title(|t| assert!(!t.host.knows(key), "released with the object"));
 }
 
+#[test]
+fn an_automatic_reflection_view_uses_the_written_texture_layout() {
+    let Some(pool) = pool(9220, 8) else { return };
+    let address = pool.va(0);
+    let object = crate::resource::test_texture_at(address, (32, 32), 1, 42, Swizzle::SW_64KB_R_X.0, 5);
+    let written = crate::resource::texture_info(object).unwrap();
+    let heap = crate::descriptor::test_heap(false, 1);
+    let start = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
+    with_title(|t| t.host.heap(HeapKind::Resource, start, 1).unwrap());
+    let place = |layout| {
+        let mut words = crate::resource::texture_desc(object).unwrap();
+        (words[8], words[11], words[12]) = (67, layout, 0);
+        let info = crate::resource::placed_info(address, &words).unwrap();
+        assert_ne!(info.layout, written.layout);
+        let mut view = [0u32; 16];
+        (view[0], view[1], view[5]) = (67, 4, 1);
+        (view[10], view[11]) = (address as u32, (address >> 32) as u32);
+        crate::descriptor::create_placed_srv(std::ptr::null(), &words, &view, start);
+        crate::native::textures::placed_key(address, &words)
+    };
+
+    let automatic = place(0);
+    with_title(|t| {
+        let (heap, _) = t.host.heap_at(start).unwrap();
+        assert!(heap.shows_texture(automatic), "the RGB9E5 view is bound");
+        let shared = t.host.texture_at(automatic).unwrap();
+        let source = t.texture_of(object as usize).unwrap();
+        assert!(std::rc::Rc::ptr_eq(&shared, &source));
+
+        let view = t.host.backend.create_texture_view(&shared, &ViewDesc {
+            format: Format::Rgb9e5Float,
+            mips: (0, 1),
+            slices: (0, 1),
+        }).unwrap();
+        let texels = vec![0x5a; 32 * 32 * 4];
+        t.host.backend.upload_texture(&source, 0, 0, &texels, 32 * 4, 0);
+        let mut got = vec![0; texels.len()];
+        t.host.backend.read_texture(&view, 0, 0, &mut got, 32 * 4, 0);
+        assert_eq!(got, texels);
+    });
+
+    let explicit = place(0x100 | Swizzle::SW_4KB_S.0);
+    with_title(|t| {
+        let separate = t.host.texture_at(explicit).unwrap();
+        let source = t.texture_of(object as usize).unwrap();
+        assert!(!std::rc::Rc::ptr_eq(&separate, &source));
+    });
+    glue::resource_released(object);
+}
+
 /// The memory report (`VICTORY_TRACE_TEXTURE_MEMORY`) reads what the host keeps: the textures it
 /// made against the title memory they stand for, what the device allocated for them, their kinds
 /// and what could be shared. Not a test of the numbers the system gives, of those that are ours.
@@ -2287,6 +2400,200 @@ fn an_entry_copied_with_plain_stores_gets_an_evicted_texture_back() {
     assert!(heap.shows_texture(gone));
 }
 
+/// A sampled texture of title memory filled with `byte`, as the title leaves one when it has
+/// written its first view: made, or put off when `t` is lazy (`VICTORY_LAZY_TEXTURES`).
+fn lazy_texture(t: &mut Title<victory_metal::metal::Metal>, pool: &Pool, at: usize, flags: u32, byte: u8) -> usize {
+    let res = crate::resource::test_texture_at(pool.va(at), (16, 16), 1, 28, Swizzle::LINEAR.0, flags);
+    let info = crate::resource::texture_info(res).unwrap();
+    pool.write(at, &vec![byte; info.size]);
+    let key = res as usize;
+    t.texture_created(key, info);
+    assert!(t.name_for_view(key));
+    key
+}
+
+/// With `VICTORY_LAZY_TEXTURES` a texture is not made at its first view: the draw whose table
+/// names it makes it, in that submission, filled from title memory, and the others stay put off.
+#[test]
+fn a_texture_put_off_at_its_first_view_is_made_for_the_draw_whose_table_names_it() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    t.set_lazy_textures(true);
+    let named = lazy_texture(&mut t, &pool, 0, 0, 0x66);
+    let other = lazy_texture(&mut t, &pool, 0x4000, 0, 0x77);
+    for key in [named, other] {
+        assert!(!t.host.knows(key), "{key:#x} is not made at its first view");
+        assert!(t.host.is_deferred(key));
+    }
+    assert_eq!(t.host.deferred_count(), 2);
+    assert_eq!(draw_sampling(&mut t, &pool, named, 1), [0x66, 0, 0, 0x66]);
+    assert!(t.host.knows(named) && !t.host.is_deferred(named));
+    assert!(!t.host.knows(other) && t.host.is_deferred(other), "no table named it");
+    assert_eq!(t.host.deferred_count(), 1);
+    // Named again by a later draw it is the same texture, not made twice.
+    assert_eq!(draw_sampling(&mut t, &pool, named, 1), [0x66, 0, 0, 0x66]);
+    assert_eq!(t.host.deferred_count(), 1);
+}
+
+/// Without the setting a texture is made at its first view, as ever.
+#[test]
+fn a_texture_is_made_at_its_first_view_unless_lazy() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let key = lazy_texture(&mut t, &pool, 0, 0, 0x11);
+    assert!(t.host.knows(key) && !t.host.is_deferred(key) && t.host.deferred_count() == 0);
+}
+
+/// What the GPU writes or draws into is made at once: a render target, a texture written through
+/// unordered access, and a texture a unordered view names.
+#[test]
+fn a_texture_the_gpu_writes_is_made_at_its_first_view_even_when_lazy() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    t.set_lazy_textures(true);
+    // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ALLOW_UNORDERED_ACCESS.
+    let target = lazy_texture(&mut t, &pool, 0, 1, 0x44);
+    let unordered = lazy_texture(&mut t, &pool, 0x4000, 4, 0x55);
+    for key in [target, unordered] {
+        assert!(t.host.knows(key) && !t.host.is_deferred(key));
+    }
+    assert_eq!(t.host.deferred_count(), 0);
+}
+
+/// A shader that indexes the resource heap by itself reads views its tables do not name: every
+/// texture put off is made for the submission that holds it. One whose shader takes only table
+/// entries makes just what its tables name.
+#[test]
+fn a_shader_that_indexes_the_heap_by_itself_makes_every_texture_put_off() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    t.set_lazy_textures(true);
+    let named = lazy_texture(&mut t, &pool, 0, 0, 0x66);
+    let other = lazy_texture(&mut t, &pool, 0x4000, 0, 0x77);
+    let by_tables = std::rc::Rc::new(crate::native::list::Binding { name: "by-tables".into(), ..Default::default() });
+    let (l, _color, records) = sampling_list_bound(&mut t, &pool, named, Some(by_tables));
+    assert!(t.host.heap_indexing_shader(std::iter::once(&l)).is_none());
+    let names = t.keep_named(std::iter::once(&l));
+    assert!(names.contains(&named) && !names.contains(&other));
+    assert!(t.host.knows(named) && !t.host.knows(other), "only what the table names");
+    t.let_named_go(names);
+    drop((l, records));
+
+    let by_heap = std::rc::Rc::new(crate::native::list::Binding { heap_textures: true, name: "by-heap".into(), ..Default::default() });
+    let (l, _color, records) = sampling_list_bound(&mut t, &pool, named, Some(by_heap));
+    assert_eq!(t.host.heap_indexing_shader(std::iter::once(&l)).as_deref(), Some("by-heap"));
+    let names = t.keep_named(std::iter::once(&l));
+    assert!(names.contains(&other), "made for the shader that finds views itself");
+    assert!(t.host.knows(other) && t.host.deferred_count() == 0);
+    t.let_named_go(names);
+    drop((l, records));
+}
+
+/// Under a nonzero texture budget, a shader that indexes the resource heap directly realizes what
+/// its tables name first and then only as many deferred textures (smallest first) as fit within
+/// the budget, keeping excess textures deferred instead of overflowing memory.
+#[test]
+fn a_heap_indexing_shader_respects_the_texture_budget() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    t.set_lazy_textures(true);
+    let named = lazy_texture(&mut t, &pool, 0, 0, 0x66);
+    let fit = lazy_texture(&mut t, &pool, 0x4000, 0, 0x77);
+    let over_res = crate::resource::test_texture_at(pool.va(0x8000), (64, 64), 1, 28, Swizzle::LINEAR.0, 0);
+    let over_info = crate::resource::texture_info(over_res).unwrap();
+    let over_key = over_res as usize;
+    t.texture_created(over_key, over_info.clone());
+    assert!(t.name_for_view(over_key));
+
+    let one_small = t.pending_size_for_test(named) as u64;
+    // Budget holds `named` + `fit` (2x 16x16), leaving the larger 64x64 `over_key` deferred.
+    t.set_texture_budget(one_small * 2);
+
+    let by_heap = std::rc::Rc::new(crate::native::list::Binding {
+        heap_textures: true,
+        name: "by-heap".into(),
+        ..Default::default()
+    });
+    let (l, _color, records) = sampling_list_bound(&mut t, &pool, named, Some(by_heap));
+    let names = t.keep_named(std::iter::once(&l));
+    assert!(t.host.knows(named) && t.host.knows(fit), "fitting textures realize under budget");
+    assert!(!t.host.knows(over_key) && t.host.is_deferred(over_key), "excess texture stays deferred");
+    assert!(t.budget_live_for_test() <= one_small * 2);
+    assert!(names.contains(&named) && names.contains(&fit) && !names.contains(&over_key));
+    t.let_named_go(names);
+    drop((l, records));
+}
+
+/// A texture the title releases before any draw named it is forgotten: nothing waits for it.
+#[test]
+fn a_texture_put_off_and_released_is_forgotten() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    t.set_lazy_textures(true);
+    let key = lazy_texture(&mut t, &pool, 0, 0, 0x66);
+    assert!(t.host.is_deferred(key) && t.host.any_evicted());
+    t.texture_released(key);
+    assert!(!t.host.is_deferred(key) && !t.host.is_evicted(key));
+    assert!(!t.host.any_evicted() && t.host.deferred_count() == 0);
+}
+
+/// A deferred texture whose view was written into a shader-visible heap before it was realized is
+/// re-mirrored into its heap slot as soon as `keep_named` realizes it (for `heap_textures` shaders
+/// whose bound `Root::Table`s do not include that slot).
+#[test]
+fn a_deferred_heap_entry_is_mirrored_when_a_heap_indexing_shader_realizes_it() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    t.set_lazy_textures(true);
+    let named = lazy_texture(&mut t, &pool, 0, 0, 0x66);
+    let other = lazy_texture(&mut t, &pool, 0x4000, 0, 0x77);
+    let views = vec![0u32; 16];
+    let vstart = views.as_ptr() as u64;
+    let vheap = t.host.heap(HeapKind::Resource, vstart, 2).unwrap();
+    let mut srv = [0u32; 10];
+    (srv[0], srv[1], srv[5]) = (28, 4, 1);
+    crate::descriptor::create_srv(std::ptr::null(), named as _, &srv, vstart);
+    crate::descriptor::create_srv(std::ptr::null(), other as _, &srv, vstart + 32);
+    assert!(!t.host.mirror(vstart + 32).unwrap(), "deferred entry starts cleared");
+    assert!(!vheap.shows_texture(other));
+
+    let by_heap = std::rc::Rc::new(crate::native::list::Binding {
+        heap_textures: true,
+        name: "by-heap".into(),
+        ..Default::default()
+    });
+    let (l, _color, records) = sampling_list_bound(&mut t, &pool, named, Some(by_heap));
+    let names = t.keep_named(std::iter::once(&l));
+    assert!(names.contains(&other));
+    assert!(t.host.knows(other) && !t.host.is_deferred(other));
+    assert!(
+        vheap.shows_texture(other) && vheap.mirrored.borrow().contains_key(&1),
+        "slot 1 is mirrored immediately on realization without a Root::Table touching it"
+    );
+    t.let_named_go(names);
+    t.host.drop_heap(vstart);
+    drop((l, records, views));
+}
+
+/// Writing a view into a CPU-only staging descriptor heap outside `HEAPS` skips `glue::mirror`,
+/// so neither lazy deferral nor eager realization triggers for staging-only views.
+#[test]
+fn a_staging_descriptor_write_skips_glue_mirror() {
+    let Some(pool) = pool(9139, 4) else { return };
+    let res = crate::resource::test_texture_at(pool.va(0), (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    let key = res as usize;
+    with_title(|t| t.texture_created(key, info));
+    let staging = [0u32; 8];
+    let mut srv = [0u32; 10];
+    (srv[0], srv[1], srv[5]) = (28, 4, 1);
+    crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, staging.as_ptr() as u64);
+    with_title(|t| {
+        assert!(!t.host.knows(key) && !t.host.is_deferred(key));
+        t.texture_released(key);
+    });
+}
+
+#[test]
+fn the_setting_reads_one_on_and_true() {
+    use crate::native::textures::lazy_textures;
+    assert!(lazy_textures(Some("1")) && lazy_textures(Some(" on ")) && lazy_textures(Some("true")));
+    assert!(!lazy_textures(None) && !lazy_textures(Some("0")) && !lazy_textures(Some("")) && !lazy_textures(Some("off")));
+}
+
 /// Draws a triangle covering the centre of a 16x16 target, red vertex colour times texture `key`
 /// sampled through entry 0 of a heap whose record the title stored with plain stores (no device
 /// call, so the host has not mirrored it), in one submission of `t`; the centre pixel.
@@ -2294,16 +2601,19 @@ fn draw_sampling(t: &mut Title<victory_metal::metal::Metal>, pool: &Pool, key: u
     let (l, color, records) = sampling_list(t, pool, key);
     let fence = queue + 100;
     t.ensure_queue(queue).unwrap();
+    let value = t.fence_value(fence, 0) + 1;
     t.submit(queue, vec![(l, vec![])]);
-    t.signal_queue(queue, fence, 0, 1);
+    t.signal_queue(queue, fence, 0, value);
     let start = std::time::Instant::now();
-    while !t.try_wait(fence, 0, 1) {
+    while !t.try_wait(fence, 0, value) {
         assert!(start.elapsed().as_secs() < 10, "the draw did not complete");
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     let mut out = vec![0u8; SAMPLED * SAMPLED * 4];
     t.host.backend.read_texture(&color, 0, 0, &mut out, SAMPLED * 4, 0);
-    drop(records);
+    // The next draw's records can reuse these addresses. Drop the registered heaps first.
+    t.host.drop_heap(records.0.as_ptr() as u64);
+    t.host.drop_heap(records.1.as_ptr() as u64);
     out[(8 * SAMPLED + 8) * 4..][..4].try_into().unwrap()
 }
 
@@ -2315,6 +2625,17 @@ fn sampling_list(
     t: &mut Title<victory_metal::metal::Metal>,
     pool: &Pool,
     key: usize,
+) -> (NativeList<victory_metal::metal::Metal>, std::rc::Rc<<victory_metal::metal::Metal as ResourceBackend>::Texture>, (Vec<u32>, Vec<u32>)) {
+    sampling_list_bound(t, pool, key, None)
+}
+
+/// [`sampling_list`] with the shader information `binding` for the draw (a translated shader's).
+#[allow(clippy::type_complexity)]
+fn sampling_list_bound(
+    t: &mut Title<victory_metal::metal::Metal>,
+    pool: &Pool,
+    key: usize,
+    binding: Option<std::rc::Rc<crate::native::list::Binding>>,
 ) -> (NativeList<victory_metal::metal::Metal>, std::rc::Rc<<victory_metal::metal::Metal as ResourceBackend>::Texture>, (Vec<u32>, Vec<u32>)) {
     const W: usize = SAMPLED;
     let v = |x: f32, y: f32| [x, y, 0.5, 0.5, 1.0, 0.0, 0.0, 1.0];
@@ -2359,6 +2680,7 @@ fn sampling_list(
     l.set_render_targets(std::slice::from_ref(&color), None);
     l.clear_render_target(&color, [0.0, 0.0, 1.0, 1.0]);
     l.set_graphics_pipeline(&pso, Topology::Triangles);
+    l.set_graphics_binding(binding);
     l.set_heaps(Some(&vheap), Some(&sheap));
     l.set_graphics_root_constants(0, &[0.5f32.to_bits(), 0, 0, 0]);
     l.set_graphics_root_table(1, &vheap, 0);

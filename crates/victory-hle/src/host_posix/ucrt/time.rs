@@ -26,16 +26,25 @@ pub(super) struct Tm {
     isdst: i32,
 }
 
-/// macOS's `struct tm`, for the zone database.
-#[repr(C)]
-struct MacTm {
-    f: [i32; 9],
-    gmtoff: i64,
-    zone: *const u8,
+use super::super::system::{Tm as MacTm, localtime_r};
+
+fn zero_mac_tm() -> MacTm {
+    MacTm {
+        sec: 0,
+        min: 0,
+        hour: 0,
+        mday: 0,
+        mon: 0,
+        year: 0,
+        wday: 0,
+        yday: 0,
+        isdst: 0,
+        gmtoff: 0,
+        zone: std::ptr::null(),
+    }
 }
 
 unsafe extern "C" {
-    fn localtime_r(t: *const i64, out: *mut MacTm) -> *mut MacTm;
     fn mktime(t: *mut MacTm) -> i64;
 }
 
@@ -90,37 +99,35 @@ fn timegm(tm: &Tm) -> i64 {
 }
 
 fn localtime(t: i64) -> Option<Tm> {
-    let mut m = MacTm {
-        f: [0; 9],
-        gmtoff: 0,
-        zone: std::ptr::null(),
-    };
+    let mut m = zero_mac_tm();
     // SAFETY: libSystem fills the structure.
     if unsafe { localtime_r(&t, &mut m) }.is_null() {
         return None;
     }
-    let f = m.f;
     Some(Tm {
-        sec: f[0],
-        min: f[1],
-        hour: f[2],
-        mday: f[3],
-        mon: f[4],
-        year: f[5],
-        wday: f[6],
-        yday: f[7],
-        isdst: f[8],
+        sec: m.sec,
+        min: m.min,
+        hour: m.hour,
+        mday: m.mday,
+        mon: m.mon,
+        year: m.year,
+        wday: m.wday,
+        yday: m.yday,
+        isdst: m.isdst,
     })
 }
 
 /// Local time as seconds, with the tm normalized in place.
 fn mktime_local(tm: &mut Tm) -> Option<i64> {
     let mut m = MacTm {
-        f: [
-            tm.sec, tm.min, tm.hour, tm.mday, tm.mon, tm.year, 0, 0, tm.isdst,
-        ],
-        gmtoff: 0,
-        zone: std::ptr::null(),
+        sec: tm.sec,
+        min: tm.min,
+        hour: tm.hour,
+        mday: tm.mday,
+        mon: tm.mon,
+        year: tm.year,
+        isdst: tm.isdst,
+        ..zero_mac_tm()
     };
     // SAFETY: libSystem normalizes the structure.
     let t = unsafe { mktime(&mut m) };
@@ -304,11 +311,7 @@ fn zone_offset(t: i64) -> Option<i32> {
 }
 
 fn local_zone(t: i64) -> Option<MacTm> {
-    let mut m = MacTm {
-        f: [0; 9],
-        gmtoff: 0,
-        zone: std::ptr::null(),
-    };
+    let mut m = zero_mac_tm();
     // SAFETY: libSystem fills the structure.
     (!unsafe { localtime_r(&t, &mut m) }.is_null()).then_some(m)
 }

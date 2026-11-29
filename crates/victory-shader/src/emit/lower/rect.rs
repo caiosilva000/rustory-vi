@@ -92,7 +92,12 @@ impl<'a> Lower<'a> {
         self.lane_bits.clear();
         self.mask_phis.clear();
         self.pending_masks.clear();
+        self.pending_mask_numbers.clear();
         self.data_phis.clear();
+        self.vgpr_phis.clear();
+        self.missing_lanes.clear();
+        self.pending_lane_reads.clear();
+        self.vgpr_lane_checks.clear();
         self.spill_phis.clear();
         self.pending_spills.clear();
         self.read_phis.clear();

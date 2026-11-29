@@ -1,5 +1,5 @@
 #!/bin/sh
-# The verification gate for native VIctory on a Mac: every check a change
+# The verification gate for Rustory VI on a Mac: every check a change
 # must pass before it goes into a pull request.
 #
 # usage: tools/macos/verify.sh [quick|full]
@@ -33,7 +33,7 @@ run_gate() {
     rm -f "$log"
 }
 
-echo "== native VIctory verification gate ($GATE) =="
+echo "== Rustory VI verification gate ($GATE) =="
 
 # The HLE suite builds for x86_64-apple-darwin on an Apple Silicon Mac (the
 # tests run x86_64 binaries under Rosetta); on any other host the hostless

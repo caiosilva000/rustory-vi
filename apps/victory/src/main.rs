@@ -23,11 +23,14 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+const APP_NAME: &str = "Rustory VI";
+
 #[derive(Parser)]
 #[command(
     name = "victory",
+    display_name = APP_NAME,
     version,
-    about = "Run an Xbox Series title natively on Windows"
+    about = "Rustory VI, a local Xbox Series compatibility runtime"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -151,6 +154,40 @@ enum Console {
     SeriesS,
 }
 
+#[cfg(target_os = "macos")]
+fn shutdown_gpu() {
+    let (in_flight, left) = victory_gpu::stop_gpu(std::time::Duration::from_secs(3));
+    if in_flight > 0 || left > 0 {
+        tracing::warn!(in_flight, left, "stopped the GPU's work before exit");
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn atexit_shutdown() {
+    victory_core::run_shutdown();
+}
+
+/// Installs one-shot GPU drain across `atexit`, Rust panics, and fatal signals
+/// (`stop_gpu_on_signals`) so unhandled title faults (`0xc0000005`), watchdogs,
+/// `abort`, or window close do not leave ~20 GB of Metal memory pinned until reboot.
+#[cfg(target_os = "macos")]
+fn install_gpu_shutdown() {
+    unsafe extern "C" {
+        fn atexit(func: extern "C" fn()) -> i32;
+    }
+    victory_core::register_shutdown(shutdown_gpu);
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        victory_core::run_shutdown();
+        prev(info);
+    }));
+    // SAFETY: `atexit_shutdown` is an `extern "C" fn()` safe to run during C exit.
+    unsafe {
+        let _ = atexit(atexit_shutdown);
+    }
+    stop_gpu_on_signals();
+}
+
 /// SIGTERM, SIGINT and SIGHUP stop the process after its GPU work is woken and drained
 /// (`victory_gpu::stop_gpu`), not in the middle of it: a process killed while its command buffers
 /// sleep on events can leave the GPU memory they hold allocated until a reboot. The signals are
@@ -181,8 +218,8 @@ fn stop_gpu_on_signals() {
         // SAFETY: as above.
         unsafe { pthread_sigmask(SIG_UNBLOCK, &set, std::ptr::null_mut()) };
         tracing::warn!(signal = sig, "stopping: waking and draining the GPU's queued work first");
-        let (in_flight, left) = victory_gpu::stop_gpu(std::time::Duration::from_secs(3));
-        tracing::warn!(in_flight, left, "stopped the GPU's work; exiting");
+        victory_core::run_shutdown();
+        tracing::warn!("stopped the GPU's work; exiting");
         std::process::exit(128 + sig);
     });
     if spawned.is_err() {
@@ -200,7 +237,7 @@ static ALLOC: victory_gpu::CountingAlloc = victory_gpu::CountingAlloc;
 fn main() -> Result<()> {
     victory_core::logging::init("info");
     #[cfg(target_os = "macos")]
-    stop_gpu_on_signals();
+    install_gpu_shutdown();
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {
@@ -293,6 +330,8 @@ fn main() -> Result<()> {
                 &title_args,
                 headless,
             )?;
+            #[cfg(target_os = "macos")]
+            victory_core::run_shutdown();
             if code != 0 {
                 // Preserve all 32 bits of the Windows process status.
                 std::process::exit(code as i32);

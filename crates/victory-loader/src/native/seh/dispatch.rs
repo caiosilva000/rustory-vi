@@ -575,7 +575,10 @@ unsafe fn unhandled(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
                 // SAFETY: as above.
                 unsafe { resume(ctx) }
             }
-            EXCEPTION_EXECUTE_HANDLER => std::process::exit(code as i32),
+            EXCEPTION_EXECUTE_HANDLER => {
+                victory_core::run_shutdown();
+                std::process::exit(code as i32);
+            }
             _ => {}
         }
     }
@@ -586,6 +589,7 @@ unsafe fn unhandled(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
     // SAFETY: valid for the whole dispatch.
     let information = unsafe { (*rec).information };
     eprintln!("VIctory: unhandled exception {code:#010x} at {place} {information:x?}");
+    victory_core::run_shutdown();
     std::process::abort();
 }
 

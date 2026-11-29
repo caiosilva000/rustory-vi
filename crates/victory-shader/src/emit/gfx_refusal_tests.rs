@@ -267,7 +267,7 @@ pub(super) fn computed_subword_test_shader(op: u32, bounds: u32) -> super::HostS
         user_data: l.user_data, samplers: l.samplers, static_samplers: vec![],
         root_cbvs: l.root_cbvs, root_srvs: l.root_srvs, root_uavs: l.root_uavs,
         memory: l.memory, memory_writes: l.memory_writes, view_addresses: l.view_addresses,
-        heap: l.heap, heap_writes: l.heap_writes, view_marks: l.view_marks,
+        heap: l.heap, heap_writes: l.heap_writes, heap_textures: l.heap_textures, view_marks: l.view_marks,
     }
 }
 
@@ -927,11 +927,18 @@ fn view_address_fields_the_table_gives_as_0_are_refused() {
     }
     let prefix = "a view address field the table gives as 0: ";
     let dword_1 = "an image's base address, minimum level or format (dword 1)";
+    let mut partial_image_with_raw_read = vec![
+        0x9395_FF0D, 0x0002_001E, // s_bfe_u32 s21, s13, width
+        0x9396_FF0F, 0x0004_000C, // s_bfe_u32 s22, s15, base mip
+        0xBF00_800D, // s_cmp_eq_i32 s13, 0
+    ];
+    partial_image_with_raw_read.extend(mov(13));
     let refused = [
         (false, mov(13), "a buffer's stride or swizzle"),
         (false, and(13, 0x3FFF_0000), "a buffer's stride or swizzle"),
         (false, shifted(0xFFFF), "a buffer's stride or swizzle"),
         (false, mov(14), "a buffer's record count or format"),
+        (false, partial_image_with_raw_read, dword_1),
         (true, mov(12), "an image's base address"),
         (true, and(13, 0xFF), dword_1),
         (true, and(13, 0x1FF0_0000), dword_1),
@@ -1021,8 +1028,8 @@ fn absdiff_translates() {
 }
 
 /// The DS instructions whose LDS address is M0's (and the lane's) translate (values:
-/// `victory-gpu` `addr_tests`), except an append or consume where the host splits the console's
-/// wave (wave64 on 32-lane host waves), which needs one atomic for both halves.
+/// `victory-gpu` `addr_tests`), including `ds_append` and `ds_consume` in a convergent console wave
+/// split across two host waves; divergent split-wave append/consume stays refused.
 #[test]
 fn lds_instructions_addressed_by_m0_translate() {
     use crate::native::tests::{fspx, fspx_resource};
@@ -1046,16 +1053,43 @@ fn lds_instructions_addressed_by_m0_translate() {
         crate::dxbc::build(&[(FourCC::ACCC, &part)])
     };
     let append = [0xD8F8_0000, 0x0100_0000]; // ds_append v1
+    let consume = [0xD8F4_0004, 0x0100_0000]; // ds_consume v1 offset:4
     for ds in [
         append,
-        [0xD8F4_0004, 0x0100_0000], // ds_consume v1 offset:4
+        consume,
         [0xDAC4_0000, 0x0100_0000], // ds_read_addtid_b32 v1
     ] {
         translate_with(&program(ds, true, 32), Options::default()).unwrap();
     }
     let host32 = Options { wave32_host: true, ..Options::default() };
     translate_with(&program(append, false, 32), host32).unwrap();
-    let err = translate_with(&program(append, false, 64), host32).err();
+    translate_with(&program(append, false, 64), host32).unwrap();
+    translate_with(&program(consume, false, 64), host32).unwrap();
+
+    // Divergent `ds_append` in a split 64-lane console wave (128 threads, no lockstep) stays refused.
+    let divergent_code = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xBEFC_0380, // s_mov_b32 m0, 0
+        0x7E04_0500, // v_readfirstlane_b32 s2, v0
+        0xBF06_8002, // s_cmp_eq_u32 s2, 0
+        0xBF84_0003, // s_cbranch_scc0 +3
+        append[0],
+        append[1],
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE070_0000,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+        0xBF81_0000, // s_endpgm
+    ];
+    let part = fspx(
+        &bytes_of(&divergent_code),
+        1 << 15 | 5 << 1,
+        [128, 1, 1],
+        false,
+        &[fspx_resource(3, 3, 0, 0, 4, 0)],
+    );
+    let err = translate_with(&crate::dxbc::build(&[(FourCC::ACCC, &part)]), host32).err();
     assert!(
         matches!(err, Some(ShaderError::Unsupported { what, .. })
             if what == "ds_append or ds_consume in a console wave the host splits"),
@@ -3158,4 +3192,334 @@ fn a_wave64_relay_skip_on_exec_lo_alone_does_not_make_an_edge_unneeded() {
     }
     let err = emit_wave64_cs(&w, 64, false).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(err.contains("lane-mask join") && err.contains("0x48"), "{err:?}");
+}
+
+/// Compressed pixel exports can keep an overwritten register's dead half when that half only still
+/// holds entry barycentrics (overwritten by `v_fma_mixlo_f16`), while uncompressed or direct reads
+/// of entry barycentrics stay refused.
+#[test]
+fn compressed_color_export_drops_unwritten_barycentric_kept_half() {
+    // v_fma_mixlo_f16 v0, 1.0, 1.0, 0 (overwrites v0.lo, keeps v0.hi dead barycentrics)
+    // v_mov_b32 v1, 0
+    // exp compr mrt0 v0, v1, v0, v1 done vm
+    let compressed = [
+        0xCC21_0000,
+        0x0201_E4F2,
+        0x7E02_0280,
+        0xF800_1C0F,
+        0x0100_0100,
+        0xBF81_0000,
+    ];
+    for wave32_host in [false, true] {
+        lower_ps(&compressed, true, vec![], vec![], 1, 0, vec![], wave32_host)
+            .unwrap_or_else(|e| panic!("compressed wave32_host={wave32_host}: {e}"));
+    }
+
+    let uncompressed = [
+        0xCC21_0000,
+        0x0201_E4F2,
+        0x7E02_0280,
+        0xF800_180F,
+        0x0100_0100,
+        0xBF81_0000,
+    ];
+    let err = lower_ps(&uncompressed, true, vec![], vec![], 1, 0, vec![], false)
+        .err()
+        .expect("uncompressed export reading barycentric must stay refused")
+        .to_string();
+    assert!(err.contains("barycentrics read directly"), "{err}");
+
+    let direct_read = [
+        0x0602_00F2, // v_add_f32 v1, 1.0, v0
+        0xF800_180F,
+        0x0100_0100,
+        0xBF81_0000,
+    ];
+    let err = lower_ps(&direct_read, true, vec![], vec![], 1, 0, vec![], false)
+        .err()
+        .expect("direct barycentric ALU read must stay refused")
+        .to_string();
+    assert!(err.contains("barycentrics read directly"), "{err}");
+}
+
+/// `s_bitreplicate_b64_b32` works both when constant-folded in `structure` and when translated as
+/// a console-lane mask on a wave32 host.
+#[test]
+fn scalar_bitreplicate_b64_folds_constant_and_tracks_console_mask() {
+    let dynamic_mask = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xBE86_3B04, // s_bitreplicate_b64_b32 s[6:7], s4 (root constant)
+        0xBE88_2406, // s_and_saveexec_b64 s[8:9], s[6:7]
+        0xBF88_0003, // s_cbranch_execz +3
+        0x7E04_0287, // v_mov_b32 v2, 7
+        0xDC70_8000,
+        0x0002_0201, // global_store_dword v1, v2, s[2:3]
+        0x88FE_087E, // s_or_b64 exec, exec, s[8:9]
+        0xBF81_0000, // s_endpgm
+    ];
+    emit_wave64_cs(&dynamic_mask, 64, false).expect("dynamic s_bitreplicate_b64_b32 mask");
+
+    let const_fold = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xBE84_0383, // s_mov_b32 s4, 3
+        0xBE86_3B04, // s_bitreplicate_b64_b32 s[6:7], s4 (folds to 0xF)
+        0x8786_7E06, // s_and_b64 s[6:7], s[6:7], exec
+        0xBE88_2406, // s_and_saveexec_b64 s[8:9], s[6:7]
+        0x7E04_0285, // v_mov_b32 v2, 5
+        0xDC70_8000,
+        0x0002_0201, // global_store_dword v1, v2, s[2:3]
+        0x88FE_087E, // s_or_b64 exec, exec, s[8:9]
+        0xBF81_0000, // s_endpgm
+    ];
+    emit_wave64_cs(&const_fold, 64, false).expect("constant-folded s_bitreplicate_b64_b32");
+}
+
+/// Speculative per-lane `global_load_dword` of descriptor dword 2 (`ResourceHeap + index * 32 + 8`)
+/// translates cleanly as a guarded heap raw-buffer `getDimensions` byte-length query.
+#[test]
+fn heap_descriptor_dword2_global_load_translates() {
+    let code = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xF408_0203,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[6:7], 0x0
+        0x3404_0085, // v_lshlrev_b32 v2, 5, v0
+        0x37 << 26 | 12 << 18 | 2 << 14 | 8,
+        2 | 4 << 16 | 3 << 24, // global_load_dword v3, v2, s[4:5] offset:8
+        0xBF8C_0000,           // s_waitcnt 0
+        0x3402_0082,           // v_lshlrev_b32 v1, 2, v0
+        0xE070_1000,
+        0x8002_0301, // buffer_store_dword v3, v1, s[8:11], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::ResourceHeap,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 6,
+                slot: 1,
+            },
+        ],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 8 << 1,
+            threads: [32, 1, 1],
+        }),
+        code: bytes_of(&code),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let mut empty = b"DXBC".to_vec();
+    empty.extend([0; 16]);
+    empty.extend([1, 0, 0, 0]);
+    empty.extend(32u32.to_le_bytes());
+    empty.extend(0u32.to_le_bytes());
+    let c = Container::parse(&empty).expect("container");
+    let out = super::emit_with(&c, &native, &p, &st, &io, &res, Options::default())
+        .expect("heap descriptor dword2 global_load_dword lowers");
+    assert!(out.heap, "must enable heap access for ResourceHeap query");
+}
+
+/// Wave32 `s_mov_b64` paired with a 3-XOR `s_xor_b64` swap carrying a lane mask in one 32-bit
+/// half and scalar data in the other half translates cleanly through `wave32_pair_copy`.
+#[test]
+fn wave32_pair_move_and_xor_swap_over_mixed_mask_and_data_translates() {
+    let code = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xD4C4_000A,
+        0x0002_0090, // v_cmp_gt_u32 s10, 16, v0 (mask in low half)
+        0xBE8B_0385, // s_mov_b32 s11, 5 (data in high half)
+        0xBE8C_040A, // s_mov_b64 s[12:13], s[10:11]
+        0x898E_0C0E, // s_xor_b64 s[14:15], s[14:15], s[12:13]
+        0x898C_0C0E, // s_xor_b64 s[12:13], s[14:15], s[12:13]
+        0x898E_0C0E, // s_xor_b64 s[14:15], s[14:15], s[12:13] (s14 = mask, s15 = 5)
+        0xBE86_3C0E, // s_and_saveexec_b32 s6, s14
+        0xBF88_0003, // s_cbranch_execz +3
+        0x7E04_020F, // v_mov_b32 v2, s15
+        0xDC70_8000,
+        0x0002_0201, // global_store_dword v1, v2, s[2:3]
+        0xBEFE_0306, // s_mov_b32 exec_lo, s6
+        0xBF81_0000, // s_endpgm
+    ];
+    emit_cs(&code, false, 32, false).expect("wave32 pair move + s_xor_b64 swap lowers");
+}
+
+/// When an SGPR phi joins scalar data on a skipped branch and a lane mask on the taken branch, a
+/// `v_writelane_b32` spill on another path plus a dominated relay (`dead_relay`) past an inner
+/// branch still proves the skipped data edge unneeded at the downstream mask consumer.
+#[test]
+fn v_writelane_spill_and_dominated_exec_join_unneeded_edges_translate() {
+    let code = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xBE88_0385, // s_mov_b32 s8, 5 (data before IF)
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7D88_0094, // v_cmp_gt_u32 vcc_lo, 20, v0
+        0xBE86_3C6A, // s_and_saveexec_b32 s6, vcc_lo
+        0xBF88_0002, // s_cbranch_execz ELSE_HDR
+        0xD4C4_0008,
+        0x0002_0088, // v_cmp_gt_u32 s8, 8, v0 (mask on IF path)
+        // ELSE_HDR:
+        0x8A7E_7E06, // s_andn2_b32 exec_lo, s6, exec_lo
+        0xBF88_0006, // s_cbranch_execz JOIN (only IF lanes take this)
+        0xD761_0004,
+        0x0001_0008, // v_writelane_b32 v4, s8, 0 (spills data on ELSE path)
+        0xBF06_8004, // s_cmp_eq_u32 s4, 0 (uniform inner diamond so ELSE->JOIN has >1 pred)
+        0xBF85_0001, // s_cbranch_scc1 +1
+        0x7E04_0281, // v_mov_b32 v2, 1
+        0xBE88_0389, // s_mov_b32 s8, 9 (data on ELSE path; masked off at JOIN by s_and)
+        // JOIN:
+        0xBEFE_0306, // s_mov_b32 exec_lo, s6
+        0x8709_7E08, // s_and_b32 s9, s8, exec_lo
+        0xD501_0002,
+        0x0026_0302, // v_cndmask_b32 v2, v2, v1, s9
+        0xDC70_8000,
+        0x0002_0201, // global_store_dword v1, v2, s[2:3]
+        0xBF81_0000, // s_endpgm
+    ];
+    emit_cs(&code, false, 32, false).expect("dominated unneeded edge across v_writelane translates");
+}
+
+/// In console-lane compute joins (`console_lanes`), a divergent mask phi bringing `-1` or `0` on
+/// an untracked data edge resolves via `all_or_none` (while partial or dynamic lane data stays refused).
+#[test]
+fn console_mask_join_all_or_none_handles_uniform_constants_and_refuses_partial() {
+    let program = |then: u32, other: [u32; 3]| {
+        [
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0xD760_0007,
+            0x0001_0100, // v_readlane_b32 s7, v0, 0 (puts shader in console_lanes mode)
+            0xBE86_0385, // s_mov_b32 s6, 5
+            0xBE89_037E, // s_mov_b32 s9, exec_lo
+            0x7DA8_0004, // v_cmpx_gt_u32 s4, v0
+            0xBF88_0001, // s_cbranch_execz else
+            then,        // s_mov_b32 s6, -1 / 0 / 5
+            0x8A7E_7E09, // else: s_andn2_b32 exec_lo, s9, exec_lo
+            0xBF88_0003, // s_cbranch_execz end
+            other[0],
+            other[1],
+            other[2],
+            0xBEFE_0309, // end: s_mov_b32 exec_lo, s9
+            0xD501_0003,
+            0x0019_0280, // v_cndmask_b32 v3, 0, 1, s6
+            0xDC70_8000,
+            0x0002_0301, // global_store_dword v1, v3, s[2:3]
+            0xBF81_0000, // s_endpgm
+        ]
+    };
+    const OTHERS_SET: [u32; 3] = [0xD4C4_0006, 0x0002_008C, 0x8B06_7E06];
+    const OTHERS_CLEAR: [u32; 3] = [0xD4C4_0006, 0x0002_008C, 0x8706_7E06];
+    const SAVED: [u32; 3] = [0xBE86_0309, 0xBF80_0000, 0xBF80_0000];
+    emit_cs(&program(0xBE86_03C1, OTHERS_SET), false, 32, false)
+        .expect("-1 all_or_none translates");
+    emit_cs(&program(0xBE86_0380, OTHERS_CLEAR), false, 32, false)
+        .expect("0 all_or_none translates");
+    let err = emit_cs(&program(0xBE86_0385, SAVED), false, 32, false)
+        .expect_err("partial constant 5 joined with saved EXEC stays refused")
+        .to_string();
+    assert!(err.contains("a join of several edges"), "{err}");
+}
+
+/// `v_writelane_b32` missing-lane isolation keeps valid constant lanes usable when an unrelated
+/// lane of the same VGPR holds an untranslatable value, and scalar `s_cmp_lt_i32` over a join phi
+/// translates without polluting mask tracking (`s_load_dwordx16` also tracks its 16-dword table).
+#[test]
+fn writelane_missing_lane_isolation_and_s_load_dwordx16_translate() {
+    use crate::native::tests::{fspx, fspx_resource};
+    // 1. Missing-lane isolation: lane 0 holds an untranslatable descriptor dword (`s8`), lane 1
+    // holds scalar constant 7 (`s9`); only lane 1 is read back, while reading lane 0 is refused.
+    let missing_lane_program = |read_lane: u32| {
+        let code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF410_0402,
+            0xFA00_0000, // s_load_dwordx16 s[16:31], s[4:5], 0
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0xBE89_0387, // s_mov_b32 s9, 7
+            0xD761_0003,
+            0x0001_0010, // v_writelane_b32 v3, s16, 0 (descriptor base addr in lane 0)
+            0xD761_0003,
+            0x0001_0209, // v_writelane_b32 v3, s9, 1 (valid scalar in lane 1)
+            0xD760_000A,
+            0x0000_0103 | ((0x80 + read_lane) << 9), // v_readlane_b32 s10, v3, read_lane
+            0x7E00_020A, // v_mov_b32 v0, s10
+            0xE070_0000,
+            0x8004_0000, // buffer_store_dword v0, off, s[16:19], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        let table = [fspx_resource(3, 3, 0, 0, 4, 0)];
+        let part = fspx(&bytes_of(&code), 5 << 1, [1, 1, 1], true, &table);
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    };
+    translate_with(&missing_lane_program(1), Options::default())
+        .expect("s_load_dwordx16 + valid lane 1 of sparse spill VGPR translates");
+    assert!(
+        translate_with(&missing_lane_program(0), Options::default()).is_err(),
+        "reading the descriptor-tainted lane 0 must stay refused"
+    );
+
+    // 2. Scalar `s_cmp_lt_i32` on a phi joining data and mask, followed by `s_cselect_b32` with
+    // known SCC, translates cleanly without `Lanes::step` polluting mask state.
+    let cmp_code = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xBE8C_0381, // s_mov_b32 s12, 1
+        0xBF06_8004, // s_cmp_eq_u32 s4, 0
+        0xBF85_0002, // s_cbranch_scc1 +2
+        0xD4C4_000C,
+        0x0002_0090, // v_cmp_gt_u32 s12, 16, v0 (mask arm unused in cmp below)
+        0xBE8D_0385, // s_mov_b32 s13, 5
+        0xBF04_800D, // s_cmp_lt_i32 s13, 0 (known constant SCC: false)
+        0x850E_8283, // s_cselect_b32 s14, 3, 2
+        0x7E00_020E, // v_mov_b32 v0, s14
+        0xE070_0000,
+        0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
+        0xBF81_0000, // s_endpgm
+    ];
+    let table = [fspx_resource(3, 3, 0, 0, 4, 0)];
+    let part = fspx(&bytes_of(&cmp_code), 5 << 1, [1, 1, 1], true, &table);
+    let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+    translate_with(&container, Options::default())
+        .expect("s_cmp_lt_i32 + constant s_cselect_b32 translates cleanly");
+}
+
+/// Restoring a spilled lane mask from `v_writelane_b32` across a loop phi as scalar data
+/// translates cleanly via `st.restored` without failing `RetrySpills` or `LANE_MASK`.
+#[test]
+fn writelane_restored_mask_through_loop_phi_translates() {
+    let code = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xD4C4_0008, // LOOP: v_cmp_gt_u32 s8, 16, v0
+        0x0002_0090,
+        0xD761_0004, // v_writelane_b32 v4, s8, 0
+        0x0001_0008,
+        0x8007_8107, // s_add_u32 s7, s7, 1
+        0xBF0A_8207, // s_cmp_lt_u32 s7, 2
+        0xBF85_FFF9, // s_cbranch_scc1 LOOP
+        0xD760_0009, // v_readlane_b32 s9, v4, 0
+        0x0001_0104,
+        0x7E04_0209, // v_mov_b32 v2, s9
+        0xDC70_8000,
+        0x0002_0201, // global_store_dword v1, v2, s[2:3]
+        0xBF81_0000, // s_endpgm
+    ];
+    emit_cs(&code, false, 32, false)
+        .expect("restored mask read as data through loop spill translates");
 }

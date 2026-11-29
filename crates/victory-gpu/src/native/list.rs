@@ -121,9 +121,8 @@ pub struct NativeHeap<B: GraphicsBackend> {
     pub kind: HeapKind,
     pub start: u64,
     pub count: usize,
-    /// View pairs of the pool-offset contract ([`super::addr`]) written into the heap's reserved
-    /// entries so far, and the pairs' epoch they were written in.
-    pub pairs: std::cell::Cell<(u64, usize)>,
+    /// The epoch and counts of ordinary and bounded view pairs already written into this heap.
+    pub pairs: std::cell::Cell<(u64, usize, usize)>,
     /// The page table built for this heap (its view indices are the heap's own) and the pool-table
     /// generation it is current for.
     pub table: std::cell::RefCell<Option<(u64, Rc<super::addr::Pages<B>>)>>,
@@ -144,19 +143,26 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// With `VICTORY_TRACE_HEAP_SET`: the frame (+1; 0: never) each entry was last inside a table a
     /// draw or dispatch bound (diagnostics).
     pub used: std::cell::RefCell<Vec<u32>>,
-    /// Buffer views over title memory no pool run holds, by entry: their range and the signature
-    /// of the title's mappings under it when the entry was written ([`super::memory::PoolTable::
-    /// signature`]): `Some` for a wrap of the title's own pages, `None` for the null view a gap
-    /// left. The host mirrors such an entry again when that changes (`NativeHost::follow_title_pages`).
+    /// Buffer views over title memory, by entry: their range and the signature of the title's
+    /// mappings under it when the entry was written ([`super::memory::PoolTable::signature`]):
+    /// `Some` for a view one pool run holds or a wrap of the title's own pages, `None` for the
+    /// null view a gap left. The host mirrors such an entry again when that changes
+    /// (`NativeHost::follow_title_pages`).
     pub title_views: std::cell::RefCell<std::collections::HashMap<usize, TitleView>>,
     /// Unmaterialized `texture_buffer` entry bits set by `NativeHost::mirror` and promoted lazily
     /// at draw or dispatch when a bound shader uses DXIL `TypedBuffer` operations.
     pub typed_pending: std::cell::RefCell<PendingTyped>,
 }
 
-/// A heap buffer view over title memory: its address, length and the signature of the mappings
-/// under it when written (see [`NativeHeap::title_views`]).
-pub type TitleView = (u64, u64, Option<u64>);
+/// A heap buffer view over title memory that the host follows on remaps.
+#[derive(Clone, Copy)]
+pub struct TitleView {
+    pub addr: u64,
+    pub len: u64,
+    pub signature: Option<u64>,
+    /// The Metal buffer wraps the aligned title pages themselves.
+    pub wraps_title: bool,
+}
 
 /// The title texture each heap entry shows (`of`), and each texture's entries (`entries`; those
 /// may be stale: an entry counts only while `of` still names the texture).
@@ -166,12 +172,15 @@ pub struct Shown {
     entries: std::collections::HashMap<usize, Vec<usize>>,
     /// The entries cleared when a texture was released, by its object's address.
     gone: std::collections::HashMap<usize, Vec<usize>>,
+    /// Entries cleared while waiting for an evicted or deferred texture (`index -> resource`).
+    waiting: std::collections::HashMap<usize, usize>,
 }
 
 impl<B: GraphicsBackend> NativeHeap<B> {
     /// Entry `index` now shows title texture `resource` (`None`: a buffer or a sampler).
     pub fn shows(&self, index: usize, resource: Option<usize>) {
-        let Shown { of, entries, .. } = &mut *self.images.borrow_mut();
+        let Shown { of, entries, waiting, .. } = &mut *self.images.borrow_mut();
+        waiting.remove(&index);
         match resource {
             Some(r) => {
                 if of.insert(index, r) != Some(r) {
@@ -184,6 +193,13 @@ impl<B: GraphicsBackend> NativeHeap<B> {
         }
     }
 
+    /// Entry `index` was cleared while waiting for unrealized (evicted or deferred) texture `resource`.
+    pub fn awaits(&self, index: usize, resource: usize) {
+        let Shown { of, waiting, .. } = &mut *self.images.borrow_mut();
+        of.remove(&index);
+        waiting.insert(index, resource);
+    }
+
     /// Whether an entry shows title texture `resource`.
     pub fn shows_texture(&self, resource: usize) -> bool {
         let Shown { of, entries, .. } = &*self.images.borrow();
@@ -192,7 +208,7 @@ impl<B: GraphicsBackend> NativeHeap<B> {
 
     /// The entries that show title texture `resource`, which they stop showing.
     pub fn take_entries(&self, resource: usize) -> Vec<usize> {
-        let Shown { of, entries, gone } = &mut *self.images.borrow_mut();
+        let Shown { of, entries, gone, .. } = &mut *self.images.borrow_mut();
         let mut listed = entries.remove(&resource).unwrap_or_default();
         listed.retain(|i| of.get(i) == Some(&resource));
         listed.sort_unstable();
@@ -203,6 +219,20 @@ impl<B: GraphicsBackend> NativeHeap<B> {
         if !listed.is_empty() {
             gone.insert(resource, listed.clone());
         }
+        listed
+    }
+
+    /// The entries [`Self::awaits`] cleared while waiting for texture `resource`.
+    pub fn take_awaiting(&self, resource: usize) -> Vec<usize> {
+        let waiting = &mut self.images.borrow_mut().waiting;
+        let mut listed: Vec<usize> = waiting
+            .iter()
+            .filter_map(|(&index, &r)| (r == resource).then_some(index))
+            .collect();
+        for &index in &listed {
+            waiting.remove(&index);
+        }
+        listed.sort_unstable();
         listed
     }
 
@@ -252,6 +282,9 @@ pub struct Binding {
     /// Whether the shader both uses `TypedBuffer` operations and indexes
     /// `ResourceDescriptorHeap` directly (`HostShader::heap`).
     pub heap_typed_buffers: bool,
+    /// Whether the shader takes texture views from the resource heap at indices it computes.
+    /// The host must make deferred textures before this shader runs.
+    pub heap_textures: bool,
     /// The pipeline's name (its shaders' hashes), for diagnostics.
     pub name: Rc<str>,
 }
@@ -301,6 +334,7 @@ impl Binding {
                 .collect(),
             typed_buffers,
             heap_typed_buffers: typed_buffers && shader.heap,
+            heap_textures: shader.heap_textures,
             name: "".into(),
         };
         if env_set!("VICTORY_TRACE_REALIZE") {

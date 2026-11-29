@@ -123,6 +123,7 @@ fn build_wave(words: &[u32], wave64: bool) -> Result<HostShader, crate::ShaderEr
         view_addresses: lowered.view_addresses,
         heap: lowered.heap,
         heap_writes: lowered.heap_writes,
+        heap_textures: lowered.heap_textures,
         view_marks: lowered.view_marks,
     })
 }

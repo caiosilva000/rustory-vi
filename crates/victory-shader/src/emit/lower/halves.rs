@@ -45,7 +45,7 @@
 //! ([`split_wave_barriers`](super::split_wave_barriers)), or is refused.
 
 use super::{Lower, Why};
-use crate::emit::bitcode::{Attr, Bin, V, pred};
+use crate::emit::bitcode::{Attr, Bin, Rmw, V, pred};
 use crate::emit::shader::flags;
 use crate::emit::wave::Op;
 
@@ -131,6 +131,55 @@ impl Lower<'_> {
             None => hi,
         };
         Ok((lo, hi))
+    }
+
+    /// `x` of the console wave's first lane that is `on`, in a wave64 mesh program (whose threads
+    /// are console lanes, `lane_index_at`), at a block every thread runs once: each host wave
+    /// finds its own first lane on and that lane's `x`; its lane 0 stores the value and its lane 1
+    /// whether any lane was on, in their own slots; after a group barrier every thread takes the
+    /// lower half's value if any of its lanes was on, else the upper half's. A wave with no lane on
+    /// gives the upper half's (undefined on the console).
+    pub(super) fn mesh_first_lane(&mut self, x: V, on: V) -> V {
+        let at = self.cur;
+        let f = self.mesh_thread();
+        let (lo, _) = self.host_ballot(at, on);
+        let i32t = self.s.t.i32;
+        // First set bit (-1 for none); the host wave's own lanes, 32 of them.
+        let first = self.s.op(at, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[lo]);
+        let k31 = self.s.m.i32(31);
+        let src = self.s.m.bin(at, Bin::And, first, k31);
+        let value = self.read_lane(x, src);
+        let z = self.s.m.i32(0);
+        let any = self.s.m.cmp(at, pred::NE, lo, z);
+        let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
+        let any = self.s.m.select(at, any, one, zero);
+        // Host lane 0 stores the value, lane 1 the flag: each in its own slot.
+        let host_lane = self.s.m.bin(at, Bin::And, f, k31);
+        let is_flag = self.s.m.cmp(at, pred::EQ, host_lane, one);
+        let mine = self.s.m.select(at, is_flag, any, value);
+        let slot = self.xchg_slot(at, f);
+        self.s.m.store(at, slot, mine);
+        self.xchg_barrier(at);
+        let k = self.s.m.i32(!63);
+        let base = self.s.m.bin(at, Bin::And, f, k);
+        let k32 = self.s.m.i32(32);
+        let mut upper = self.s.m.bin(at, Bin::Add, base, k32);
+        let mut base1 = self.s.m.bin(at, Bin::Add, base, one);
+        let [threads, _, _] = self.s.threads.expect("mesh group size");
+        if !threads.is_multiple_of(64) {
+            let limit = self.s.m.i32(threads);
+            let has_upper = self.s.m.cmp(at, pred::IULT, upper, limit);
+            // A last half-wave with no partner takes its own value either way and does not
+            // read slots reserved for threads that never ran, including the flag if alone.
+            upper = self.s.m.select(at, has_upper, upper, base);
+            base1 = self.s.m.select(at, has_upper, base1, base);
+        }
+        let (lv, lf, uv) = (self.xchg_slot(at, base), self.xchg_slot(at, base1), self.xchg_slot(at, upper));
+        let (lv, lf, uv) = (self.s.m.load(at, lv), self.s.m.load(at, lf), self.s.m.load(at, uv));
+        self.xchg_barrier(at);
+        self.s.flags |= flags::WAVE_OPS;
+        let lower_on = self.s.m.cmp(at, pred::NE, lf, z);
+        self.s.m.select(at, lower_on, lv, uv)
     }
 
     /// `x` of console lane `lane` (the low six bits count).
@@ -253,5 +302,51 @@ impl Lower<'_> {
             Some(there) => self.s.m.select(c, there, both, lo),
             None => both,
         })
+    }
+
+    /// `ds_append` / `ds_consume` across the two host waves of a console wave (`self.halves`):
+    /// gathers the 64-lane ballot via `wide_ballot`, performs one LDS atomic from each console
+    /// wave's first lane when at least one lane is active, and broadcasts the pre-op counter via
+    /// `xchg`.
+    pub(super) fn split_ds_by_m0(
+        &mut self,
+        op: Rmw,
+        m0: V,
+        offset: u32,
+        guard: Option<V>,
+        outside: V,
+    ) -> Result<V, Why> {
+        self.exchange_site(self.cur_ir)
+            .map_err(|_| "ds_append or ds_consume in a console wave the host splits")?;
+        let active = guard.unwrap_or_else(|| self.s.m.bool(true));
+        let (x, y) = self.wide_ballot(self.cur, self.cur_ir, active)?;
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let nx = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[x]);
+        let ny = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[y]);
+        let n = self.s.m.bin(c, Bin::Add, nx, ny);
+        let f = self.console_flat();
+        let (zero, k63, not63) = (self.s.m.i32(0), self.s.m.i32(63), self.s.m.i32(!63));
+        let in_wave = self.s.m.bin(c, Bin::And, f, k63);
+        let is_wave0 = self.s.m.cmp(c, pred::EQ, in_wave, zero);
+        let has_any = self.s.m.cmp(c, pred::NE, n, zero);
+        let do_atomic = self.s.m.bin(c, Bin::And, is_wave0, has_any);
+        let o = self.s.m.i32(offset);
+        let at = self.s.m.bin(c, Bin::Add, m0, o);
+        let lead = self.begin_guarded(Some(do_atomic));
+        let p = self.lds_dword(at);
+        let old = self.s.m.atomic(self.cur, op, p, n);
+        let old = self.end_guarded(lead, &[(old, zero)])[0];
+        let store_old = self.begin_guarded(Some(is_wave0));
+        let mine = self.xchg_slot(self.cur, f);
+        self.s.m.store(self.cur, mine, old);
+        self.end_guarded(store_old, &[]);
+        self.xchg_barrier(self.cur);
+        let c = self.cur;
+        let wave_base = self.s.m.bin(c, Bin::And, f, not63);
+        let wave_slot = self.xchg_slot(c, wave_base);
+        let old = self.s.m.load(c, wave_slot);
+        self.xchg_barrier(c);
+        Ok(self.s.m.select(c, active, old, outside))
     }
 }

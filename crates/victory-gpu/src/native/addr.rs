@@ -13,7 +13,9 @@
 //! * Here: views of the pools themselves. A mapping `(title address, length, pool, offset)` of the
 //!   pool table gives each of its 64 KiB pages `(pair of views of the pool buffer, start)`. There
 //!   is one SRV/UAV pair of descriptors (two identical entries) per `(pool, 2 GiB chunk)`, a
-//!   [`CHUNK`] plus a page long, because a view's size is 32 bits. The pairs live at fixed
+//!   [`CHUNK`] plus a page long, because a view's size is 32 bits. The Metal backend can use
+//!   smaller windows for the page table, so an unmapped part of a pool needs no GPU buffer.
+//!   Root views keep their larger bounds. The pairs live at fixed
 //!   resource-heap indices just past the title's own entries of the heap the shader runs with
 //!   (a heap is [`RESERVED`] entries longer than the title made it, and has a table of its own,
 //!   whose view indices say where). Pair 0 is the null view (size 0, bounds-checked by the
@@ -33,10 +35,12 @@ use victory_backend::backend::ComputeBackend;
 pub const PAGE: u64 = 1 << 16;
 /// How much of a pool one view pair covers before the next one starts: `size` is 32 bits.
 pub const CHUNK: u64 = 1 << 31;
-/// Pairs of views the host writes into every resource heap (pair 0 is the null view).
+/// Maximum distance between starts of two bounded page-table views of the same pool.
+pub const WINDOW: u64 = 64 << 20;
+/// Slots for ordinary view pairs (including the null view) and, separately, for bounded pairs.
 pub const PAIRS: usize = 256;
 /// Entries the host adds to every resource heap, for the view pairs.
-pub const RESERVED: usize = 2 * PAIRS;
+pub const RESERVED: usize = 4 * PAIRS;
 
 /// Whether a resource heap of `count` entries has its pairs below the translator's clamp of heap
 /// indices (and its own null view).
@@ -49,7 +53,7 @@ const LEVEL_1: usize = 4096;
 /// A level-2 block: 4096 entries of two dwords (address bits 16-27).
 const BLOCK: usize = 4096 * 2;
 
-/// What a view pair shows: `[chunk * CHUNK, ..)` of pool `pool` (whose mapping is at `base`).
+/// What a view pair shows: `[chunk * width, ..)` of pool `pool` (whose mapping is at `base`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PairKey {
     pub pool: usize,
@@ -57,6 +61,7 @@ pub struct PairKey {
     /// The pool's length.
     pub len: u64,
     pub chunk: u64,
+    pub width: u64,
 }
 
 /// A mapping of the pool table, as the table builder reads it.
@@ -70,30 +75,38 @@ pub struct Mapping {
     pub offset: u64,
 }
 
-/// The view pairs made so far: pair `n` (n >= 1) is `keys[n - 1]`, `None` once its pool was
-/// released (the slot is free for the next pool). `epoch` changes whenever a slot that existed
-/// changes (released or reused), so a heap whose pairs were written in another epoch writes them
-/// all again; otherwise it only needs the ones after those it has.
+/// Ordinary pairs start at slot 1 and bounded pairs at slot [`PAIRS`]. Released slots can be
+/// reused. The epoch changes whenever an existing slot changes, so each heap knows whether it
+/// needs to rewrite its entries or only append new ones.
 #[derive(Default, Debug)]
 pub struct Pairs {
     pub keys: Vec<Option<PairKey>>,
+    /// Separate slots keep the bounded views from consuming the capacity for ordinary views.
+    pub windows: Vec<Option<PairKey>>,
     pub epoch: u64,
 }
 
 impl Pairs {
     fn pair(&mut self, key: PairKey) -> Option<u32> {
-        let n = match self.keys.iter().rposition(|k| *k == Some(key)) {
+        let bounded = key.width == WINDOW;
+        let (keys, limit, first) = if bounded {
+            (&mut self.windows, PAIRS, PAIRS)
+        } else {
+            (&mut self.keys, PAIRS - 1, 1)
+        };
+        let n = match keys.iter().rposition(|k| *k == Some(key)) {
             Some(n) => n,
-            None => match self.keys.iter().position(Option::is_none) {
+            None => match keys.iter().position(Option::is_none) {
                 Some(n) => {
-                    self.keys[n] = Some(key);
+                    keys[n] = Some(key);
                     self.epoch += 1;
                     n
                 }
-                None if self.keys.len() + 1 < PAIRS => {
-                    self.keys.push(Some(key));
-                    self.keys.len() - 1
+                None if keys.len() < limit => {
+                    keys.push(Some(key));
+                    keys.len() - 1
                 }
+                None if bounded => return None,
                 None => {
                     static FULL: std::sync::Once = std::sync::Once::new();
                     FULL.call_once(|| {
@@ -103,12 +116,12 @@ impl Pairs {
                 }
             },
         };
-        Some(n as u32 + 1)
+        Some((first + n) as u32)
     }
 
     /// Pool `pool` was released: its pairs are free for other pools.
     pub fn release(&mut self, pool: usize) {
-        for k in &mut self.keys {
+        for k in self.keys.iter_mut().chain(&mut self.windows) {
             if k.is_some_and(|k| k.pool == pool) {
                 *k = None;
                 self.epoch += 1;
@@ -116,11 +129,10 @@ impl Pairs {
         }
     }
 
-    /// The bytes of the pool a pair shows: from `chunk * CHUNK`, a chunk and a page long, as far
-    /// as the pool goes.
+    /// The bytes of the pool a pair shows, with one extra page for accesses crossing its end.
     pub fn span(key: &PairKey) -> (u64, u32) {
-        let from = key.chunk * CHUNK;
-        (from, (key.len - from).min(CHUNK + PAGE) as u32)
+        let from = key.chunk * key.width;
+        (from, (key.len - from).min(key.width + PAGE) as u32)
     }
 }
 
@@ -130,12 +142,15 @@ pub fn pair_index(first: u32, n: u32) -> u32 {
 }
 
 /// The page table, in dwords: level 1, then the null block 0, then the blocks the mappings reach.
-pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
+pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32, bounded: bool) -> Vec<u32> {
     let null = pair_index(first, 0);
     let mut words = vec![0u32; LEVEL_1];
     for _ in 0..BLOCK / 2 {
         words.extend([null, 0]);
     }
+    // A stable slot per physical window is shared by all title addresses that alias it. Keep the
+    // last one because mappings often report one page at a time.
+    let mut last = None;
     for m in maps {
         let from = m.at.next_multiple_of(PAGE);
         let end = (m.at + m.len) & !(PAGE - 1);
@@ -148,20 +163,36 @@ pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
             if pool_at + PAGE > m.pool_len {
                 continue;
             }
+            let width = if bounded && m.pool_len > WINDOW { WINDOW } else { CHUNK };
             let key = PairKey {
                 pool: m.pool,
                 base: m.base,
                 len: m.pool_len,
-                chunk: pool_at / CHUNK,
+                chunk: pool_at / width,
+                width,
             };
-            let Some(pair) = pairs.pair(key) else { continue };
+            let (pair, view_start) = match last {
+                Some((previous, pair, start)) if previous == key => (pair, start),
+                _ => {
+                    let choice = pairs.pair(key).map(|pair| (pair, key.chunk * width)).or_else(|| {
+                        if width == CHUNK {
+                            return None;
+                        }
+                        let chunk = pool_at / CHUNK;
+                        pairs.pair(PairKey { chunk, width: CHUNK, ..key }).map(|pair| (pair, chunk * CHUNK))
+                    });
+                    let Some((pair, start)) = choice else { continue };
+                    last = Some((key, pair, start));
+                    (pair, start)
+                }
+            };
             let l1 = (page >> 28) as usize;
             if words[l1] == 0 {
                 words[l1] = (words.len() - LEVEL_1) as u32 / BLOCK as u32;
                 words.extend((0..BLOCK / 2).flat_map(|_| [null, 0]));
             }
             let at = LEVEL_1 + words[l1] as usize * BLOCK + 2 * ((page >> 16) as usize & 0xFFF);
-            let in_view = pool_at - key.chunk * CHUNK;
+            let in_view = pool_at - view_start;
             words[at] = pair_index(first, pair);
             words[at + 1] = (page as u32).wrapping_sub(in_view as u32);
         }
@@ -196,6 +227,7 @@ pub(super) fn mapped_root_view(mapping: Option<&Mapping>, pairs: &mut Pairs, fir
         base: m.base,
         len: m.pool_len,
         chunk: pool_at / CHUNK,
+        width: CHUNK,
     };
     match pairs.pair(key) {
         Some(pair) => (pair_index(first, pair), (pool_at - key.chunk * CHUNK) as u32),
@@ -379,8 +411,9 @@ mod tests {
     /// What the lookup says an address of the title is: the pair's view and where in the pool.
     fn resolve(words: &[u32], pairs: &Pairs, va: u64) -> Option<(usize, u64)> {
         let (view, offset) = lookup(words, va)?;
-        let key = pairs.keys[((view - FIRST) / 2 - 1) as usize].unwrap();
-        Some((key.pool, key.chunk * CHUNK + u64::from(offset)))
+        let n = ((view - FIRST) / 2) as usize;
+        let key = if n < PAIRS { pairs.keys[n - 1]? } else { pairs.windows[n - PAIRS]? };
+        Some((key.pool, key.chunk * key.width + u64::from(offset)))
     }
 
     #[test]
@@ -392,7 +425,7 @@ mod tests {
             map(0x7000_0000, 0x10_0000, 1, 0x40_0000, 0x2_0000),
             map(0x20_0000_0000, 0x2_0000, 2, 0x2_0000, 0),
         ];
-        let words = build(&maps, &mut pairs, FIRST);
+        let words = build(&maps, &mut pairs, FIRST, false);
         assert_eq!(resolve(&words, &pairs, 0x12_3450_0000), Some((1, 0)));
         assert_eq!(resolve(&words, &pairs, 0x12_3450_1234), Some((1, 0x1234)));
         assert_eq!(resolve(&words, &pairs, 0x12_347F_FFFC), Some((1, 0x2F_FFFC)));
@@ -412,7 +445,7 @@ mod tests {
         let mut pairs = Pairs::default();
         let len = 3 * CHUNK + 0x3_0000;
         let at = 0x40_0000_0000u64;
-        let words = build(&[map(at, len, 5, len, 0)], &mut pairs, FIRST);
+        let words = build(&[map(at, len, 5, len, 0)], &mut pairs, FIRST, false);
         for off in [0, CHUNK - 4, CHUNK, CHUNK + 4, 2 * CHUNK + 0x1234, 3 * CHUNK + 0x2_FFFC] {
             let r = resolve(&words, &pairs, at + off).unwrap();
             assert_eq!(r, (5, off), "{off:#x}");
@@ -426,11 +459,43 @@ mod tests {
     }
 
     #[test]
+    fn bounded_views_preserve_aliases_and_keep_room_for_root_views() {
+        let mut pairs = Pairs::default();
+        let at = 0x40_0000_0000;
+        let len = 4 * WINDOW;
+        let maps = [
+            map(at, PAGE, 1, len, WINDOW - PAGE),
+            map(at + PAGE, PAGE, 1, len, 3 * WINDOW),
+            map(at + 2 * PAGE, PAGE, 1, len, WINDOW - PAGE),
+        ];
+        let words = build(&maps, &mut pairs, FIRST, true);
+        assert_eq!(pairs.windows.len(), 2);
+        assert!(pairs.keys.is_empty());
+        assert_eq!(lookup(&words, at + PAGE - 2), lookup(&words, at + 3 * PAGE - 2));
+        assert_eq!(resolve(&words, &pairs, at + PAGE - 2), Some((1, WINDOW - 2)));
+        assert_eq!(resolve(&words, &pairs, at + PAGE + 4), Some((1, 3 * WINDOW + 4)));
+        assert_eq!(Pairs::span(&pairs.windows[0].unwrap()), (0, (WINDOW + PAGE) as u32));
+        assert_eq!(root_view(&maps, &mut pairs, FIRST, at + PAGE), (FIRST + 2, (3 * WINDOW) as u32));
+
+        // If many small windows exhaust their own slots, the remaining page uses its larger
+        // view. Available title addresses still resolve to the same bytes.
+        let mut pairs = Pairs::default();
+        let total = (PAIRS + 1) as u64 * WINDOW;
+        let maps: Vec<_> = (0..=PAIRS as u64)
+            .map(|i| map(at + i * PAGE, PAGE, 1, total, i * WINDOW))
+            .collect();
+        let words = build(&maps, &mut pairs, FIRST, true);
+        assert_eq!(pairs.windows.len(), PAIRS);
+        assert_eq!(pairs.keys.len(), 1);
+        assert_eq!(resolve(&words, &pairs, at + PAIRS as u64 * PAGE + 4), Some((1, total - WINDOW + 4)));
+    }
+
+    #[test]
     fn mappings_off_the_64k_grid_leave_null_pages() {
         let mut pairs = Pairs::default();
         // From 16 KiB past a 64 KiB boundary, to a 16 KiB-aligned pool offset: the first partial
         // page is null, the four whole ones after it are not, and the last partial one is null.
-        let words = build(&[map(0x1000_4000, 0x4_C000, 1, 0x10_0000, 0x4000)], &mut pairs, FIRST);
+        let words = build(&[map(0x1000_4000, 0x4_C000, 1, 0x10_0000, 0x4000)], &mut pairs, FIRST, false);
         assert_eq!(resolve(&words, &pairs, 0x1000_4000), None);
         for va in [0x1001_0000u64, 0x1004_FFFC] {
             assert_eq!(resolve(&words, &pairs, va), Some((1, 0x4000 + va - 0x1000_4000)));
@@ -439,7 +504,7 @@ mod tests {
         assert_eq!(resolve(&words, &pairs, 0x1010_0000), None);
         // A mapping whose last page runs past the pool is null there.
         let mut pairs = Pairs::default();
-        let words = build(&[map(0x2000_0000, 0x2_0000, 1, 0x1_8000, 0)], &mut pairs, FIRST);
+        let words = build(&[map(0x2000_0000, 0x2_0000, 1, 0x1_8000, 0)], &mut pairs, FIRST, false);
         assert_eq!(resolve(&words, &pairs, 0x2000_0000), Some((1, 0)));
         assert_eq!(resolve(&words, &pairs, 0x2001_0000), None);
     }
@@ -448,17 +513,17 @@ mod tests {
     fn views_are_stable_and_bounded() {
         let mut pairs = Pairs::default();
         let a = map(0x1000_0000, 0x1_0000, 1, 0x1_0000, 0);
-        build(&[a], &mut pairs, FIRST);
+        build(&[a], &mut pairs, FIRST, false);
         let first = pairs.keys.clone();
         // The same pool at another address, and one more pool: earlier pairs keep their numbers.
-        build(&[a, map(0x2000_0000, 0x1_0000, 2, 0x1_0000, 0)], &mut pairs, FIRST);
+        build(&[a, map(0x2000_0000, 0x1_0000, 2, 0x1_0000, 0)], &mut pairs, FIRST, false);
         assert_eq!(pairs.keys[..1], first[..]);
         assert_eq!(pairs.keys.len(), 2);
         // Past the heap's reserved entries pages are null, not another pair's.
         let many: Vec<Mapping> = (0..PAIRS as u64 * 2)
             .map(|i| map(0x10_0000_0000 + i * PAGE, PAGE, 100 + i as usize, PAGE, 0))
             .collect();
-        let words = build(&many, &mut pairs, FIRST);
+        let words = build(&many, &mut pairs, FIRST, false);
         assert_eq!(pairs.keys.len(), PAIRS - 1);
         assert_eq!(resolve(&words, &pairs, 0x10_0000_0000 + 2 * PAGE).unwrap().0, 102);
         assert_eq!(resolve(&words, &pairs, 0x10_0000_0000 + (PAIRS as u64 * 2 - 1) * PAGE), None);
@@ -473,15 +538,15 @@ mod tests {
         let many: Vec<Mapping> = (0..PAIRS as u64)
             .map(|i| map(0x10_0000_0000 + i * PAGE, PAGE, 100 + i as usize, PAGE, 0))
             .collect();
-        build(&many, &mut pairs, FIRST);
+        build(&many, &mut pairs, FIRST, false);
         assert_eq!(pairs.keys.len(), PAIRS - 1);
         let fresh = map(0x20_0000_0000, PAGE, 999, PAGE, 0);
-        assert_eq!(resolve(&build(&[fresh], &mut pairs, FIRST), &pairs, 0x20_0000_0000), None);
+        assert_eq!(resolve(&build(&[fresh], &mut pairs, FIRST, false), &pairs, 0x20_0000_0000), None);
         // Pool 105 goes: its pair (6) is the new pool's, and heaps must write their pairs again.
         let epoch = pairs.epoch;
         pairs.release(105);
         assert_ne!(pairs.epoch, epoch);
-        let words = build(&[fresh], &mut pairs, FIRST);
+        let words = build(&[fresh], &mut pairs, FIRST, false);
         assert_eq!(resolve(&words, &pairs, 0x20_0000_0010), Some((999, 0x10)));
         assert_eq!(lookup(&words, 0x20_0000_0000).unwrap().0, pair_index(FIRST, 6));
         assert_eq!(pairs.keys.len(), PAIRS - 1);
