@@ -1075,6 +1075,16 @@ impl<B: GraphicsBackend> NativeList<B> {
         );
     }
 
+    /// Whether setting root `slot` would replace a descriptor table holding an `Rc<NativeHeap>`.
+    pub fn root_slot_is_table(&self, compute: bool, slot: usize) -> bool {
+        let root = if compute {
+            &self.state.compute_root
+        } else {
+            &self.state.graphics_root
+        };
+        matches!(root.get(slot), Some(Some(Root::Table(..))))
+    }
+
     /// `SetComputeRoot32BitConstant(s)` / `SetGraphicsRoot32BitConstant(s)` at `offset` words into
     /// the parameter: the words before it keep what was set (zero if nothing was).
     pub fn set_root_constants_at(&mut self, compute: bool, slot: usize, offset: usize, words: &[u32]) {
@@ -1095,14 +1105,16 @@ impl<B: GraphicsBackend> NativeList<B> {
         } else {
             &mut self.state.graphics_root
         };
-        let mut all = match root.get(slot) {
-            Some(Some(Root::Constants(c))) => c.clone(),
-            _ => Vec::new(),
-        };
-        if all.len() < offset + words.len() {
-            all.resize(offset + words.len(), 0);
+        let end = offset + words.len();
+        if let Some(Some(Root::Constants(all))) = root.get_mut(slot) {
+            if all.len() < end {
+                all.resize(end, 0);
+            }
+            all[offset..end].copy_from_slice(words);
+            return;
         }
-        all[offset..offset + words.len()].copy_from_slice(words);
+        let mut all = vec![0u32; end];
+        all[offset..end].copy_from_slice(words);
         set(root, slot, Root::Constants(all));
     }
 
@@ -1581,5 +1593,41 @@ mod limit_tests {
         assert!(root.is_empty());
         set::<Metal>(&mut root, 2, Root::Constants(vec![0; MAX_ROOT_CONSTANTS]));
         assert_eq!(root.len(), 3);
+    }
+
+    #[test]
+    fn root_constants_at_update_in_place_and_report_table_slots() {
+        use crate::native::host::NativeHost;
+        use victory_backend::resources::HeapKind;
+
+        let Ok(metal) = Metal::new() else { return };
+        let host = NativeHost::new(metal);
+        let heap = host.heap(HeapKind::Resource, 0x2000, 4).unwrap();
+        let mut list = NativeList::default();
+
+        assert!(!list.root_slot_is_table(false, 1));
+        list.set_graphics_root_table(1, &heap, 2);
+        assert!(list.root_slot_is_table(false, 1));
+
+        // Overwriting a table slot replaces it with Constants (not a table).
+        list.set_root_constants_at(false, 1, 2, &[11, 22]);
+        assert!(!list.root_slot_is_table(false, 1));
+        assert!(matches!(
+            &list.state.graphics_root[1],
+            Some(Root::Constants(w)) if w.as_slice() == [0, 0, 11, 22]
+        ));
+
+        // Extending and patching inside an existing Constants slot updates in place.
+        list.set_root_constants_at(false, 1, 1, &[99]);
+        list.set_root_constants_at(false, 1, 4, &[33]);
+        assert!(matches!(
+            &list.state.graphics_root[1],
+            Some(Root::Constants(w)) if w.as_slice() == [0, 99, 11, 22, 33]
+        ));
+
+        // Compute table slots report independently from graphics slots.
+        list.set_compute_root_table(0, &heap, 1);
+        assert!(list.root_slot_is_table(true, 0));
+        assert!(!list.root_slot_is_table(false, 0));
     }
 }

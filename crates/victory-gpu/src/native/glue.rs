@@ -9,12 +9,11 @@
 //! work and fence values along.
 
 use super::memory::{PoolObserver, PoolTable};
-use super::state::Graphics;
 use super::title::{Guessed, Pipe, TargetFormats, Title, TitleList, Wait};
 use crate::object::This;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use victory_backend::resources::HeapKind;
 use victory_metal::metal::Metal;
 
@@ -172,6 +171,18 @@ pub(crate) fn with_list<R>(
         let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
         f(t, &mut list)
     })
+}
+
+/// Runs `f` on a title list's recording without acquiring `TITLE`.
+///
+/// Safety: `f` must not touch `MetalTitle` or clone/drop any non-thread-safe `Rc`.
+fn with_list_only<R>(this: This, f: impl FnOnce(&mut MetalList) -> R) -> Option<R> {
+    if this.is_null() {
+        return None;
+    }
+    let list = crate::list::native(this);
+    let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut list))
 }
 
 // --- queues and fences ---
@@ -781,7 +792,7 @@ pub(crate) fn pipeline_released(pipeline: This) {
     let key = pipeline as usize;
     with_title(|t| {
         t.pipelines.remove(&key);
-        t.console_pipes.retain(|(k, _), _| *k != key);
+        t.console_pipes.remove(&key);
         t.thread_pipes.remove(&key);
     });
 }
@@ -898,19 +909,19 @@ pub(crate) fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil
 
 /// Shader-visible descriptor heaps by address range: start, end, sampler heap, count. The host
 /// heap is made when a list first names the heap, from what the title wrote by then.
-static HEAPS: Mutex<Vec<(u64, u64, bool, usize)>> = Mutex::new(Vec::new());
+static HEAPS: RwLock<Vec<(u64, u64, bool, usize)>> = RwLock::new(Vec::new());
 
 pub(crate) fn heap_created(start: u64, samplers: bool, count: usize) {
     let step = if samplers { 16 } else { 32 };
     HEAPS
-        .lock()
+        .write()
         .unwrap_or_else(|e| e.into_inner())
         .push((start, start + step * count as u64, samplers, count));
 }
 
 pub(crate) fn heap_released(start: u64) {
     HEAPS
-        .lock()
+        .write()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|h| h.0 != start);
     with_title(|t| t.host.drop_heap(start));
@@ -922,7 +933,7 @@ fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHea
         return Some(found);
     }
     let (start, _, samplers, count) = HEAPS
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .copied()
@@ -948,55 +959,85 @@ fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHea
     }
 }
 
+fn mirror_entry(t: &mut MetalTitle, handle: u64) {
+    let view = crate::descriptor::view(handle);
+    match &view {
+        // A texture the title placed in its own memory has no resource object: the host
+        // makes one the first time a view names it.
+        Some(crate::descriptor::View::Placed(unordered, res, d)) if res[0] > 1 => {
+            let address = u64::from(d[10]) | u64::from(d[11]) << 32;
+            let key = super::textures::placed_key(address, &res);
+            if !t.host.knows(key)
+                && let Some(info) = crate::resource::placed_info(address, &res)
+                && let Some((pool, _)) = t.host.memory().resolve(address, 1)
+            {
+                t.texture_placed(address, key, pool.id, info.size);
+                if !t.alias_placed(address, key, &info) {
+                    t.texture_created(key, info);
+                    // An unordered view is written by the GPU: made now, whatever is lazy.
+                    if *unordered {
+                        t.realize(key);
+                    } else {
+                        t.name_for_view(key);
+                    }
+                }
+            }
+        }
+        // A view of a texture object that no list has used yet.
+        Some(crate::descriptor::View::Shader(r, _)) => {
+            t.name_for_view(*r);
+        }
+        Some(crate::descriptor::View::Unordered(r, ..)) => {
+            t.realize(*r);
+        }
+        _ => {}
+    }
+    if let Err(e) = t.host.mirror_with_view(handle, view) {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 3000 {
+            tracing::info!(error = %e, handle = format!("{handle:#x}"), "a descriptor was not mirrored");
+        }
+    }
+}
+
 /// The title wrote a view at `handle` (the call `descriptor::mirror` is on Windows).
 /// Non-shader-visible staging descriptors never leave the title's CPU heaps until copied or
 /// written into a shader-visible heap (`HEAPS`), so skipping them here avoids premature texture
 /// realization and `deferred` bloat across ~24k world-streaming staging views.
 pub(crate) fn mirror(handle: u64) {
     let shader_visible = HEAPS
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .any(|h| (h.0..h.1).contains(&handle));
     if !shader_visible {
         return;
     }
+    with_title(|t| mirror_entry(t, handle));
+}
+
+/// Batched [`mirror`] across a contiguous range copied into a descriptor heap (`copy_simple`).
+pub(crate) fn mirror_range(start: u64, count: u32, step: u64) {
+    if count == 0 || step == 0 {
+        return;
+    }
+    let Some(end) = u64::from(count).checked_mul(step).and_then(|len| start.checked_add(len)) else {
+        return;
+    };
+    let overlap = HEAPS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|h| h.0 < end && start < h.1);
+    if !overlap {
+        return;
+    }
     with_title(|t| {
-        match crate::descriptor::view(handle) {
-            // A texture the title placed in its own memory has no resource object: the host
-            // makes one the first time a view names it.
-            Some(crate::descriptor::View::Placed(unordered, res, d)) if res[0] > 1 => {
-                let address = u64::from(d[10]) | u64::from(d[11]) << 32;
-                let key = super::textures::placed_key(address, &res);
-                if !t.host.knows(key)
-                    && let Some(info) = crate::resource::placed_info(address, &res)
-                    && let Some((pool, _)) = t.host.memory().resolve(address, 1)
-                {
-                    t.texture_placed(address, key, pool.id, info.size);
-                    if !t.alias_placed(address, key, &info) {
-                        t.texture_created(key, info);
-                        // An unordered view is written by the GPU: made now, whatever is lazy.
-                        if unordered {
-                            t.realize(key);
-                        } else {
-                            t.name_for_view(key);
-                        }
-                    }
-                }
-            }
-            // A view of a texture object that no list has used yet.
-            Some(crate::descriptor::View::Shader(r, _)) => {
-                t.name_for_view(r);
-            }
-            Some(crate::descriptor::View::Unordered(r, ..)) => {
-                t.realize(r);
-            }
-            _ => {}
-        }
-        if let Err(e) = t.host.mirror(handle) {
-            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if N.fetch_add(1, Ordering::Relaxed) < 3000 {
-                tracing::info!(error = %e, handle = format!("{handle:#x}"), "a descriptor was not mirrored");
+        let heaps = HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        for i in 0..u64::from(count) {
+            let handle = start + i * step;
+            if heaps.iter().any(|h| (h.0..h.1).contains(&handle)) {
+                mirror_entry(t, handle);
             }
         }
     });
@@ -1005,7 +1046,7 @@ pub(crate) fn mirror(handle: u64) {
 // --- list recording ---
 
 pub(crate) fn set_pipeline(this: This, pipeline: This) {
-    with_list(this, |_, l| l.pipeline = pipeline as usize);
+    with_list_only(this, |l| l.pipeline = pipeline as usize);
 }
 
 /// The host pipeline of title pipeline `key` for a draw into `targets`, made at first use. A
@@ -1014,8 +1055,9 @@ fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats) -> Pipe<Metal> 
     if let Some(p) = t.pipelines.get(&key) {
         return p.clone();
     }
-    let console_key = (key, targets.clone());
-    if let Some(p) = t.console_pipes.get(&console_key) {
+    if let Some(variants) = t.console_pipes.get(&key)
+        && let Some((_, p)) = variants.iter().find(|(tf, _)| tf == targets)
+    {
         return p.clone();
     }
     // A cold first world frame binds ~1,300 pipelines; translating them all here holds the frame
@@ -1046,7 +1088,10 @@ fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats) -> Pipe<Metal> 
         return made;
     }
     if console {
-        t.console_pipes.insert(console_key, made.clone());
+        t.console_pipes
+            .entry(key)
+            .or_default()
+            .push((targets.clone(), made.clone()));
     } else {
         t.pipelines.insert(key, made.clone());
     }
@@ -1545,32 +1590,30 @@ fn make_host_pipe(
     let integer = graphics.as_ref().and_then(|g| g.color_formats().ok()).map_or(0, |c| super::shaders::integer_targets(&c));
     let mut hosts = Vec::new();
     for (stage, shader) in &stages {
-        if frame_left().is_zero() && !shader.native_ready() {
-            crate::pipeline::prewarm_next(shader);
-            t.shaders.put_off += 1;
-            let n = PUT_OFF.fetch_add(1, Ordering::Relaxed) + 1;
-            if n.is_power_of_two() {
-                tracing::info!(
-                    frame = crate::frame::current(),
-                    put_off = n,
-                    "pipelines put off for their translations so far"
-                );
+        let made = if *stage == "pixel" && integer != 0 {
+            if frame_left().is_zero() && !shader.targets_cached(integer) {
+                let s = shader.clone();
+                put_off(format!("{} targets {integer}", s.hash), move || drop(s.translate_targets(integer)));
+                // Counted as put off, so `pipe` does not keep the refusal.
+                t.shaders.put_off += 1;
+                return Pipe::Refused;
             }
-            return Pipe::Refused;
-        }
-        let made = shader.native().map(Arc::clone).map_err(str::to_owned);
-        let made = match made {
-            Ok(_) if *stage == "pixel" && integer != 0 => {
-                if frame_left().is_zero() && !shader.targets_cached(integer) {
-                    let s = shader.clone();
-                    put_off(format!("{} targets {integer}", s.hash), move || drop(s.translate_targets(integer)));
-                    // Counted as put off, so `pipe` does not keep the refusal.
-                    t.shaders.put_off += 1;
-                    return Pipe::Refused;
+            shader.translate_targets(integer).map_err(|e| format!("integer targets {integer:#b}: {e}"))
+        } else {
+            if frame_left().is_zero() && !shader.native_ready() {
+                crate::pipeline::prewarm_next(shader);
+                t.shaders.put_off += 1;
+                let n = PUT_OFF.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!(
+                        frame = crate::frame::current(),
+                        put_off = n,
+                        "pipelines put off for their translations so far"
+                    );
                 }
-                shader.translate_targets(integer).map_err(|e| format!("integer targets {integer:#b}: {e}"))
+                return Pipe::Refused;
             }
-            made => made,
+            shader.native().map(Arc::clone).map_err(str::to_owned)
         };
         match made {
             Ok(h) => hosts.push((*stage, h)),
@@ -1705,7 +1748,7 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
 
 /// `IASetPrimitiveTopology`.
 pub(crate) fn topology(this: This, topology: u32) {
-    with_list(this, |_, l| l.topology = topology);
+    with_list_only(this, |l| l.topology = topology);
 }
 
 /// `RSSetViewports`: the first one.
@@ -1716,7 +1759,7 @@ pub(crate) fn viewports(this: This, first: Option<[f32; 6]>) {
             tracing::info!(?first, "viewport set");
         }
     }
-    with_list(this, |_, l| {
+    with_list_only(this, |l| {
         l.list.set_viewport(first.map(|v| victory_backend::resources::Viewport {
             x: v[0],
             y: v[1],
@@ -1730,20 +1773,20 @@ pub(crate) fn viewports(this: This, first: Option<[f32; 6]>) {
 
 /// `RSSetScissorRects`: the first one (left, top, right, bottom).
 pub(crate) fn scissors(this: This, first: Option<[i32; 4]>) {
-    with_list(this, |_, l| l.list.set_scissor(first));
+    with_list_only(this, |l| l.list.set_scissor(first));
 }
 
 pub(crate) fn blend_factor(this: This, factor: Option<[f32; 4]>) {
-    with_list(this, |_, l| l.list.set_blend_factor(factor.unwrap_or([1.0; 4])));
+    with_list_only(this, |l| l.list.set_blend_factor(factor.unwrap_or([1.0; 4])));
 }
 
 pub(crate) fn stencil_ref(this: This, reference: u32) {
-    with_list(this, |_, l| l.list.set_stencil_ref(reference));
+    with_list_only(this, |l| l.list.set_stencil_ref(reference));
 }
 
 /// `IASetIndexBuffer`: the buffer's address and whether its indices are 32 bits.
 pub(crate) fn index_buffer(this: This, view: Option<(u64, bool)>) {
-    with_list(this, |_, l| match view {
+    with_list_only(this, |l| match view {
         Some((address, wide)) => l.list.set_index_buffer(address, wide),
         None => l.list.clear_index_buffer(),
     });
@@ -1758,7 +1801,7 @@ pub(crate) struct VertexBufferView {
 }
 
 pub(crate) fn vertex_buffers(this: This, start: u32, count: u32, views: &[VertexBufferView]) {
-    with_list(this, |_, l| {
+    with_list_only(this, |l| {
         for i in 0..count as usize {
             let slot = start as usize + i;
             let (address, stride) = match views.get(i) {
@@ -1776,8 +1819,12 @@ pub(crate) fn vertex_buffers(this: This, start: u32, count: u32, views: &[Vertex
 
 /// The host pipeline of a guessed pipeline for the targets and vertex buffers the list has bound.
 fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool) -> Pipe<Metal> {
-    let key = format!("{:?}{rect}", l.strides);
-    if let Some(p) = g.made.borrow().get(&key) {
+    if let Some((_, _, p)) = g
+        .made
+        .borrow()
+        .iter()
+        .find(|(s, r, _)| *r == rect && s.as_slice() == l.strides.as_slice())
+    {
         return p.clone();
     }
     // As in `pipe`: past the frame's budget, a translation not made yet goes to a worker and the
@@ -1808,20 +1855,30 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool) -> P
         super::state::texcoords(&ps.dxil, victory_shader::FourCC::ISG1)
             & !super::state::texcoords(&base_vs.dxil, victory_shader::FourCC::OSG1)
     });
-    let widened = if extra != 0 {
+    let ps_halves = g.ps.as_ref().map_or(0, |ps| {
+        super::state::halves(&ps.dxil, victory_shader::FourCC::ISG1)
+    });
+    let extra_halves = if ps_halves & !super::state::halves(&base_vs.dxil, victory_shader::FourCC::OSG1) != 0 {
+        ps_halves
+    } else {
+        0
+    };
+    let widened = if extra != 0 || extra_halves != 0 {
         let mut copy = [0u8; 32];
         for &(orig, new) in g.ps.as_ref().map_or(&[][..], |ps| &ps.splits[..]) {
             if orig < 32 && new < 32 {
                 copy[new as usize] = orig as u8 + 1;
             }
         }
-        if frame_left().is_zero() && !g.vs_source.extra_cached(rect, extra, copy) {
+        if frame_left().is_zero() && !g.vs_source.extra_cached(rect, extra, extra_halves, copy) {
             let s = g.vs_source.clone();
             t.shaders.put_off += 1;
-            put_off(format!("{} {rect} {extra} {copy:?}", s.hash), move || drop(s.translate_extra(rect, extra, copy)));
+            put_off(format!("{} {rect} {extra} {extra_halves} {copy:?}", s.hash), move || {
+                drop(s.translate_extra(rect, extra, extra_halves, copy))
+            });
             return Pipe::Refused;
         }
-        match g.vs_source.translate_extra(rect, extra, copy) {
+        match g.vs_source.translate_extra(rect, extra, extra_halves, copy) {
             Ok(h) => Some(h),
             Err(e) => {
                 t.refused_translation(&g.name, format!("extra outputs: {e}"));
@@ -1843,7 +1900,7 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool) -> P
         if tracing_targets() {
             tracing::info!(name = %g.name, ?state, depth_test = ?state.depth_test(), stencil = ?state.stencil(), cull = ?state.cull(), color = ?state.color_state(), "guessed pipeline state");
         }
-        g.made.borrow_mut().insert(key, made.clone());
+        g.made.borrow_mut().push((l.strides.clone(), rect, made.clone()));
     }
     made
 }
@@ -1879,8 +1936,7 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<b
     // pipeline has no fourth-corner shader translation, so it falls back to its supplied vertices
     // drawn as triangles rather than issuing 4-vertex instanced strips.
     let rect = l.topology == 17;
-    let targets = l.targets.clone();
-    let (made, rect) = match pipe(t, l.pipeline, &targets) {
+    let (made, rect) = match pipe(t, l.pipeline, &l.targets) {
         Pipe::Guess(g) => (guess(t, l, &g, rect), rect),
         p if rect => {
             if env_set!("VICTORY_TRACE_RECTS") {
@@ -2166,20 +2222,43 @@ pub(crate) fn execute_indirect(
 }
 
 pub(crate) fn root_constants(this: This, compute: bool, slot: u32, offset: u32, words: &[u32]) {
-    with_list(this, |_, l| {
+    let fell_back = with_list_only(this, |l| {
+        if l.list.root_slot_is_table(compute, slot as usize) {
+            return true;
+        }
         l.list
-            .set_root_constants_at(compute, slot as usize, offset as usize, words)
+            .set_root_constants_at(compute, slot as usize, offset as usize, words);
+        false
     });
+    if fell_back == Some(true) {
+        with_list(this, |_, l| {
+            l.list
+                .set_root_constants_at(compute, slot as usize, offset as usize, words)
+        });
+    }
 }
 
 pub(crate) fn root_view(this: This, compute: bool, slot: u32, address: u64) {
-    with_list(this, |_, l| {
-        if compute {
-            l.list.set_compute_root_view(slot as usize, address)
-        } else {
-            l.list.set_graphics_root_view(slot as usize, address)
+    let fell_back = with_list_only(this, |l| {
+        if l.list.root_slot_is_table(compute, slot as usize) {
+            return true;
         }
+        if compute {
+            l.list.set_compute_root_view(slot as usize, address);
+        } else {
+            l.list.set_graphics_root_view(slot as usize, address);
+        }
+        false
     });
+    if fell_back == Some(true) {
+        with_list(this, |_, l| {
+            if compute {
+                l.list.set_compute_root_view(slot as usize, address)
+            } else {
+                l.list.set_graphics_root_view(slot as usize, address)
+            }
+        });
+    }
 }
 
 pub(crate) fn root_table(this: This, compute: bool, slot: u32, handle: u64) {
@@ -2235,7 +2314,7 @@ pub(crate) fn copy_buffer(this: This, dst: (This, u64), src: (This, u64), len: u
 
 /// `CopyMemoryToMemoryX` and buffer copies: title addresses.
 pub(crate) fn copy_memory(this: This, dst: u64, src: u64, len: u64) {
-    with_list(this, |_, l| {
+    with_list_only(this, |l| {
         l.list.copy_buffer_region(dst, src, len as usize);
     });
 }
@@ -2626,7 +2705,7 @@ pub(crate) fn write_value(this: This, address: u64, value: u64, bytes: usize) ->
         let inside = pools().resolve(address, bytes as u64).is_some();
         tracing::warn!("list write {value:#x} ({bytes} bytes) at {address:#x}, in a pool: {inside}, list {this:p}");
     }
-    with_list(this, |_, l| l.list.write_value(address, value, bytes)).is_some()
+    with_list_only(this, |l| l.list.write_value(address, value, bytes)).is_some()
 }
 
 /// A wait for a memory value, recorded at the current position of the list.
@@ -2634,7 +2713,7 @@ pub(crate) fn wait_value(this: This, w: Wait) {
     if env_set!("VICTORY_TRACE_WRITES") {
         tracing::warn!("list wait at {:#x} cmp {} ref {:#x}, list {this:p}", w.address, w.comparison, w.reference);
     }
-    with_list(this, |_, l| l.wait(w));
+    with_list_only(this, |l| l.wait(w));
 }
 
 /// `Reset`: forgets what was recorded (the host objects it named go with it, under the lock).

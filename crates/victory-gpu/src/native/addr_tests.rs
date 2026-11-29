@@ -718,8 +718,8 @@ fn a_pixel_wave_maximum_read_at_its_last_lane_is_drawn() {
 /// A guessed vertex shader reads its positions through a buffer descriptor built around the address
 /// in its root constants: the page table is bound for the vertex stage. Read as zeros (no table),
 /// the triangle would have no area and nothing would be drawn.
-#[test]
-fn guessed_vertex_buffer_reads_the_pool() {
+/// Shared helper for graphics vertex-buffer page-table reads (guessed or described state).
+fn check_vertex_buffer_pool_draw(guessed: bool) {
     let vertex = [
         0x8004_9000, // s_add_u32 s4, s0, 16
         0x8205_8080, // s_addc_u32 s5, 0, 0
@@ -753,12 +753,16 @@ fn guessed_vertex_buffer_reads_the_pool() {
     let ps = translate(HwStage::Ps, &pixel, &[0; 0x10]);
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);
-    // VA_B + 16: a triangle over the whole target.
-    f.put(16, &[-1.0f32, -1.0, 3.0, -1.0, -1.0, 3.0]);
+    // CW triangle over the whole target so it is front-facing under default back-face culling too.
+    f.put(16, &[-1.0f32, -1.0, -1.0, 3.0, 3.0, -1.0]);
 
-    let state = Graphics::guess_base()
-        .for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
-    let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "computed vertex") else {
+    let state = if guessed {
+        Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false)
+    } else {
+        Graphics::default().with_targets(vec![Format::Rgba8Unorm], None)
+    };
+    assert_eq!(state.is_guessed(), guessed);
+    let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "pool vertex") else {
         panic!("{:?}", t.shaders);
     };
     let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
@@ -777,6 +781,18 @@ fn guessed_vertex_buffer_reads_the_pool() {
         assert_eq!(p, [255, 128, 128, 255]);
     }
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
+
+#[test]
+fn guessed_vertex_buffer_reads_the_pool() {
+    check_vertex_buffer_pool_draw(true);
+}
+
+/// A described (non-guessed) graphics pipeline (`!g.is_guessed()`) whose vertex shader reads
+/// title memory through the page table gets the page table bound and draws from the pool.
+#[test]
+fn described_graphics_pipeline_reads_the_pool() {
+    check_vertex_buffer_pool_draw(false);
 }
 
 /// A vertex shader fetching its positions through a root SRV (Grand Theft Auto VI's vertex fetch)

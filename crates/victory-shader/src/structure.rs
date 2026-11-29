@@ -1233,8 +1233,18 @@ impl<'a> Lanes<'a> {
         }
         let &(b, i) = self.defs.get(&v)?;
         let inst = &self.p.blocks[b].insts[i];
+        let xored = || {
+            let writes_exec = inst.write(Reg::S(EXEC)).is_some()
+                || (self.p.wave64 && inst.write(Reg::S(EXEC + 1)).is_some());
+            if writes_exec {
+                return None;
+            }
+            let half = inst.writes.iter().position(|&(_, x)| x == v)? as u8;
+            let def = |x: Value| self.defs.get(&x).map(|&(db, di)| &self.p.blocks[db].insts[di]);
+            xored_back(inst, half, def)
+        };
         if !self.p.wave64 {
-            return self.wave32_pair_copy(inst, v);
+            return self.wave32_pair_copy(inst, v).or_else(xored);
         }
         let Fields::Sop { src, .. } = &inst.fields else {
             return None;
@@ -1250,7 +1260,7 @@ impl<'a> Lanes<'a> {
             ("s_or_b32" | "s_xor_b32", [a, c]) if Self::half_const(c) == Some(0) => scalar(a),
             ("s_or_b32" | "s_xor_b32", [a, c]) if Self::half_const(a) == Some(0) => scalar(c),
             ("s_andn2_b32", [a, c]) if Self::half_const(c) == Some(0) => scalar(a),
-            _ => None,
+            _ => xored(),
         }
     }
 
@@ -1544,6 +1554,17 @@ impl<'a> Lanes<'a> {
             return None;
         }
         let (lo, hi) = (self.defs.get(&k.0).copied(), self.defs.get(&k.1).copied());
+        if let Some(src) = self.copy_key(k) {
+            let def = |d: Option<(usize, usize)>| d.map(|(b, i)| &self.p.blocks[b].insts[i]);
+            let exec_write = |d: Option<(usize, usize)>, v: Value| {
+                def(d).is_some_and(|i| {
+                    i.write(Reg::S(EXEC)) == Some(v) || i.write(Reg::S(EXEC + 1)) == Some(v)
+                })
+            };
+            if !exec_write(lo, k.0) && !exec_write(hi, k.1) {
+                return self.try_known(src, depth - 1);
+            }
+        }
         if let (Some(at), Some(hi_at)) = (lo, hi)
             && at == hi_at
         {
@@ -1682,7 +1703,13 @@ impl<'a> Lanes<'a> {
             // A mask spilled to VGPR lanes and read back: the same mask.
             (None, (Some(rlo), Some(rhi))) => self.mask((rlo, rhi)),
             (None, _) => {
-                if let (Some(at), Some(hi_at)) = (lo, hi)
+                if let Some(src) = self.copy_key(k) {
+                    // The last XOR of a swap (also of a pair a 32-lane program swaps with
+                    // `s_xor_b64`): the mask it gives back, bit for bit. Must precede `sop` so
+                    // XORing back out of a mixed (data ^ mask) intermediate keeps data's origin.
+                    let (m, d) = self.mask(src);
+                    (m, d || exec_w)
+                } else if let (Some(at), Some(hi_at)) = (lo, hi)
                     && at == hi_at
                     && let Some(r) = def(lo).and_then(|i| self.sop(i))
                     && let Some((_, m)) = r.dst
@@ -1695,11 +1722,6 @@ impl<'a> Lanes<'a> {
                 } else if p.wave64
                     && let Some((m, d)) = self.split_wave64(k, 16)
                 {
-                    (m, d || exec_w)
-                } else if let Some(src) = self.copy_key(k) {
-                    // The last XOR of a swap (also of a pair a 32-lane program swaps with
-                    // `s_xor_b64`): the mask it gives back, bit for bit. (Moves are `sop`'s.)
-                    let (m, d) = self.mask(src);
                     (m, d || exec_w)
                 } else {
                     let born = self.born(k.0);
@@ -2222,6 +2244,31 @@ impl<'a> Lanes<'a> {
                     }
                 }
                 if (takes_mask || touches_exec)
+                    && inst.write(Reg::S(EXEC)).is_none()
+                    && (!self.p.wave64 || inst.write(Reg::S(EXEC + 1)).is_none())
+                    && let Some(Operand::Scalar { code, .. }) = *dst
+                    && code != NULL
+                    && let Some(dst_k) = self.key(|r| inst.write(r), code)
+                    && let Some(src_k) = self.copy_key(dst_k)
+                {
+                    let u = self.unwrap_key(src_k);
+                    let phi = self.phis.contains_key(&u.0) || self.phis.contains_key(&u.1);
+                    if self.derives_mask(u, 8) || (phi && !self.joins_loaded(u) && self.mask(u).1)
+                    {
+                        let (m, d) = self.mask(u);
+                        if d {
+                            self.masks.insert(dst_k, m);
+                            if exec.is_some_and(|e| self.b.implies(m, e)) {
+                                self.active.insert(dst_k.0);
+                            }
+                            if let Some(scc) = inst.write(Reg::Scc) {
+                                self.scc_lane.insert(scc, m);
+                            }
+                        }
+                    }
+                    return;
+                }
+                if (takes_mask || touches_exec)
                     && let Some(r) = self.sop(inst).filter(|r| r.derived)
                 {
                     for (k, m) in r.dst.into_iter().chain(r.exec) {
@@ -2345,15 +2392,41 @@ impl<'a> Lanes<'a> {
     /// that the other paths leave a stale lane mask in place of (a register
     /// reused after a branch), so operations on it are no mask operations.
     fn joins_loaded(&self, k: Key) -> bool {
-        [k.0, k.1].iter().any(|v| {
-            self.phis.get(v).is_some_and(|&(b, i)| {
-                self.p.blocks[b].phis[i].args.iter().any(|a| {
-                    self.defs.get(a).is_some_and(|&(db, di)| {
-                        matches!(self.p.blocks[db].insts[di].fields, Fields::Smem { .. })
-                    })
-                })
-            })
-        })
+        let mut seen = Set::default();
+        let mut work = Vec::new();
+        for v in [k.0, k.1] {
+            if self.phis.contains_key(&v) && seen.insert(v) {
+                work.push(v);
+            }
+        }
+        let def = |x: Value| self.defs.get(&x).map(|&(b, i)| &self.p.blocks[b].insts[i]);
+        while let Some(v) = work.pop() {
+            if seen.len() > 128 {
+                break;
+            }
+            if let Some(&(b, i)) = self.phis.get(&v) {
+                for &a in &self.p.blocks[b].phis[i].args {
+                    if seen.insert(a) {
+                        work.push(a);
+                    }
+                }
+            } else if let Some(&s) = self.restored.get(&v) {
+                if seen.insert(s) {
+                    work.push(s);
+                }
+            } else if let Some(&(db, di)) = self.defs.get(&v) {
+                let inst = &self.p.blocks[db].insts[di];
+                if matches!(inst.fields, Fields::Smem { .. }) {
+                    return true;
+                }
+                if let Some(s) = copied(inst, v, def)
+                    && seen.insert(s)
+                {
+                    work.push(s);
+                }
+            }
+        }
+        false
     }
 
     /// The `s_andn2` updating a pixel's live mask before `inst` branches to a
@@ -3567,6 +3640,63 @@ mod tests {
         let s = structure(&p).unwrap();
         let phi = p.blocks[2].phis.iter().find(|ph| ph.reg == Reg::S(8)).unwrap().value;
         assert!(!s.masks.contains_key(&phi));
+    }
+
+    #[test]
+    fn xored_back_data_swapped_with_mask_stays_data() {
+        let p = build(
+            &[
+                0xD4C4_000A,
+                0x0002_0090, // v_cmp_gt_u32 s10, 16, v0 (mask)
+                0xBF06_8000, // s_cmp_eq_u32 s0, 0
+                0xBE94_03FD, // s_mov_b32 s20, src_scc (data)
+                0x890A_140A, // s_xor_b32 s10, s10, s20
+                0x8914_140A, // s_xor_b32 s20, s10, s20
+                0x890A_140A, // s_xor_b32 s10, s10, s20 (s10: restored s20 data)
+                0xBF01_800A, // s_cmp_lg_i32 s10, 0
+                0xBF84_0001, // s_cbranch_scc0 end
+                0x7E02_0281, // v_mov_b32 v1, 1
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let s = structure(&p).unwrap();
+        let swapped = p.blocks[0].insts[5].write(Reg::S(10)).unwrap();
+        let scc = p.blocks[0].insts[6].write(Reg::Scc).unwrap();
+        assert!(!s.masks.contains_key(&swapped));
+        assert!(matches!(
+            s.exits[0],
+            LaneExit::Branch { when, .. }
+                if matches!(s.bools.node(when), Some((Atom::Uniform(u), ..)) if u == scc)
+        ));
+    }
+
+    #[test]
+    fn joins_loaded_across_nested_phis_does_not_pollute_masks() {
+        let p = build(
+            &[
+                0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                0xBE81_036A, // s_mov_b32 s1, vcc_lo (stale mask)
+                0xBF06_8004, // s_cmp_eq_u32 s4, 0
+                0xBF85_0002, // s_cbranch_scc1 join1 (+2 -> word 6)
+                0xF400_0041,
+                0xFA00_0000, // s_load_dword s1, s[2:3], 0 (loaded data)
+                0xBF06_8005, // join1: s_cmp_eq_u32 s5, 0
+                0xBF85_0001, // s_cbranch_scc1 join2 (+1 -> word 9)
+                0x7E04_0282, // v_mov_b32 v2, 2
+                0xBF01_8001, // join2: s_cmp_lg_i32 s1, 0
+                0xBF84_0001, // s_cbranch_scc0 end
+                0x7E06_0280, // v_mov_b32 v3, 0
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let s = structure(&p).unwrap();
+        for phi in p.blocks.iter().flat_map(|b| &b.phis) {
+            if phi.reg == Reg::S(1) {
+                assert!(!s.masks.contains_key(&phi.value), "polluted {:?}", phi.value);
+            }
+        }
     }
 
     #[test]

@@ -94,6 +94,11 @@ impl HeapAllocs {
     }
 }
 
+type RetiredAllocs = (
+    std::collections::HashMap<usize, Res>,
+    Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
+);
+
 pub struct Heap {
     buf: Retained<ProtocolObject<dyn MTLBuffer>>,
     kind: HeapKind,
@@ -110,6 +115,12 @@ pub struct Heap {
     /// `refs` entry is dropped, and without a set all of them are named in one batched call.
     allocs: RefCell<HeapAllocs>,
     /// Residency set holding the heap buffer and everything its entries name.
+    /// Allocations removed from `set` since the last `set.commit()`.
+    ///
+    /// `MTLResidencySet` does not retain allocations, so detaching in `heap_entry` keeps the last
+    /// host `Res` / texture view here until `use_heap_cb` or `Heap::drop` commits the set, instead
+    /// of calling `set.commit()` on every overwritten descriptor slot.
+    retired: RefCell<RetiredAllocs>,
     set: Option<Retained<ProtocolObject<dyn MTLResidencySet>>>,
     dirty: Cell<bool>,
     /// The set asked to stay resident (`VICTORY_METAL_REQUEST_RESIDENCY`): it ends that when dropped.
@@ -119,7 +130,7 @@ pub struct Heap {
 impl Drop for Heap {
     fn drop(&mut self) {
         // MTLResidencySet does not retain allocations: detach everything and commit before
-        // `buf` and `refs` are dropped.
+        // `buf`, `refs` and `retired` are dropped.
         if let Some(set) = self.set.take() {
             if self.requested {
                 crate::metal::residency_timed("end", Some(&set), || set.endResidency());
@@ -127,6 +138,9 @@ impl Drop for Heap {
             set.removeAllAllocations();
             crate::metal::residency_timed("drop_commit", Some(&set), || set.commit());
         }
+        let mut retired = self.retired.borrow_mut();
+        retired.0.clear();
+        retired.1.clear();
     }
 }
 
@@ -597,6 +611,14 @@ impl Metal {
                 if heap.allocs.borrow_mut().insert(r.clone())
                     && let Some(set) = &heap.set
                 {
+                    let ptr = (&*r as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize;
+                    // If `r` was queued for removal since the last commit, flush the pending commit
+                    // before re-adding it so `removeAllocation` + `addAllocation` order never
+                    // depends on `MTLResidencySet` batch coalescing rules.
+                    let had_pending_remove = heap.retired.borrow().0.contains_key(&ptr);
+                    if had_pending_remove {
+                        Self::commit_heap_set(heap, set, "add_commit");
+                    }
                     set.addAllocation(ProtocolObject::from_ref(&*r));
                     heap.dirty.set(true);
                 }
@@ -614,12 +636,38 @@ impl Metal {
             let last = heap.allocs.borrow_mut().remove(&old);
             if last && let Some(set) = &heap.set {
                 set.removeAllocation(ProtocolObject::from_ref(&*old));
-                crate::metal::residency_timed("remove_commit", Some(set), || set.commit());
-                heap.dirty.set(false);
+                let old_ptr = (&*old as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize;
+                let retired_len = {
+                    let mut retired = heap.retired.borrow_mut();
+                    retired.0.insert(old_ptr, old);
+                    if let Some(tv) = old_tex_view {
+                        retired.1.push(tv);
+                    }
+                    retired.0.len() + retired.1.len()
+                };
+                heap.dirty.set(true);
+                // Keep unsubmitted dead allocations bounded even if a heap is rewritten repeatedly
+                // without encoding a command buffer.
+                if retired_len >= 2048 {
+                    Self::commit_heap_set(heap, set, "remove_commit");
+                }
+            } else {
+                drop(old_tex_view);
+                drop(old);
             }
-            drop(old_tex_view);
-            drop(old);
         }
+    }
+
+    fn commit_heap_set(
+        heap: &Heap,
+        set: &ProtocolObject<dyn MTLResidencySet>,
+        what: &'static str,
+    ) {
+        heap.dirty.set(false);
+        crate::metal::residency_timed(what, Some(set), || set.commit());
+        let mut retired = heap.retired.borrow_mut();
+        retired.0.clear();
+        retired.1.clear();
     }
 
     /// A command buffer of `queue`, with encoder execution status when tracing failures.
@@ -684,8 +732,8 @@ impl Metal {
         attach: impl FnOnce(&ProtocolObject<dyn MTLResidencySet>),
     ) {
         if let Some(set) = &heap.set {
-            if heap.dirty.replace(false) {
-                crate::metal::residency_timed("add_commit", Some(set), || set.commit());
+            if heap.dirty.get() {
+                Self::commit_heap_set(heap, set, "add_commit");
                 self.request(set);
                 self.count(|c| {
                     c.heap_entries = c.heap_entries.max(heap.refs.borrow().len() as u64);
@@ -945,6 +993,7 @@ impl ResourceBackend for Metal {
             refs: RefCell::default(),
             typed_views: Cell::new(0),
             allocs,
+            retired: RefCell::default(),
             requested: set.is_some() && self.request_residency,
             set,
             dirty: Cell::new(false),
@@ -4267,6 +4316,39 @@ mod heap_set_tests {
         m.clear_entry(&heap, 1);
         assert_eq!(m.heap_typed_views(&heap), 0, "clear_entry drops the last typed view");
         assert_eq!(held(), 1, "cleared typed buffer entries release the pool allocation");
+    }
+
+    #[test]
+    fn batched_residency_removals_defer_until_use_and_handle_readd() {
+        let m = Metal::new().unwrap().with_heap_sets();
+        let heap = m.create_heap(HeapKind::Resource, 2).unwrap();
+        let Some(set) = &heap.set else {
+            eprintln!("skipped: no residency sets on this system");
+            return;
+        };
+        let t1 = m.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2)).unwrap();
+        m.write_texture(&heap, 0, &t1, 0.0);
+        let mut attached = Vec::new();
+        m.use_heap_cb(&heap, &mut attached, |_| {});
+        assert_eq!(set.allocationCount(), 2);
+
+        // Removing the last entry retains the allocation in `retired` until commit.
+        m.clear_entry(&heap, 0);
+        assert_eq!(heap.retired.borrow().0.len(), 1);
+        assert!(heap.dirty.get());
+
+        // Re-adding the same texture before encoding commits pending removals cleanly.
+        m.write_texture(&heap, 0, &t1, 0.0);
+        assert!(heap.retired.borrow().0.is_empty());
+        m.use_heap_cb(&heap, &mut attached, |_| {});
+        assert_eq!(set.allocationCount(), 2);
+
+        // Clearing again then committing via `use_heap_cb` drops the dead allocation.
+        m.clear_entry(&heap, 0);
+        assert_eq!(heap.retired.borrow().0.len(), 1);
+        m.use_heap_cb(&heap, &mut attached, |_| {});
+        assert!(heap.retired.borrow().0.is_empty());
+        assert_eq!(set.allocationCount(), 1);
     }
 
     #[test]

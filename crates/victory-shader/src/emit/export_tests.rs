@@ -370,3 +370,39 @@ fn a_wave64_mesh_programs_first_lane_read_is_its_console_waves() {
         assert!(!single.exchanges, "a host wave reads its own first lane");
     }
 }
+
+/// A compressed colour export (`exp mrtN ... compr`) targeting an integer attachment extracts two
+/// 16-bit integer channels per dword without running `legacyF16ToF32` (zero-extended for `uint`,
+/// sign-extended for `sint`), and stores `.i32`.
+#[test]
+fn a_compressed_export_to_an_integer_target_unpacks_integer_halves() {
+    let words = [
+        0x7E00_02FF,
+        0x8003_0007, // v_mov_b32 v0, 0x80030007
+        0x7E02_02FF,
+        0x0009_FFFB, // v_mov_b32 v1, 0x0009fffb
+        0xF800_180F,
+        0x0101_0000, // exp mrt0 v0, v0, v1, v1 done compr vm
+        0xBF81_0000, // s_endpgm
+    ];
+    let io = || StageIo::Ps {
+        inputs: vec![],
+        input_addr: 0,
+        db_shader_control: 0,
+        patches: vec![],
+    };
+    for comp in [5u8, 4u8] {
+        let target = SigElement {
+            comp,
+            ..element("SV_Target", 0, 16, 0, 4, false)
+        };
+        let l = lowered(HwStage::Ps, io(), &words, vec![target], vec![]).unwrap();
+        let stores: Vec<_> = l
+            .output_stores
+            .iter()
+            .filter(|s| s.name.starts_with("dx.op.storeOutput."))
+            .collect();
+        assert_eq!(stores.len(), 4);
+        assert!(stores.iter().all(|s| s.name == "dx.op.storeOutput.i32"));
+    }
+}

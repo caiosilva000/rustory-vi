@@ -9,8 +9,8 @@
 //! `victory_shader`'s "Title memory", which `super::addr` fills with views of the pools
 //! themselves (the pool-offset contract). What a translated shader needs
 //! from the host that this one does not give yet, and is refused for: buffer views read from the
-//! heap by index, the write marks and view addresses of the shadow-copy design, and the page
-//! table for graphics pipelines outside the guessed path. See docs/metal-backend.md.
+//! heap by index, and the write marks and view addresses of the shadow-copy design. See
+//! docs/metal-backend.md.
 
 use super::list::{Binding, ComputePso};
 use super::state::{self, Graphics};
@@ -82,20 +82,36 @@ pub fn translate_rect(container: &[u8]) -> Result<HostShader, String> {
     translate_cached(container, Options { rect_list: true, ..options() })
 }
 
-/// A guessed vertex shader's container translated for rectangle lists or not, writing the
-/// `TEXCOORD` parameters in `extra` (bit n) too: those its pixel shader reads and it does not write.
-pub fn translate_extra(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32]) -> Result<HostShader, String> {
-    translate_cached(container, Options { rect_list: rect, extra_params: extra, copy_params, ..options() })
+/// A guessed vertex or mesh shader's container translated for rectangle lists or not, writing the
+/// `TEXCOORD` parameters in `extra` (bit n) and ensuring the `HALF` parameters in `extra_halves`
+/// (bit k) too: those its pixel shader reads and the base translation lacked.
+pub fn translate_extra(
+    container: &[u8],
+    rect: bool,
+    extra: u32,
+    extra_halves: u64,
+    copy_params: [u8; 32],
+) -> Result<HostShader, String> {
+    translate_cached(
+        container,
+        Options { rect_list: rect, extra_params: extra, extra_halves, copy_params, ..options() },
+    )
 }
 
 /// Whether [`translate_extra`]'s translation is in the disk cache already.
-pub fn extra_cached(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32]) -> bool {
-    let o = Options { rect_list: rect, extra_params: extra, copy_params, ..options() };
+pub fn extra_cached(
+    container: &[u8],
+    rect: bool,
+    extra: u32,
+    extra_halves: u64,
+    copy_params: [u8; 32],
+) -> bool {
+    let o = Options { rect_list: rect, extra_params: extra, extra_halves, copy_params, ..options() };
     #[cfg(any(windows, target_os = "macos"))]
     return crate::shader_cache::native_present(container, &format!("{o:?}"));
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = (container, rect, extra, copy_params, o);
+        let _ = (container, rect, extra, extra_halves, copy_params, o);
         false
     }
 }
@@ -123,9 +139,9 @@ pub fn integer_targets(color: &[Format]) -> u8 {
 }
 
 /// What the host cannot give a translated shader (the reason is the refusal's); `memory`: it can
-/// give the page table (compute and guessed graphics shaders). A shader that indexes the resource
-/// heap itself is not refused here: the bound heaps are at the converter's heap slots for every
-/// stage (`bind_root_render`, `bind_root` in `victory-metal`).
+/// give the page table. A shader that indexes the resource heap itself is not refused here: the
+/// bound heaps are at the converter's heap slots for every stage (`bind_root_render`, `bind_root`
+/// in `victory-metal`).
 pub fn unsupported(shader: &HostShader, memory: bool) -> Option<&'static str> {
     if shader.memory_writes {
         return Some("marks the pages it writes (translated without zero_copy_memory)");
@@ -276,7 +292,7 @@ impl<B: PresentBackend> Title<B> {
         graphics: &Graphics,
         name: &str,
     ) -> Pipe<B> {
-        if let Some(why) = refusal(vs, ps, graphics.is_guessed()) {
+        if let Some(why) = refusal(vs, ps, true) {
             self.shaders.refuse(name, why.into());
             return Pipe::Refused;
         }
@@ -369,7 +385,7 @@ impl<B: PresentBackend> Title<B> {
         let vs_layout = vs_binding.layout();
         let ps_layout = ps_full.as_ref().and_then(Binding::layout);
         let ps_binding = ps_full
-            .filter(|b| b.memory || b.dwords > 0 || !b.views.is_empty());
+            .filter(|b| b.memory || b.dwords > 0 || !b.views.is_empty() || b.view_addresses);
         let desc = RenderPipelineDesc {
             vs: &vs.dxil,
             ps: ps.map(|p| &p.dxil[..]),

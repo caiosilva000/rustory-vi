@@ -7929,7 +7929,13 @@ impl<'a> Lower<'a> {
             })
         };
         let aligned = a.offset.is_multiple_of(32);
-        let short_image = count == 4 && aligned && extracts(1, 30, 2) && extracts(3, 12, 4);
+        let word1_zero = inst.write(Reg::S(code + 1)).is_some_and(|v| {
+            self.view_readers(v).any(Self::view_zero_test)
+        });
+        let short_image = count == 4
+            && aligned
+            && extracts(3, 12, 4)
+            && (extracts(1, 30, 2) || word1_zero || extracts(2, 14, 14) || extracts(2, 14, 16));
         let (known, rest): (&[(u32, Why)], Why) = if (count == 8 && aligned) || short_image {
             (&IMAGE, IMAGE_REST)
         } else {
@@ -14681,8 +14687,8 @@ impl<'a> Lower<'a> {
             .exports
             .get(&(b, i))
             .ok_or("an export I/O raising did not see")?;
-        // Compressed exports are two 16-bit values per dword (FP16_ABGR, the colour format a
-        // graphics description's pixel shader is guessed to export), the halves path below.
+        // Compressed exports are two 16-bit values per dword (FP16_ABGR for float targets,
+        // UINT16_ABGR/SINT16_ABGR for integer targets), the halves path below.
         if e.compressed && !matches!(e.target, Target::Color(_)) {
             return Err("a compressed export");
         }
@@ -14757,9 +14763,8 @@ impl<'a> Lower<'a> {
         }
         if let (true, Target::Color(n)) = (e.compressed, e.target) {
             let id = outputs.iter().position(|o| o.kind == 16 && o.row == Some(u32::from(n)));
-            // The halves below are made floats; an integer target's halves are not.
-            if id.is_some_and(|id| outputs[id].comp != 9) {
-                return Err("a compressed export to an integer target");
+            if id.is_some_and(|id| !matches!(outputs[id].comp, 4 | 5 | 9)) {
+                return Err("a compressed export to an unsupported target type");
             }
             for ch in 0..4u8 {
                 if let (Some(id), Some(value)) = (id, e.values[usize::from(ch)]) {
@@ -14934,18 +14939,31 @@ impl<'a> Lower<'a> {
                 Some(high) => self.half_export_dword(value, high, color)?,
                 None => self.i32_of(value)?,
             };
+            let el_comp = elements(self, primitive)[id].comp;
             if let Some(high) = half {
-                // An f16 half, declared a 32-bit float on the host.
                 let c = self.cur;
-                if high {
-                    let k16 = self.s.m.i32(16);
+                let k16 = self.s.m.i32(16);
+                if el_comp == 9 {
+                    // An f16 half, declared a 32-bit float on the host.
+                    if high {
+                        x = self.s.m.bin(c, Bin::LShr, x, k16);
+                    }
+                    let f32t = self.s.t.f32;
+                    let f = self
+                        .s
+                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    x = self.as_int(f);
+                } else if el_comp == 4 {
+                    if !high {
+                        x = self.s.m.bin(c, Bin::Shl, x, k16);
+                    }
+                    x = self.s.m.bin(c, Bin::AShr, x, k16);
+                } else if high {
                     x = self.s.m.bin(c, Bin::LShr, x, k16);
+                } else {
+                    let mask = self.s.m.i32(0xFFFF);
+                    x = self.s.m.bin(c, Bin::And, x, mask);
                 }
-                let f32t = self.s.t.f32;
-                let f = self
-                    .s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
-                x = self.as_int(f);
             }
             let el = &mut elements(self, primitive)[id];
             let el_kind = el.kind;
@@ -16085,7 +16103,26 @@ impl<'a> Lower<'a> {
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
                 let read = live.contains(&(phi.value, n));
-                let x = match (self.vals.get(&arg).copied(), bit) {
+                let val = match self.vals.get(&arg).copied() {
+                    Some(v) => Some(v),
+                    // Root parameters are loaded lazily on first use; materialize them
+                    // when a live incoming phi edge brings an unmodified entry parameter.
+                    None if !bit
+                        && read
+                        && !self.never_taken(q, b)
+                        && !self.dead_on_edge(b, n, phi.reg) =>
+                    {
+                        if let Some(&(param, dword)) = self.params.get(&arg) {
+                            let v = self.user(param, dword);
+                            self.vals.insert(arg, v);
+                            Some(v)
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                };
+                let x = match (val, bit) {
                     (Some(Val::I32(x)), false) => {
                         if read
                             && let Some(&(src_v, lane)) = self.pending_lane_reads.get(&arg)
@@ -16363,13 +16400,11 @@ impl<'a> Lower<'a> {
                     self.x.st.masks.get(&arg).copied()
                 };
                 let x = match (mask, self.vals.get(&arg)) {
-                    (Some(m), _) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
                     // Read only ANDed with an EXEC those lanes are not in, or not read at all
                     // but by joins that do not need it: any bit will do, so what the edge brings
                     // (data, or a value not made) is not needed, not even as a number.
-                    (None, _) if self.unneeded_edges().contains(&(phi.value, n)) => {
-                        self.s.m.bool(false)
-                    }
+                    _ if self.unneeded_edges().contains(&(phi.value, n)) => self.s.m.bool(false),
+                    (Some(m), _) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
                     (None, Some(&Val::I32(word))) if number => {
                         let hi = if self.x.native.wave64 {
                             match high.and_then(|h| self.vals.get(&h.args[n])) {
@@ -16405,7 +16440,9 @@ impl<'a> Lower<'a> {
                     (None, Some(Val::I32(_))) if !self.console_lanes => {
                         return Err(unsupported(offset, HOST_LANES));
                     }
-                    (None, Some(Val::I32(_))) => return Err(unsupported(offset, DIVERGENT)),
+                    (None, Some(Val::I32(_))) => {
+                        return Err(unsupported(offset, DIVERGENT));
+                    }
                     (None, Some(Val::Missing(_))) => return Err(unsupported(offset, MISSING)),
                     (None, Some(Val::Bit(_))) => return Err(unsupported(offset, BIT)),
                     (None, None) => return Err(unsupported(offset, NONE)),
@@ -16535,8 +16572,36 @@ fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
         }
         None
     };
-    // The LDS bytes an access of one constant address covers.
-    let bytes = |inst: &Inst| -> Option<(u32, u32)> {
+    // Conservative [min, max] byte range of a VGPR address when it cannot wrap u32.
+    let addr_range = |v: Value| -> Option<(u32, u32)> {
+        if let Some(k) = constant(v) {
+            return Some((k, k));
+        }
+        let &(b, i) = defs.get(&v)?;
+        let inst = &p.blocks[b].insts[i];
+        let Fields::Valu(f) = &inst.fields else { return None };
+        if inst.name() != "v_mul_u32_u24"
+            || st.guards[b][i].is_some()
+            || f.dpp.is_some()
+            || f.sdwa.is_some()
+            || f.abs != 0
+            || f.neg != 0
+            || f.opsel != 0
+            || f.clamp
+            || f.omod != 0
+        {
+            return None;
+        }
+        let max_u24 = |op: Operand| match op {
+            Operand::Const(k @ 128..=192) => u32::from(k) - 128,
+            Operand::Literal(x) => x & 0xff_ffff,
+            _ => 0xff_ffff,
+        };
+        let prod = max_u24(*f.src.first()?).checked_mul(max_u24(*f.src.get(1)?))?;
+        Some((0, prod))
+    };
+    // Returns `(base_val, size_bytes, off0, opt_off1)` for an LDS instruction.
+    let ds_access = |inst: &Inst| -> Option<(Value, u32, u32, Option<u32>)> {
         let Fields::Ds {
             addr: Some(Operand::Vector { reg, .. }),
             offset0,
@@ -16548,7 +16613,10 @@ fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
             return None;
         };
         let name = inst.name();
-        if ["write2", "read2", "addtid", "_d16", "_hi"].iter().any(|k| name.contains(k)) {
+        if ["read2", "wrxchg2", "addtid", "_d16", "_hi", "src2", "condxchg32"]
+            .iter()
+            .any(|k| name.contains(k))
+        {
             return None;
         }
         let size = ["8", "16", "32", "64", "96", "128"]
@@ -16556,9 +16624,32 @@ fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
             .zip([1, 2, 4, 8, 12, 16])
             .find(|(k, _)| ["b", "u", "i", "f"].iter().any(|t| name.ends_with(&format!("_{t}{k}"))))
             .map(|(_, n)| n)?;
-        let at = constant(inst.read(Reg::V(reg))?)?
-            .checked_add(u32::from(offset0) | u32::from(offset1) << 8)?;
-        Some((at, size))
+        let base = inst.read(Reg::V(reg))?;
+        if name.contains("write2") {
+            if !matches!(size, 4 | 8) {
+                return None;
+            }
+            let scale = size * if name.contains("st64") { 64 } else { 1 };
+            Some((base, size, u32::from(offset0) * scale, Some(u32::from(offset1) * scale)))
+        } else {
+            Some((base, size, u32::from(offset0) | u32::from(offset1) << 8, None))
+        }
+    };
+    let write_misses = |w: &Inst, word: u32| -> bool {
+        let Some((base, size, off0, off1)) = ds_access(w) else {
+            return false;
+        };
+        let Some((min_base, max_base)) = addr_range(base) else {
+            return false;
+        };
+        let misses = |off: u32| {
+            let Some(lo) = min_base.checked_add(off) else { return false };
+            let Some(hi) = max_base.checked_add(off).and_then(|e| e.checked_add(size)) else {
+                return false;
+            };
+            hi <= word || word.checked_add(4).is_some_and(|we| we <= lo)
+        };
+        misses(off0) && off1.is_none_or(misses)
     };
     let writes_lds = |inst: &Inst| {
         matches!(inst.fields, Fields::Ds { gds: false, .. })
@@ -16572,7 +16663,10 @@ fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
             if inst.name() != "ds_read_b32" || st.guards[b][i].is_some() {
                 continue;
             }
-            let Some((word, _)) = bytes(inst) else { continue };
+            let Some((base, _, off0, None)) = ds_access(inst) else { continue };
+            let Some(word) = constant(base).and_then(|k| k.checked_add(off0)) else {
+                continue;
+            };
             // One phase, after at least one barrier.
             let Some(n) = phase(b, i).filter(|m| m.count_ones() == 1 && m & 1 == 0) else {
                 continue;
@@ -16582,7 +16676,7 @@ fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
                 other.insts.iter().enumerate().all(|(j, w)| {
                     !writes_lds(w)
                         || phase(q, j).is_some_and(|m| m & n == 0)
-                        || bytes(w).is_some_and(|(at, size)| at + size <= word || word + 4 <= at)
+                        || write_misses(w, word)
                 })
             });
             if ok {

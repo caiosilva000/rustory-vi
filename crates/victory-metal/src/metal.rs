@@ -237,15 +237,16 @@ fn physical_memory() -> u64 {
 /// resident for the whole process, which on an 18 GB Mac preceded
 /// `kIOGPUCommandBufferCallbackErrorTimeout` and `...OutOfMemory`.
 ///
-/// Guess: the heaps' sets are safe from 32 GiB. The world's heap set holds 17 to 18 GB, more
-/// than a 16 or 18 GB Mac has, and none has run it: until one has, a smaller Mac keeps
-/// `useResource` unless `heap` asks for the sets.
+/// Guess: the heaps' sets are safe from 24 GiB (the world's heap set holds 14 to 16 GB on Series S,
+/// leaving headroom below the recommended working set, whereas per-encoder `useResource` stalls for
+/// seconds a frame and trips title watchdogs); a 16 or 18 GB Mac still keeps `useResource` unless
+/// `heap` asks for the sets.
 fn residency_mode(asked: Option<&str>, supported: bool, memory: u64) -> (bool, bool) {
     match asked {
         Some("0") => (false, false),
         Some("heap") => (supported, false),
         Some(_) => (supported, supported),
-        None => (supported && memory >= 32 << 30, false),
+        None => (supported && memory >= 24 << 30, false),
     }
 }
 
@@ -885,12 +886,13 @@ mod tests {
         assert!((0..N).all(|i| mem.get(0, i) == SUBS as u32));
     }
 
-    /// The heaps' sets are the default only from 32 GiB (the world's set holds 17 to 18 GB), `heap`
-    /// forces them on any Mac, `0` names everything per encoder and `1` adds the pool's queue set.
+    /// The heaps' sets are the default from 24 GiB (`useResource` stays default on 16/18 GiB),
+    /// `heap` forces them on any Mac, `0` names everything per encoder and `1` adds the pool's queue set.
     #[test]
     fn the_default_residency_mode_follows_the_macs_memory() {
         const GIB: u64 = 1 << 30;
         assert_eq!(residency_mode(None, true, 18 * GIB), (false, false));
+        assert_eq!(residency_mode(None, true, 24 * GIB), (true, false));
         assert_eq!(residency_mode(None, true, 32 * GIB), (true, false));
         assert_eq!(residency_mode(None, false, 64 * GIB), (false, false));
         assert_eq!(residency_mode(Some("heap"), true, 16 * GIB), (true, false));

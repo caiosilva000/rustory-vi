@@ -54,7 +54,16 @@ pub(crate) const HALF: &str = "HALF";
 
 /// Signature elements (of up to four channels) a guessed vertex or mesh program may export, the
 /// halves included: Metal takes at most 124 scalar inputs to a fragment function (31 rows).
-const MAX_ROWS: u32 = 31;
+pub(crate) const MAX_ROWS: u32 = 31;
+
+/// Output elements a guessed vertex or mesh stage may export within Metal's fragment-input row
+/// cap and the converter's 32 KiB mesh-vertex output budget.
+pub(crate) fn max_output_rows(io: &StageIo) -> usize {
+    match io {
+        StageIo::Ms(ms) => (32 * 1024 / (16 * ms.max_vertices.max(1))).min(MAX_ROWS) as usize,
+        _ => MAX_ROWS as usize,
+    }
+}
 
 /// Where the metadata's records start (the header is 0x10 bytes).
 const RECORDS: usize = 0x10;
@@ -423,10 +432,7 @@ fn infer_with(
         // The halves (`HALF`) of each parameter that may hold them, as many as fit, by how
         // likely: a mesh stage's outputs take 16 bytes an element for each vertex, at most
         // 32 KiB in all (the converter's limit).
-        let max = match &io {
-            StageIo::Ms(ms) => (32 * 1024 / (16 * ms.max_vertices.max(1))).min(MAX_ROWS),
-            _ => MAX_ROWS,
-        } as usize;
+        let max = max_output_rows(&io);
         let mut next = rows + 1;
         let mut raw = Vec::new();
         for kind in [Packing::Halves, Packing::Mixed, Packing::Unknown] {
@@ -1566,6 +1572,53 @@ mod tests {
         assert_eq!(named("TEXCOORD"), [0, 1, 2], "{outs:?}");
     }
 
+    /// Under a tight mesh output cap (`max_vertices = 128` -> 16 rows), speculative `HALF`
+    /// outputs can fill the budget before every parameter's halves fit. Asking for the pixel
+    /// stage's `HALF` set (`Options::extra_halves`) swaps out unrequested `HALF` rows so the
+    /// requested halves fit within the 32 KiB mesh limit.
+    #[test]
+    fn extra_halves_replace_unrequested_halves_within_mesh_budget() {
+        let mut code = vec![
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5 (128 vertices)
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0x7E02_02F2, // v_mov_b32 v1, 1.0
+            0x7E06_02FF,
+            0x3C00_3800, // v_mov_b32 v3, 0x3c003800
+            0x0608_0301, // v_add_f32 v4, v1, v1
+        ];
+        // Export 11 Plain params (params 0..=10) + SV_Position = 12 rows, plus 2 Halves params
+        // (params 11..=12) filling all 16 mesh output rows (`HALF22..HALF25`).
+        for p in 0..=12u32 {
+            let src = if p >= 11 { 3 } else { 4 };
+            code.extend([0xF800_0201 | (p << 4), src]);
+        }
+        code.extend([
+            0xF800_08CF, 0x0101_0101, // exp pos0 v1, v1, v1, v1 done
+            0xF800_0941, 0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ]);
+        let c = container(HwStage::Vs, &words(&code), &meta_with(&[rec(2, 0, 0, 0)])).unwrap();
+        let plain = super::super::translate_with(&c, super::super::Options { wave32_host: true, zero_copy_memory: true, ..Default::default() }).unwrap();
+        let c0 = crate::Container::parse(&plain.dxil).unwrap();
+        let outs0 = super::super::signature(c0.part(FourCC::OSG1).unwrap().data).unwrap();
+        assert_eq!(outs0.len(), 16, "{outs0:?}");
+        assert!(!outs0.iter().any(|o| o.name == HALF && o.index == 0), "{outs0:?}");
+        let wanted = (1u64 << 0) | (1u64 << 22);
+        let with_extra = super::super::translate_with(&c, super::super::Options {
+            wave32_host: true,
+            zero_copy_memory: true,
+            extra_halves: wanted,
+            ..Default::default()
+        }).unwrap();
+        let c1 = crate::Container::parse(&with_extra.dxil).unwrap();
+        let outs1 = super::super::signature(c1.part(FourCC::OSG1).unwrap().data).unwrap();
+        assert_eq!(outs1.len(), 16, "{outs1:?}");
+        for k in [0, 22] {
+            assert!(outs1.iter().any(|o| o.name == HALF && o.index == k), "missing HALF{k}: {outs1:?}");
+        }
+    }
+
     /// Translates `code` as a guessed vertex program with root constants in user data 0 (s8 of a
     /// mesh program).
     fn mesh(code: &[u32]) -> Result<super::super::HostShader, ShaderError> {
@@ -1595,7 +1648,7 @@ mod tests {
         assert_eq!(shader.stage, HwStage::Ms);
 
         let mut missing_high = code;
-        missing_high[6] = 0xBF80_0000; // s_nop 0: s21 is an unknown hardware input
+        missing_high[6] = 0xBE95_0307; // s_mov_b32 s21, s7: s21 holds an unknown hardware system SGPR input
         let err = mesh(&missing_high).unwrap_err();
         assert!(err.to_string().contains("high dword is not known"), "{err}");
 
@@ -1661,6 +1714,31 @@ mod tests {
         assert!(p.layout.iter().any(|r| r.root == RootType::ResourceHeap && r.user_data == 2), "{:?}", p.layout);
         assert!(p.layout.iter().any(|r| r.root == RootType::Constants && r.user_data == 0 && r.sgprs == 2), "{:?}", p.layout);
         mesh(&code).unwrap();
+    }
+
+    /// Mesh shaders zero scratch SGPRs above user data when a skipped path leaves them unwritten,
+    /// while unmapped hardware system SGPRs (`s0..s7`) stay refused.
+    #[test]
+    fn mesh_zeros_scratch_sgpr_above_user_data_and_refuses_system_sgpr() {
+        let shader = |read_reg: u32| {
+            [
+                0xBEFE_0381, // s_mov_b32 exec_lo, 1
+                0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5 (128 mesh threads)
+                0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+                0xBF06_8008, // s_cmp_eq_u32 s8, 0
+                0xBF84_0002, // s_cbranch_scc0 +2
+                0xBEAE_0385, // s_mov_b32 s46, 5
+                0xBF82_0001, // s_branch +1
+                0xBEAE_0300 | read_reg, // s_mov_b32 s46, <read_reg> (unwritten on s8 != 0 path)
+                0x7E02_022E, // v_mov_b32 v1, s46
+                0xF800_08CF, 0x0101_0101, // exp pos0 v1, v1, v1, v1 done
+                0xF800_0941, 0x0000_0001, // exp prim v1 done
+                ENDPGM,
+            ]
+        };
+        mesh(&shader(49)).expect("scratch SGPR s49 above user data reads zero");
+        let err = mesh(&shader(7)).unwrap_err().to_string();
+        assert!(err.contains("a hardware SGPR input"), "{err}");
     }
 
     /// The title's upscale pixel program reads its b500 root constants as four dwords, s9 to s12,

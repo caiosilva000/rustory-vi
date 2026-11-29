@@ -171,6 +171,12 @@ impl<B: GraphicsBackend> Clone for Pipe<B> {
     }
 }
 
+/// Cached host pipeline for a guessed draw keyed by `(strides, rect)`.
+pub type GuessedPipe<B> = (Vec<u32>, bool, Pipe<B>);
+
+/// Cached host pipeline for a console pipeline keyed by target formats.
+pub type ConsolePipe<B> = (TargetFormats, Pipe<B>);
+
 /// The shaders of a guessed pipeline and the host pipelines made from them so far.
 pub struct Guessed<B: GraphicsBackend> {
     pub vs: Arc<victory_shader::emit::HostShader>,
@@ -181,8 +187,8 @@ pub struct Guessed<B: GraphicsBackend> {
     /// The vertex shader's container, translated again for rectangle lists at the first such draw.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) vs_source: Arc<crate::pipeline::Shader>,
-    /// By the formats and strides they were made for.
-    pub made: std::cell::RefCell<HashMap<String, Pipe<B>>>,
+    /// By the vertex strides and rectangle-list flag they were made for.
+    pub made: std::cell::RefCell<Vec<GuessedPipe<B>>>,
 }
 
 /// An operation that must keep its place between list submissions in the held FIFO.
@@ -197,7 +203,7 @@ pub struct Title<B: PresentBackend> {
     pub pipelines: HashMap<usize, Pipe<B>>,
     /// Host pipelines of the console's pipelines (whose state names no target formats) by title
     /// pipeline object and the targets of the draw ([`super::console_state`]).
-    pub console_pipes: HashMap<(usize, TargetFormats), Pipe<B>>,
+    pub console_pipes: HashMap<usize, Vec<ConsolePipe<B>>>,
     /// Host pipelines of compute pipelines dispatched with thread counts (`DispatchX`), whose
     /// shader is translated for that, by title pipeline object.
     pub thread_pipes: HashMap<usize, Pipe<B>>,

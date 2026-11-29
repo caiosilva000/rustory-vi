@@ -12,7 +12,17 @@ fn main() {
     } else {
         victory_shader::emit::graphics::container(stage, &read("VICTORY_CODE"), &read("VICTORY_META")).expect("container")
     };
-    let options = victory_shader::emit::Options { wave32_host: true, zero_copy_memory: true, rect_list: std::env::var_os("VICTORY_RECT").is_some(), ..Default::default() };
+    let integer_targets = std::env::var("VICTORY_INTEGER_TARGETS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let options = victory_shader::emit::Options {
+        wave32_host: true,
+        zero_copy_memory: true,
+        rect_list: std::env::var_os("VICTORY_RECT").is_some(),
+        integer_targets,
+        ..Default::default()
+    };
     match victory_shader::emit::translate_with(&c, options) {
         Ok(h) => {
             println!("{:?} dxil {} bytes", h.stage, h.dxil.len());

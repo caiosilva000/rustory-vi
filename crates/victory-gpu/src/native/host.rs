@@ -91,6 +91,8 @@ pub struct NativeHost<B: GraphicsBackend> {
     /// Unrealized textures kept in `Title::pending` whose staging views did not eagerly realize or
     /// defer them; mirroring a shader-visible view of one adds it to `wanted` unless `deferred`.
     pending_textures: RefCell<std::collections::HashSet<usize>>,
+    /// Scratch buffer reused across `remirror_tables` calls to avoid per-draw heap allocations.
+    remirror_scratch: RefCell<Vec<u8>>,
     /// Textures a heap entry showed through an unordered access view: what a shader may write,
     /// so the host texture may hold what title memory does not and is never given up.
     unordered: RefCell<std::collections::HashSet<usize>>,
@@ -234,6 +236,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
             wanted: Default::default(),
             deferred: Default::default(),
             pending_textures: Default::default(),
+            remirror_scratch: Default::default(),
             unordered: Default::default(),
         }
     }
@@ -1343,6 +1346,15 @@ impl<B: GraphicsBackend> NativeHost<B> {
     /// Undecodable records and image or sampler views the host cannot make still leave the entry
     /// as it was: a buffer in a texture or sampler entry is not something to hand the GPU.
     pub fn mirror(&self, handle: u64) -> Result<bool, String> {
+        self.mirror_with_view(handle, crate::descriptor::view(handle))
+    }
+
+    /// Variant of [`Self::mirror`] reusing an already decoded [`crate::descriptor::View`].
+    pub(crate) fn mirror_with_view(
+        &self,
+        handle: u64,
+        view: Option<crate::descriptor::View>,
+    ) -> Result<bool, String> {
         let found = self.heaps.borrow().iter().find_map(|h| {
             let at = handle.checked_sub(h.start)?;
             let index = (at / Self::step(h.kind)) as usize;
@@ -1351,7 +1363,6 @@ impl<B: GraphicsBackend> NativeHost<B> {
         let Some((heap, index)) = found else {
             return Ok(false);
         };
-        let view = crate::descriptor::view(handle);
         if heap.kind == HeapKind::Resource
             && let Some(strides) = &*heap.strides.borrow()
         {
@@ -1635,15 +1646,21 @@ impl<B: GraphicsBackend> NativeHost<B> {
     /// they were last mirrored. The title copies records into its shader-visible heaps with plain
     /// stores (the content draws' constant buffers, from frame ~700), which no device call reports,
     /// so their host entries stayed empty and the shaders read zeros.
-    fn remirror_tables(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
+    fn remirror_tables(
+        &self,
+        root: &[Option<Root<B>>],
+        binding: Option<&Binding>,
+        mut checked_tables: Option<&mut HashMap<(usize, usize), usize>>,
+    ) {
         let pool_gen = self.memory.generation();
         let res_gen = self.resources_epoch.get();
+        let trace_heap = heap_set_trace().is_some();
+        let trace_desc = super::descriptor_trace::on();
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
-            let (mut checked, mut changed) = (0, 0);
             let step = Self::step(h.kind) as usize;
             let end = Self::table_span(h, slot, *at, binding).end;
-            if heap_set_trace().is_some() {
+            if trace_heap {
                 let frame = (crate::frame::current() as u32).saturating_add(1);
                 let mut used = h.used.borrow_mut();
                 if used.len() < end {
@@ -1651,28 +1668,61 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 }
                 used[*at..end].fill(frame);
             }
-            // The whole span in one read (a system call each); entry by entry only if part of it
-            // cannot be read.
-            let mut span = vec![0u8; end.saturating_sub(*at) * step];
-            let whole = super::safe_read((h.start + (*at * step) as u64) as *const u8, &mut span);
-            for index in *at..end {
-                let handle = h.start + (index * step) as u64;
-                let record = if whole {
-                    span[(index - *at) * step..][..12].try_into().expect("12 bytes")
-                } else {
-                    record_at(handle)
-                };
-                checked += 1;
-                let seen = h.mirrored.borrow().get(&index).copied();
-                // An empty record is mirrored only if a view was mirrored there before: the title
-                // zeroed it with stores, and its view-stride dword must go to 0.
-                if seen == Some(record)
-                    || (record == [0; 12] && seen.is_none())
-                    || h.pending_mirror.borrow().get(&index) == Some(&(record, pool_gen, res_gen))
-                {
-                    continue;
+            let scan_start = match checked_tables.as_deref_mut() {
+                Some(seen_spans) if !trace_desc => {
+                    let key = (Rc::as_ptr(h) as usize, *at);
+                    let prev_end = seen_spans.get(&key).copied().unwrap_or(*at);
+                    if prev_end >= end {
+                        continue;
+                    }
+                    seen_spans.insert(key, end);
+                    prev_end.max(*at)
                 }
-                changed += 1;
+                _ => *at,
+            };
+            if scan_start >= end {
+                continue;
+            }
+            let mut changed_handles = Vec::new();
+            let checked = (end - scan_start) as u64;
+            let byte_len = (end - scan_start) * step;
+            let whole = {
+                let mut span = self.remirror_scratch.borrow_mut();
+                if span.len() < byte_len {
+                    span.resize(byte_len, 0);
+                }
+                super::safe_read(
+                    (h.start + (scan_start * step) as u64) as *const u8,
+                    &mut span[..byte_len],
+                )
+            };
+            {
+                let span = self.remirror_scratch.borrow();
+                let mirrored = h.mirrored.borrow();
+                let pending = h.pending_mirror.borrow();
+                for index in scan_start..end {
+                    let handle = h.start + (index * step) as u64;
+                    let record = if whole {
+                        span[(index - scan_start) * step..][..12]
+                            .try_into()
+                            .expect("12 bytes")
+                    } else {
+                        record_at(handle)
+                    };
+                    let seen = mirrored.get(&index).copied();
+                    // An empty record is mirrored only if a view was mirrored there before: the title
+                    // zeroed it with stores, and its view-stride dword must go to 0.
+                    if seen == Some(record)
+                        || (record == [0; 12] && seen.is_none())
+                        || pending.get(&index) == Some(&(record, pool_gen, res_gen))
+                    {
+                        continue;
+                    }
+                    changed_handles.push((handle, index, record));
+                }
+            }
+            let changed = changed_handles.len() as u64;
+            for (handle, index, record) in changed_handles {
                 // shortcut: views of resources the host has not realized yet are not made here
                 // (`glue::mirror` does that for device writes); such an entry stays as it was.
                 match self.mirror(handle) {
@@ -1687,7 +1737,9 @@ impl<B: GraphicsBackend> NativeHost<B> {
                     }
                 }
             }
-            super::descriptor_trace::record(h.start, checked, changed);
+            if trace_desc {
+                super::descriptor_trace::record(h.start, checked, changed);
+            }
         }
     }
 
@@ -2560,7 +2612,11 @@ impl<B: GraphicsBackend> NativeHost<B> {
         }
     }
 
-    fn prep(&self, cmd: &Cmd<B>) -> Result<Prep<B>, String> {
+    fn prep(
+        &self,
+        cmd: &Cmd<B>,
+        checked_tables: Option<&mut HashMap<(usize, usize), usize>>,
+    ) -> Result<Prep<B>, String> {
         let mut p = Prep {
             root: RootArgs::default(),
             ps_root: None,
@@ -2602,7 +2658,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 }
                 self.trace_draw(root, pso.binding.as_ref(), true);
                 self.trace_root_span(root, pso.binding.as_ref(), groups);
-                self.remirror_tables(root, pso.binding.as_ref());
+                self.remirror_tables(root, pso.binding.as_ref(), checked_tables);
                 self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
                 match &pso.binding {
                 Some(b) => {
@@ -2640,7 +2696,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 if !vertex.is_empty() {
                     self.trace_draw(root, binding.as_deref(), false);
                 }
-                self.remirror_tables(root, binding.as_deref());
+                self.remirror_tables(root, binding.as_deref(), checked_tables);
                 self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref());
                 self.trace_root_span(root, binding.as_deref(), &[0; 3]);
                 self.trace_content(root, vertex, call, binding.as_deref(), targets);
@@ -2756,6 +2812,8 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 }
             }
         }
+        let mut checked_tables = HashMap::new();
+        let track_spans = !super::descriptor_trace::on();
         for (li, ci, c) in lists
             .iter()
             .enumerate()
@@ -2782,7 +2840,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
             }
             // Reported from this one preparation: preparing again for the trace would mirror tables
             // and write view pairs twice.
-            let prepared = self.prep(c);
+            let prepared = self.prep(c, track_spans.then_some(&mut checked_tables));
             #[cfg(target_os = "macos")]
             if noted {
                 self.pass_at_submit(exec, &lists[li].notes, li, ci, c);
@@ -3311,5 +3369,45 @@ mod tests {
         assert_eq!(h.root_view(&heap, 0x7002_0040), (addr::pair_index(8, 1), 0x4040));
         assert_eq!(h.root_view(&heap, 0x7001_5000), (addr::pair_index(8, 0), 0));
         assert!(h.maps.borrow().is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn remirror_tables_deduplicates_checked_spans_within_submission() {
+        let Ok(metal) = victory_metal::metal::Metal::new() else { return };
+        let h = NativeHost::new(metal);
+        let mut slots = vec![0u8; 24 * 16];
+        let heap = h
+            .heap(HeapKind::Sampler, slots.as_mut_ptr() as u64, 24)
+            .expect("sampler heap");
+        let mut sw = [0u32; 27];
+        (sw[1], sw[2], sw[6], sw[7], sw[8]) = (1, 1, 3, 3, 3);
+        let root = vec![Some(Root::Table(Rc::clone(&heap), 0))];
+        let mut checked = HashMap::new();
+
+        // First draw checks [0..16): mirrors slot 0 and caches end = 16.
+        crate::descriptor::create_sampler_x(std::ptr::null(), &sw, heap.start);
+        h.remirror_tables(&root, None, Some(&mut checked));
+        assert!(heap.mirrored.borrow().contains_key(&0));
+        assert_eq!(checked.get(&(Rc::as_ptr(&heap) as usize, 0)), Some(&16));
+
+        // Mutating inside [0..16) and re-checking within the same submission skips [0..16).
+        crate::descriptor::create_sampler_x(std::ptr::null(), &sw, heap.start + 16);
+        h.remirror_tables(&root, None, Some(&mut checked));
+        assert!(!heap.mirrored.borrow().contains_key(&1));
+
+        // Extending the span via shader binding to 20 scans only [16..20), picking up slot 18.
+        crate::descriptor::create_sampler_x(std::ptr::null(), &sw, heap.start + 18 * 16);
+        let extended = Binding {
+            table_entries: vec![(0, 20)],
+            ..Binding::default()
+        };
+        h.remirror_tables(&root, Some(&extended), Some(&mut checked));
+        assert!(!heap.mirrored.borrow().contains_key(&1));
+        assert!(heap.mirrored.borrow().contains_key(&18));
+        assert_eq!(checked.get(&(Rc::as_ptr(&heap) as usize, 0)), Some(&20));
+
+        // Clean up recorded sampler descriptors before stack/vec storage drops.
+        heap.mirrored.borrow_mut().clear();
     }
 }

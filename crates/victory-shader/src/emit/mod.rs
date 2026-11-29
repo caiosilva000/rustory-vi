@@ -484,6 +484,10 @@ pub struct Options {
     /// A guessed graphics vertex shader that must also write these parameters (bit n: `TEXCOORD`
     /// n, undefined values) because its pixel shader reads them.
     pub extra_params: u32,
+    /// A guessed graphics vertex or mesh shader that must ensure these half-parameter outputs
+    /// (bit k: `HALF<k>`) are exported because its pixel shader reads them; when the stage hits its
+    /// output row budget, unrequested speculative `HALF` rows are replaced in place.
+    pub extra_halves: u64,
     /// For the extra parameters: `copy_params[m] = n + 1` writes the values of `TEXCOORD` n to
     /// `TEXCOORD` m too (a pixel input split off one read two ways, [`HostShader::splits`]).
     pub copy_params: [u8; 32],
@@ -601,27 +605,8 @@ fn emit_fast(
             e.comp = 5;
         }
     }
-    if !pixel && options.extra_params != 0 {
-        let mut row = outputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
-        for n in (0..32u32).filter(|n| options.extra_params >> n & 1 != 0) {
-            // By name: a `HALF` element (`graphics::HALF`) of another parameter may have index n.
-            if outputs.iter().any(|e| e.kind == 0 && e.index == n && e.name == "TEXCOORD") {
-                continue;
-            }
-            outputs.push(container::SigElement {
-                name: "TEXCOORD".into(),
-                index: n,
-                kind: 0,
-                comp: 9,
-                interp: 0,
-                row: Some(row),
-                col: 0,
-                cols: 4,
-                usage: 0,
-                half: false,
-            });
-            row += 1;
-        }
+    if !pixel && (options.extra_params != 0 || options.extra_halves != 0) {
+        ensure_extra_outputs(&mut outputs, &native.io, options.extra_params, options.extra_halves);
     }
     // Interpolation as DXC declares it by default; pixel inputs that are
     // read get the mode their barycentrics say.
@@ -745,6 +730,62 @@ fn emit_fast(
         splits: l.splits,
         table_entries: l.table_entries,
     })
+}
+
+/// Adds missing `TEXCOORD<n>` and `HALF<k>` rows to a vertex or mesh output signature,
+/// replacing unrequested speculative `HALF` elements in place when `extra_halves` is non-zero
+/// and the signature is already at the stage's row limit.
+fn ensure_extra_outputs(
+    outputs: &mut Vec<container::SigElement>,
+    io: &crate::native::StageIo,
+    extra_params: u32,
+    extra_halves: u64,
+) {
+    let max = graphics::max_output_rows(io);
+    let mut next_row = outputs
+        .iter()
+        .filter_map(|e| e.row)
+        .map(|r| r + 1)
+        .max()
+        .unwrap_or(0);
+    let mut put = |name: &'static str, index: u32| {
+        if outputs
+            .iter()
+            .any(|e| e.kind == 0 && e.index == index && e.name == name)
+        {
+            return;
+        }
+        if outputs.len() >= max
+            && extra_halves != 0
+            && let Some(victim) = outputs.iter_mut().rev().find(|e| {
+                e.name == graphics::HALF
+                    && (e.index >= 64 || (extra_halves >> e.index) & 1 == 0)
+            })
+        {
+            victim.index = index;
+            victim.name = name.into();
+            return;
+        }
+        outputs.push(container::SigElement {
+            name: name.into(),
+            index,
+            kind: 0,
+            comp: 9,
+            interp: 0,
+            row: Some(next_row),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        });
+        next_row += 1;
+    };
+    for n in (0..32u32).filter(|n| extra_params >> n & 1 != 0) {
+        put("TEXCOORD", n);
+    }
+    for k in (0..64u32).filter(|k| extra_halves >> k & 1 != 0) {
+        put(graphics::HALF, k);
+    }
 }
 
 /// The rows of an `ISG1`/`OSG1` part.

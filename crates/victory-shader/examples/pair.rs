@@ -38,6 +38,22 @@ fn main() {
         copy[n as usize] = o as u8 + 1;
         extra |= 1 << n;
     }
-    let vs = victory_shader::emit::translate_with(&read("VICTORY_VS"), victory_shader::emit::Options { extra_params: extra, copy_params: copy, ..base }).expect("widened vertex shader");
+    let mask = |dxil: &[u8], fourcc: victory_shader::FourCC, target: &str| -> u64 {
+        rows(dxil, fourcc)
+            .iter()
+            .filter_map(|s| {
+                let tail = s.split(' ').next()?.strip_prefix(target)?;
+                tail.parse::<u32>().ok().filter(|&i| i < 64)
+            })
+            .fold(0u64, |m, i| m | 1 << i)
+    };
+    let ps_halves = mask(&ps.dxil, victory_shader::FourCC::ISG1, "HALF");
+    let vs_halves = mask(&vs0.dxil, victory_shader::FourCC::OSG1, "HALF");
+    let extra_halves = if ps_halves & !vs_halves != 0 { ps_halves } else { 0 };
+    let vs = victory_shader::emit::translate_with(
+        &read("VICTORY_VS"),
+        victory_shader::emit::Options { extra_params: extra, extra_halves, copy_params: copy, ..base },
+    )
+    .expect("widened vertex shader");
     println!("VS OSG1 (widened) {:?}", rows(&vs.dxil, victory_shader::FourCC::OSG1));
 }

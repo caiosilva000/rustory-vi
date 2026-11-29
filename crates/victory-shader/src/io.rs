@@ -199,11 +199,12 @@ pub struct Io {
     pub inputs: Vec<(Value, Input)>,
     pub interps: Vec<(Site, Interp)>,
     pub exports: Vec<Export>,
-    /// Compute and pixel: how many SGPRs the hardware initializes
+    /// Compute, pixel, and mesh: how many SGPRs the hardware initializes
     /// ([`ComputeIo::initialized_sgprs`](crate::native::ComputeIo::initialized_sgprs);
     /// pixel: the user SGPRs, at least the 8 ABI slots and up to the last
     /// root parameter's, then the primitive mask and the ordered-section
-    /// (POPS) collision id, as every pixel program of the title reads them).
+    /// (POPS) collision id, as every pixel program of the title reads them;
+    /// mesh: the 8 system SGPRs `s0..s7` plus declared user data).
     pub initialized_sgprs: Option<u8>,
 }
 
@@ -343,6 +344,18 @@ pub(crate) fn raise_graphics(
                     .unwrap_or_else(|| user.clamp(8, 104));
                 Some(base.min(104) as u8 + 2)
             }
+            // Mesh shaders allocate user-data SGPRs after the 8 hardware system SGPRs (`s0..s7`).
+            // Zero any scratch SGPR above the declared user-data range so skipped `v_cmpx` paths do
+            // not read uninitialized hardware SGPR inputs.
+            StageIo::Ms(_) => Some(
+                native
+                    .layout
+                    .iter()
+                    .map(|r| u32::from(native.stage.user_sgpr(r.user_data)) + r.sgprs)
+                    .max()
+                    .unwrap_or_else(|| u32::from(native.stage.user_sgpr(0)))
+                    .clamp(8, 106) as u8,
+            ),
             _ => None,
         },
         ..Io::default()
@@ -1151,6 +1164,45 @@ mod tests {
         assert_eq!(
             raise(&movrel, &pixel(vec![], 0)).unwrap().initialized_sgprs,
             Some(10)
+        );
+    }
+
+    #[test]
+    fn mesh_initialized_sgprs_covers_system_and_user_sgprs() {
+        let mesh = |layout| NativeProgram {
+            stage: HwStage::Ms,
+            wave64: true,
+            vgprs: 256,
+            layout,
+            used: vec![],
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: vec![],
+                clip_cntl: 0,
+                threads: 128,
+                max_vertices: 128,
+                max_primitives: 128,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: vec![],
+        };
+        let p = program(&[S_ENDPGM]);
+        assert_eq!(raise(&p, &mesh(vec![])).unwrap().initialized_sgprs, Some(8));
+        assert_eq!(
+            raise(
+                &p,
+                &mesh(vec![crate::native::RootParam {
+                    root: crate::native::RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data: 5,
+                    slot: 0,
+                }]),
+            )
+            .unwrap()
+            .initialized_sgprs,
+            Some(15)
         );
     }
 

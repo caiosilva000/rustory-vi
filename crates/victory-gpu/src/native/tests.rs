@@ -481,7 +481,7 @@ fn copies_of_a_wrapped_view_are_followed_with_one_walk() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_sparse_page_pool_buffer_view_reads_mapped_pages_and_zeros_unmapped_gaps() {
-    use victory_platform::mem::{PagePool, Protect};
+    use victory_platform::mem::{PagePool, Protect, release, reserve, unmap_over};
 
     let Some(h) = host() else { return };
     let page = page_size().max(16384);
@@ -518,40 +518,32 @@ fn a_sparse_page_pool_buffer_view_reads_mapped_pages_and_zeros_unmapped_gaps() {
         );
     }
 
-    // Reserve a 3-page title VA range: title page 0 = pool page 2, title page 1 = unmapped hole,
-    // title page 2 = pool page 3 (output).
-    let mut va = 0u64;
-    // SAFETY: allocates a private 3-page reservation we manage cleanly until unmapped below.
-    assert_eq!(unsafe { mach_vm_allocate(mach_task_self(), &mut va, (3 * page) as u64, 1) }, 0);
-    let mut mapped_mask = [true, false, true];
+    // Reserve a 3-page title VA range held exclusively until the end of the test so unmapped gaps
+    // stay `PROT_NONE` instead of freeing VA space back to XNU while other tests run in parallel:
+    // title page 0 = pool page 2, title page 1 = unmapped hole, title page 2 = pool page 3 (output).
+    // SAFETY: reserves a fresh 3-page `PROT_NONE` range owned until `release` below.
+    let va = unsafe { reserve(None, 3 * page) }.unwrap() as u64;
     let map_title = |title_idx: usize, pool_idx: usize| {
-        // SAFETY: `va + title_idx * page` is inside our reservation; `pool_idx` < 5.
+        // SAFETY: `va + title_idx * page` lies inside our exclusive 3-page reservation; `pool_idx` < 5.
         unsafe {
-            pool.map(
+            pool.map_over(
                 pool_idx * page,
                 page,
-                Some(va as usize + title_idx * page),
+                va as usize + title_idx * page,
                 Protect::READ_WRITE,
             )
             .unwrap();
         }
         h.memory().mapped(va as usize + title_idx * page, page, &info, pool_idx * page);
     };
-    let unmap_title = |title_idx: usize, present: &mut [bool; 3]| {
-        if present[title_idx] {
-            // SAFETY: unmaps a page we still own within `va..va + 3 * page`.
-            assert_eq!(
-                unsafe { mach_vm_deallocate(mach_task_self(), va + (title_idx * page) as u64, page as u64) },
-                0
-            );
-            present[title_idx] = false;
+    let unmap_title = |title_idx: usize| {
+        // SAFETY: `va + title_idx * page` lies inside our reservation; `unmap_over` returns it to `PROT_NONE`.
+        unsafe {
+            unmap_over((va as usize + title_idx * page) as *mut u8, page).unwrap();
         }
         h.memory().unmapped(va as usize + title_idx * page, page);
     };
     map_title(0, 2);
-    // Explicitly deallocate title page 1 in the title's own VA so it is genuinely unmapped.
-    // SAFETY: unmaps the untouched middle page of the reservation before wrapping.
-    assert_eq!(unsafe { mach_vm_deallocate(mach_task_self(), va + page as u64, page as u64) }, 0);
     map_title(2, 3);
 
     let (src, dst) = (page - 128, 2 * page);
@@ -600,13 +592,12 @@ fn a_sparse_page_pool_buffer_view_reads_mapped_pages_and_zeros_unmapped_gaps() {
 
     // 2. Map the gap (title page 1 -> pool page 4 holding 100..132): view promotes cleanly.
     map_title(1, 4);
-    mapped_mask[1] = true;
     let expected_filled: Vec<u32> =
         (0..64u32).map(|i| if i < 32 { i * 3 + 1 } else { (i + 68) * 3 + 1 }).collect();
     assert_eq!(pass(), expected_filled);
 
     // 3. Unmap title page 1 again: reverts cleanly back to sparse Mach-VM alias.
-    unmap_title(1, &mut mapped_mask);
+    unmap_title(1);
     assert_eq!(pass(), expected_sparse);
 
     // 4. Remap mapped title page 0 -> pool page 1 (200..232) while page 1 stays a gap.
@@ -616,7 +607,7 @@ fn a_sparse_page_pool_buffer_view_reads_mapped_pages_and_zeros_unmapped_gaps() {
     assert_eq!(pass(), expected_remapped);
 
     // 5. Unmap title page 0 as well (all unmapped): reverts to the null view (all 1s).
-    unmap_title(0, &mut mapped_mask);
+    unmap_title(0);
     assert_eq!(pass(), vec![1; 64]);
 
     // Clean up host / Metal objects before releasing title pages and the backing PagePool.
@@ -624,14 +615,8 @@ fn a_sparse_page_pool_buffer_view_reads_mapped_pages_and_zeros_unmapped_gaps() {
     drop(heap);
     drop(h);
     drop(slots);
-    for (idx, mapped) in mapped_mask.into_iter().enumerate() {
-        if mapped {
-            // SAFETY: unmaps the remaining mapped pages in `va..va + 3 * page`.
-            unsafe {
-                mach_vm_deallocate(mach_task_self(), va + (idx * page) as u64, page as u64);
-            }
-        }
-    }
+    // SAFETY: releases the 3-page reservation allocated at the start of the test.
+    unsafe { release(va as *mut u8, 3 * page) }.unwrap();
     drop(pool);
 }
 

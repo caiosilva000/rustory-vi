@@ -854,3 +854,116 @@ fn a_half_kept_by_mixlo_and_replaced_by_mixhi_draws_without_the_barycentric() {
         assert!(got.iter().all(|p| *p == [255, 128, 255, 255]), "{order}: {got:?}");
     }
 }
+
+/// A compressed colour export (`exp mrt0 ..., compr`) into an integer target (`Rgba16Uint` /
+/// `Rg32Uint`) writes each packed dword's low and high 16-bit halves cleanly as `uint`.
+#[test]
+fn a_compressed_export_writes_integer_halves_to_an_integer_target() {
+    const PACKED_U16_4: &[u32] = &[
+        0x7E00_02FF,
+        0x0099_0042, // v_mov_b32 v0, 0x00990042
+        0x7E02_02FF,
+        0x1234_5678, // v_mov_b32 v1, 0x12345678
+        0xF800_1C0F,
+        0x0000_0100, // exp mrt0 v0, v0, v1, v1 done compr vm (vsrc0 v0, vsrc1 v1)
+        0xBF81_0000, // s_endpgm
+    ];
+    const PACKED_U16_2: &[u32] = &[
+        0x7E00_02FF,
+        0x0099_0042, // v_mov_b32 v0, 0x00990042
+        0xF800_1C03,
+        0x0000_0000, // exp mrt0 v0, v0, off, off done compr vm
+        0xBF81_0000, // s_endpgm
+    ];
+    let Some(mut t) = title() else { return };
+    let ms = translate(HwStage::Vs, TRIANGLE);
+
+    for (code, format, want) in [
+        (PACKED_U16_4, Format::Rgba16Uint, vec![0x42, 0x00, 0x99, 0x00, 0x78, 0x56, 0x34, 0x12]),
+        (PACKED_U16_2, Format::Rg32Uint, vec![0x42, 0x00, 0x00, 0x00, 0x99, 0x00, 0x00, 0x00]),
+    ] {
+        let bytes: Vec<_> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut meta = [0; 0x10];
+        meta[12] = 0x40;
+        let c = victory_shader::emit::graphics::container(HwStage::Ps, &bytes, &meta).unwrap();
+        let state = Graphics::guess_base().for_draw(vec![format], None, vec![], &[], false);
+        let ps = shaders::translate_targets(&c, 1).unwrap();
+        let Pipe::Render(pso, binding) = t.render_pipe(&ms, Some(&ps), &state, "compr int") else {
+            panic!("{:?}", t.shaders);
+        };
+        let mut desc = TextureDesc::d2(format, 8, 8);
+        desc.render_target = true;
+        let ids = t.host.texture(&desc).unwrap();
+        let mut list = NativeList::default();
+        list.set_render_targets(std::slice::from_ref(&ids), None);
+        list.clear_render_target(&ids, [0.0; 4]);
+        list.set_graphics_pipeline(&pso, Topology::Triangles);
+        list.set_graphics_binding(binding);
+        list.dispatch_mesh(1, 1, 1).unwrap();
+        super::run(&t.host, &[&list]);
+        let mut raw = [0u8; 8 * 8 * 8];
+        t.host.backend.read_texture(&ids, 0, 0, &mut raw, 8 * 8, 0);
+        for (i, texel) in raw.chunks_exact(8).enumerate() {
+            assert_eq!(texel, &want[..], "{format:?} texel {i}");
+        }
+    }
+}
+
+/// Under a 16-row mesh output limit (`max_vertices = 128`), a mesh stage widened with
+/// `Options::extra_halves` swaps out unrequested `HALF` rows so the pixel stage links and draws the
+/// exact half-float colour on Metal.
+#[test]
+fn an_extra_half_replaces_an_unrequested_half_and_draws_on_metal() {
+    let mut words = TRIANGLE.to_vec();
+    let at = words.iter().position(|&w| w == 0xF800_08CF).unwrap();
+    // Prepend Plain params 1..=10 (via v_add_f32 v8), Unknown param 0 holding packed halves
+    // (0x3800_3c00: lo=1.0, hi=0.5 via s20 so Halves params take the 16-row mesh budget first),
+    // and Halves params 11..=12 (filling HALF22..HALF23 before HALF0..HALF1 fit).
+    let mut exports = vec![
+        0xBE94_03FF, 0x3800_3C00, // s_mov_b32 s20, 0x38003c00
+        0x7E12_0214,              // v_mov_b32 v9, s20
+        0x0610_0DF0,              // v_add_f32 v8, 0.5, v6
+        0x5E18_0D06,              // v_cvt_pkrtz_f16_f32 v12, v6, v6 (Packing::Halves -> picked first)
+        0xF800_020F, 0x0909_0909, // exp param0 v9
+    ];
+    for p in 1..=10u32 {
+        exports.extend([0xF800_0201 | (p << 4), 8]); // exp param<p> v8
+    }
+    for p in 11..=12u32 {
+        exports.extend([0xF800_0201 | (p << 4), 12]); // exp param<p> v12 (fills HALF22..23)
+    }
+    words.splice(at..at, exports);
+    let ms_bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut meta = [0; 0x10];
+    meta[12] = 0x40;
+    let ms_c = victory_shader::emit::graphics::container(HwStage::Vs, &ms_bytes, &meta).unwrap();
+    let base_ms = shaders::translate(&ms_c).unwrap();
+    assert_eq!(crate::native::state::halves(&base_ms.dxil, victory_shader::FourCC::OSG1) & 0b11, 0, "base should omit HALF0/HALF1");
+
+    // Pixel stage reads HALF0 (attr0.x low = 1.0) and HALF1 (attr0.x high = 0.5).
+    const PS_HALF0_1: &[u32] = &[
+        0xD742_0002, 0x0202_0000, // v_interp_p1ll_f16 v2, v0, attr0.x
+        0xD75A_0003, 0x040A_0200, // v_interp_p2_f16 v3, v1, attr0.x, v2
+        0xD742_0002, 0x0202_0100, // v_interp_p1ll_f16 v2, v0, attr0.x high
+        0xD75A_0004, 0x040A_0300, // v_interp_p2_f16 v4, v1, attr0.x high, v2
+        0x7E06_1703,              // v_cvt_f32_f16 v3, v3
+        0x7E08_1704,              // v_cvt_f32_f16 v4, v4
+        0x7E0A_02F2,              // v_mov_b32 v5, 1.0
+        0xF800_180F, 0x0505_0403, // exp mrt0 v3, v4, v5, v5 done vm
+        0xBF81_0000,              // s_endpgm
+    ];
+    let ps = translate(HwStage::Ps, PS_HALF0_1);
+    let ps_halves = crate::native::state::halves(&ps.dxil, victory_shader::FourCC::ISG1);
+    assert_eq!(ps_halves, 0b11);
+    let widened_ms = shaders::translate_extra(&ms_c, false, 0, ps_halves, [0; 32]).unwrap();
+    let Some(mut t) = title() else { return };
+    let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+    let Pipe::Render(pso, binding) = t.render_pipe(&widened_ms, Some(&ps), &state, "mesh extra halves") else {
+        panic!("{:?}", t.shaders);
+    };
+    let (color, mut list) = list_into(&t, &pso, binding);
+    list.dispatch_mesh(1, 1, 1).unwrap();
+    super::run(&t.host, &[&list]);
+    let got = pixels(&t, &color);
+    assert!(got.iter().all(|p| *p == [255, 128, 255, 255]), "{got:?}");
+}

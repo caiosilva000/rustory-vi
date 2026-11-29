@@ -79,6 +79,12 @@ pub(crate) struct Shader {
     /// Its translation for dispatches of thread counts (compute shaders; made at the first one).
     #[cfg(target_os = "macos")]
     threads: std::sync::OnceLock<Result<Arc<victory_shader::emit::HostShader>, String>>,
+    /// Integer colour-target variants (`Options::integer_targets`), cached in memory across pipelines.
+    #[cfg(target_os = "macos")]
+    targets: Mutex<HashMap<u8, Result<Arc<victory_shader::emit::HostShader>, String>>>,
+    /// Widened/rect vertex variants (`translate_extra`), cached in memory across guessed pipelines.
+    #[cfg(target_os = "macos")]
+    extra: Mutex<HashMap<(bool, u32, u64, [u8; 32]), Result<Arc<victory_shader::emit::HostShader>, String>>>,
     /// Where the title last held the container when it made a pipeline of it (0: nowhere, the
     /// host put it together), to read it again for [`native_threads`].
     #[cfg(target_os = "macos")]
@@ -198,6 +204,10 @@ impl Shader {
             #[cfg(target_os = "macos")]
             threads: std::sync::OnceLock::new(),
             #[cfg(target_os = "macos")]
+            targets: Mutex::new(HashMap::new()),
+            #[cfg(target_os = "macos")]
+            extra: Mutex::new(HashMap::new()),
+            #[cfg(target_os = "macos")]
             at: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -274,29 +284,58 @@ impl Shader {
         Ok(container)
     }
 
-    /// A pixel shader's translation for integer colour targets (`Options::integer_targets`);
-    /// not kept here (the disk cache and the pipeline caches keep it). Made from the kept
-    /// container, so it does not need the title to hold the container still (pixel containers
-    /// cost ~110 MB of host memory).
+    /// A pixel shader's translation for integer colour targets (`Options::integer_targets`),
+    /// memoized on `Shader` and backed by the disk cache.
     pub(crate) fn translate_targets(&self, integer: u8) -> Result<Arc<victory_shader::emit::HostShader>, String> {
-        crate::native::shaders::translate_targets(&self.container_again()?, integer).map(Arc::new)
+        if let Some(hit) = self.targets.lock().unwrap_or_else(|e| e.into_inner()).get(&integer) {
+            return hit.clone();
+        }
+        let c = self.container_again()?;
+        if !self.native_ready() {
+            crate::native::shaders::keep(&c);
+        }
+        let made = crate::native::shaders::translate_targets(&c, integer).map(Arc::new);
+        let mut cache = self.targets.lock().unwrap_or_else(|e| e.into_inner());
+        cache.entry(integer).or_insert_with(|| made).clone()
     }
 
-    /// Whether [`Self::translate_targets`] would find its translation on disk.
+    /// Whether [`Self::translate_targets`] is already in memory or on disk.
     pub(crate) fn targets_cached(&self, integer: u8) -> bool {
+        if self.targets.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&integer) {
+            return true;
+        }
         self.container_again().is_ok_and(|c| crate::native::shaders::targets_cached(&c, integer))
     }
 
-    /// Whether [`Self::translate_extra`] would find its translation on disk.
-    pub(crate) fn extra_cached(&self, rect: bool, extra: u32, copy: [u8; 32]) -> bool {
+    /// Whether [`Self::translate_extra`] is already in memory or on disk.
+    pub(crate) fn extra_cached(&self, rect: bool, extra: u32, extra_halves: u64, copy: [u8; 32]) -> bool {
+        let key = (rect, extra, extra_halves, copy);
+        if self.extra.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key) {
+            return true;
+        }
         let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-        crate::native::shaders::extra_cached(&container, rect, extra, copy)
+        crate::native::shaders::extra_cached(&container, rect, extra, extra_halves, copy)
     }
 
-    /// A translation that also writes the `TEXCOORD` parameters in `extra` (not cached).
-    pub(crate) fn translate_extra(&self, rect: bool, extra: u32, copy: [u8; 32]) -> Result<Arc<victory_shader::emit::HostShader>, String> {
-        let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-        crate::native::shaders::translate_extra(&container, rect, extra, copy).map(Arc::new)
+    /// A translation that also writes the `TEXCOORD` parameters in `extra` and `HALF` parameters in
+    /// `extra_halves`, memoized on `Shader`.
+    pub(crate) fn translate_extra(
+        &self,
+        rect: bool,
+        extra: u32,
+        extra_halves: u64,
+        copy: [u8; 32],
+    ) -> Result<Arc<victory_shader::emit::HostShader>, String> {
+        let key = (rect, extra, extra_halves, copy);
+        if let Some(hit) = self.extra.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return hit.clone();
+        }
+        let made = {
+            let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
+            crate::native::shaders::translate_extra(&container, rect, extra, extra_halves, copy).map(Arc::new)
+        };
+        let mut cache = self.extra.lock().unwrap_or_else(|e| e.into_inner());
+        cache.entry(key).or_insert_with(|| made).clone()
     }
 
     /// The translation for rectangle-list draws, made on first use.

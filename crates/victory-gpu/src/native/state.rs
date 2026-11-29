@@ -743,22 +743,37 @@ pub fn vertex_inputs(dxil: &[u8]) -> Option<Vec<(String, u32)>> {
     Some(reads)
 }
 
-/// The `TEXCOORD` indices of a translated shader's `ISG1` (inputs) or `OSG1` (outputs) as a mask.
-pub fn texcoords(dxil: &[u8], fourcc: victory_shader::FourCC) -> u32 {
+/// semantic index bitmask (`index < limit`) of `semantic` in a translated shader's `ISG1`/`OSG1`.
+fn signature_mask(
+    dxil: &[u8],
+    fourcc: victory_shader::FourCC,
+    semantic: &[u8],
+    limit: u32,
+) -> u64 {
     use victory_shader::Container;
     let Some(part) = Container::parse(dxil).ok().and_then(|c| c.part(fourcc).map(|p| p.data.to_vec())) else {
         return 0;
     };
     let word = |at: usize| part.get(at..at + 4).map_or(0, |w| u32::from_le_bytes(w.try_into().unwrap()));
-    let mut mask = 0;
+    let mut mask = 0u64;
     for i in 0..word(0) as usize {
         let at = 8 + 32 * i;
         let name = part.get(word(at + 4) as usize..).and_then(|t| t.split(|&b| b == 0).next()).unwrap_or(&[]);
-        if name == b"TEXCOORD" && word(at + 12) == 0 && word(at + 8) < 32 {
-            mask |= 1 << word(at + 8);
+        if name == semantic && word(at + 12) == 0 && word(at + 8) < limit {
+            mask |= 1u64 << word(at + 8);
         }
     }
     mask
+}
+
+/// The `TEXCOORD` indices of a translated shader's `ISG1` (inputs) or `OSG1` (outputs) as a mask.
+pub fn texcoords(dxil: &[u8], fourcc: victory_shader::FourCC) -> u32 {
+    signature_mask(dxil, fourcc, b"TEXCOORD", 32) as u32
+}
+
+/// The `HALF` indices of a translated shader's `ISG1` (inputs) or `OSG1` (outputs) as a mask.
+pub fn halves(dxil: &[u8], fourcc: victory_shader::FourCC) -> u64 {
+    signature_mask(dxil, fourcc, b"HALF", 64)
 }
 
 /// The render targets a pixel shader writes (`SV_Target` index and write mask), from its DXIL

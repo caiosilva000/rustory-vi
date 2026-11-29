@@ -437,6 +437,29 @@ fn a_barrier_block_behind_a_branch_on_an_lds_word_read_after_a_barrier() {
     assert!(refused(program(&[], &[], &WORD_0, false)));
     assert!(refused(program(&[], &[], &WORD_0, true)));
     assert!(accepted(program(&[], &[], &WORD_1, true)));
+    // Non-wrapping `v_mul_u32_u24` + `ds_write2_b32` with non-zero offsets cannot touch LDS word 0,
+    // while `offset0:0` or a wrapping multiply (`0x10000 * v0`) must keep the split read refused.
+    let write2_non_zero = [
+        0x162E_008C, // v_mul_u32_u24 v23, 12, v0
+        0xD838_0201,
+        0x0016_1517, // ds_write2_b32 v23, v21, v22 offset0:1 offset1:2
+        0xD834_000C,
+        0x0000_1617, // ds_write_b32 v23, v22 offset:12
+    ];
+    let write2_offset0_zero = [
+        0x162E_008C, // v_mul_u32_u24 v23, 12, v0
+        0xD838_0200,
+        0x0016_1517, // ds_write2_b32 v23, v21, v22 offset0:0 offset1:2
+    ];
+    let write_wrapping_u24 = [
+        0x162E_00FF,
+        0x0001_0000, // v_mul_u32_u24 v23, 0x10000, v0
+        0xD834_000C,
+        0x0000_1617, // ds_write_b32 v23, v22 offset:12
+    ];
+    assert!(accepted(program(&write2_non_zero, &[], &[], false)));
+    assert!(refused(program(&write2_offset0_zero, &[], &[], false)));
+    assert!(refused(program(&write_wrapping_u24, &[], &[], false)));
 }
 
 /// A sum over the 64 lanes the way a compiler expands `WaveActiveSum`: all

@@ -3099,15 +3099,88 @@ fn a_join_of_swapped_copies_of_one_value_is_that_value() {
     }
 }
 
-/// [`SWAPPED_COPIES`] with `s21` set to 8 before the branch: the edges bring 8 and 7, so what the
-/// register holds after the join depends on the path the wave ran last, and it stays refused.
+/// [`SWAPPED_COPIES`] with `s21` set to 8 before the branch and swapped directly with `s20`
+/// (which holds `s10`'s lane mask after the first swap): the edges bring 8 and a lane mask, so
+/// the two-value join stays refused as `"a lane mask read as data"`.
 #[test]
 fn a_join_of_copies_of_two_values_stays_refused() {
-    let w: Vec<u32> =
-        SWAPPED_COPIES.iter().map(|&x| if x == 0xBE95_0314 { 0xBE95_0388 } else { x }).collect();
+    let mut saw_first_xchg = 0u32;
+    let w: Vec<u32> = SWAPPED_COPIES
+        .iter()
+        .map(|&x| match x {
+            0xBE95_0314 => 0xBE95_0388, // s_mov_b32 s21, 8
+            0x8915_0A15 => {
+                saw_first_xchg += 1;
+                0x8915_1415 // s_xor_b32 s21, s21, s20
+            }
+            0x890A_0A15 => 0x8914_1415, // s_xor_b32 s20, s21, s20
+            _ => x,
+        })
+        .collect();
+    assert_eq!(saw_first_xchg, 2);
     assert_ne!(w, SWAPPED_COPIES);
     let err = emit_cs(&w, false, 32, false).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(err.contains("a lane mask read as data"), "{err:?}");
+}
+
+#[test]
+fn a_join_of_swapped_data_with_src_scc_and_s_cmp_lg_i32_translates() {
+    let words: &[u32] = &[
+        0xD4C4_000A,
+        0x0002_0090, // v_cmp_gt_u32 s10, 16, v0 (mask)
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xBF06_8000, // s_cmp_eq_u32 s0, 0
+        0xBE94_03FD, // s_mov_b32 s20, src_scc
+        0xBE95_0314, // s_mov_b32 s21, s20
+        0x7D88_0094, // v_cmp_gt_u32 vcc_lo, 20, v0
+        0xBE86_3C6A, // s_and_saveexec_b32 s6, vcc_lo
+        0xBF88_0006, // s_cbranch_execz JOIN
+        0x890A_140A, // s_xor_b32 s10, s10, s20
+        0x8914_140A, // s_xor_b32 s20, s10, s20
+        0x890A_140A, // s_xor_b32 s10, s10, s20 (s10: s20 data)
+        0x8915_0A15, // s_xor_b32 s21, s21, s10
+        0x890A_0A15, // s_xor_b32 s10, s21, s10
+        0x8915_0A15, // s_xor_b32 s21, s21, s10 (s21: s20 data)
+        0x887E_067E, // JOIN: s_or_b32 exec_lo, exec_lo, s6
+        0xBF01_8015, // s_cmp_lg_i32 s21, 0
+        0xBF84_0003, // s_cbranch_scc0 END (+3 -> word 21)
+        0x7E04_0281, // v_mov_b32 v2, 1
+        0xDC70_8000,
+        0x0002_0201, // global_store_dword v1, v2, s[2:3]
+        0xBF81_0000, // END: s_endpgm
+    ];
+    if let Err(e) = emit_cs(words, false, 32, false) {
+        panic!("{e}");
+    }
+}
+
+#[test]
+fn a_two_hop_phi_of_loaded_data_and_stale_mask_tested_by_s_cmp_lg_i32_translates() {
+    let words: &[u32] = &[
+        0x7D84_0080, // 0: v_cmp_eq_u32 vcc, 0, v0
+        0xBE88_036A, // 1: s_mov_b32 s8, vcc_lo (stale mask)
+        0xBE87_0380, // 2: s_mov_b32 s7, 0 (guard cleared on stale path)
+        0x3402_0082, // 3: v_lshlrev_b32 v1, 2, v0
+        0xBF06_8004, // 4: s_cmp_eq_u32 s4, 0
+        0xBF85_0003, // 5: s_cbranch_scc1 join1 (+3 -> 9)
+        0xF400_0201, // 6:
+        0xFA00_0000, // 7: s_load_dword s8, s[2:3], 0 (loaded data)
+        0xBE87_03C1, // 8: s_mov_b32 s7, -1
+        0x877E_077E, // 9 (join1): s_and_b32 exec_lo, s7, exec_lo
+        0xBF88_0008, // 10: s_cbranch_execz END (+8 -> 19)
+        0xBF06_8001, // 11: s_cmp_eq_u32 s1, 0
+        0xBF85_0001, // 12: s_cbranch_scc1 join2 (+1 -> 14)
+        0x7E04_0281, // 13: v_mov_b32 v2, 1
+        0xBF01_8008, // 14 (join2): s_cmp_lg_i32 s8, 0
+        0xBF84_0003, // 15: s_cbranch_scc0 END (+3 -> 19)
+        0x7E04_0281, // 16: v_mov_b32 v2, 1
+        0xDC70_8000, // 17:
+        0x0002_0201, // 18: global_store_dword v1, v2, s[2:3]
+        0xBF81_0000, // 19 (END): s_endpgm
+    ];
+    if let Err(e) = emit_cs(words, false, 32, false) {
+        panic!("{e}");
+    }
 }
 
 /// [`SKIP`] with the skip written as `s_cmp_eq_u32 exec_lo, 0; s_cbranch_scc1` and the region
@@ -3679,5 +3752,67 @@ fn dead_on_edge_unguarded_mix_pair_clears_stale_vgpr() {
     assert!(
         lower_ps(&shader(true), false, layout, vec![], 0, 0, vec![], true).is_err(),
         "reading v1 between mixlo and mixhi must keep stale VGPR taint refused"
+    );
+}
+
+/// Unmodified root parameters skipped by eager entry loading are materialized in `fill_phis` when
+/// joined on a live incoming edge with a modified scalar.
+#[test]
+fn fill_phis_materializes_unread_root_constant_on_live_edge() {
+    let layout = vec![root_const(0, 2)];
+    let code = [
+        0xBF06_8000, // s_cmp_eq_u32 s0, 0
+        0xBF84_0001, // s_cbranch_scc0 JOIN
+        0xBE81_03AA, // s_mov_b32 s1, 42
+        // JOIN: s1 joins modified edge (42) and unmodified entry param (root const dword 1).
+        0x7E00_0201, // v_mov_b32 v0, s1
+        0xF800_180F,
+        0x0000_0000, // exp mrt0, v0, v0, v0, v0 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    lower_ps(&code, false, layout, vec![], 0, 0, vec![], true)
+        .expect("unread root constant joined with scalar materializes in fill_phis");
+}
+
+/// A 4-dword image `GetDimensions` load checking dword 1 zero plus height (`s_bfe_u32` bits
+/// 14..27) and mip count (`bits 12..15`) classifies as `short_image` even without width `s_bfe`.
+#[test]
+fn short_image_get_dimensions_recognizes_height_and_zero_test() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let program = |with_mip_bfe: bool| {
+        let mut code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xF408_0302,
+            0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x9394_FF0E,
+            0x000E_000E, // s_bfe_u32 s20, s14, 0x000e000e (height, bits 14..27)
+        ];
+        if with_mip_bfe {
+            code.extend([
+                0x9396_FF0F,
+                0x0004_000C, // s_bfe_u32 s22, s15, 0x0004000c (last_level, bits 12..15)
+            ]);
+        }
+        code.extend([
+            0xBF00_800D, // s_cmp_eq_i32 s13, 0 (dword 1 null test)
+            0x8514_1480, // s_cselect_b32 s20, 0, s20
+            0x7E02_0214, // v_mov_b32 v1, s20
+            0xE070_0000,
+            0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ]);
+        let resources = [fspx_resource(3, 3, 0, 0, 4, 0), fspx_resource(0, 3, 8, 0, 4, 0)];
+        let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    };
+    let ok = translate_with(&program(true), Options::default())
+        .expect("4-dword GetDimensions with height + mip + dword1 zero translates");
+    assert!(ok.view_addresses);
+    assert!(
+        translate_with(&program(false), Options::default()).is_err(),
+        "without mip BFE, 4-dword load must not classify as short_image"
     );
 }
