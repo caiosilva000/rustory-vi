@@ -1601,7 +1601,7 @@ Still dropped, logged once per signature ("indirect execution dropped"), except 
 
 - Signatures with more than one argument: root constants, root views, vertex or index buffers changed per record. Their values are per record in GPU memory, so they cannot be read on the CPU at submission time. None seen yet.
 - Mesh dispatches (type 10) under a pipeline that is not a mesh pipeline, and draws of a mesh pipeline ("a mesh dispatch of a vertex pipeline", "a draw of a mesh pipeline"). A guessed pipeline whose vertex program exports primitives is a mesh pipeline (see the guessed-pipelines list); its type-10 records run as `drawMeshThreadgroupsWithIndirectBuffer`, counted ones gated like the rest. Test: `victory-gpu` `a_counted_indirect_mesh_dispatch_runs_only_the_records_below_the_count`.
-- Indirect draws of a rectangle list (topology 17): the host draws a rectangle list as instances of four vertices, which needs the record's counts rewritten first. The title's indexed signature (stride 20) is one (run 1 dropped it on this path, the only one an indexed record without a count buffer drops on); so are direct indexed rectangle lists, which the host also drops. First windowed run with this change (2026-11-27, Series S): the draw, dispatch and type-105 signatures ran, and only the mesh signature and the indexed rectangle-list draw dropped.
+- Indexed indirect draws of a rectangle list (topology 17): the host draws a rectangle list as instances of four vertices, which needs the record's counts rewritten first (non-indexed indirect rectangle-list draws already run via `list::draw_rects_indirect`). The title's indexed signature (stride 20) is one (run 1 dropped it on this path, the only one an indexed record without a count buffer drops on); so are direct indexed rectangle lists, which the host also drops. First windowed run with this change (2026-11-27, Series S): the draw, dispatch and type-105 signatures ran, and only the mesh signature and the indexed rectangle-list draw dropped.
 
 Guess: type 105 is not a D3D12 argument type. It is taken to be the console's single-pass dispatch, with the same three-word record as `DISPATCH` (its flags live in the signature, the title passes none); its stride, 12, fits that.
 
@@ -2345,15 +2345,27 @@ too little headroom for another run at that cutoff. An encoder-status trace
 ## Shader coverage and sparse title views on 29 November
 
 Across the 4,110-shader corpus (1,780 bound in the world run), `victory-shader` now translates
-3,967 shaders with 143 refused (+340 overall, +149 world-bound for 1,702 / 1,780 world shaders,
-zero output regressions vs baseline). Key translator fixes cover:
+3,981 shaders with 129 refused (+14 overall vs the earlier 3,967 / 143 milestone, +13 world-bound for
+1,715 / 1,780 world shaders, zero regressions). Key translator fixes cover:
 
 - Wave32 64-bit pair copies and 3-XOR swaps (`s_mov_b64`, `s_xor_b64` in `structure.rs`) carrying a
   lane mask in one 32-bit half and scalar data in the other, plus unvisited `EXEC` loop phis.
-- `unneeded_edges()` in `emit/lower.rs` following reversed `v_writelane_b32` spill-restore consumers
-  and bounded acyclic forward-RPO dominance (`dead_relay`) through multi-pred joins.
+- `unneeded_edges()` in `emit/lower.rs` following reversed `v_writelane_b32` spill-restore consumers,
+  bounded acyclic forward-RPO dominance (`dead_relay`) through multi-pred joins, and lowered
+  `s_cmp_eq_u64`/`u32 exec, 0` skips via `structure::execz_branch`.
 - `RetrySpills` / `bad_spills` fallback keyed by `(Value, lane, mask_ok)` and `v_readlane_b32`
   scalar reads of restored lane masks (`st.restored`).
+- `Lanes::promote_derived_joins` with memoized `known_mask_arg` in `structure.rs`, promoting
+  loop-carried mask accumulators whose non-loaded edges resolve to known masks or constants.
+- `Lower::descriptor_data_slice` rebuilding `dword 5` (`u32::from(matches!(kind, 6 | 7))`) for
+  arrayed image `GetDimensions` queries (`image_getresinfo` on `dim = 4 | 5`).
+- `Lower::dead_on_edge` (`dead_edges` memoization in `emit/lower.rs`) seeding constant edge phi
+  masks via `seed_edge_phi_masks` and tracking 16-bit half-register taint cleared by unguarded
+  `v_fma_mixlo_f16`, `v_fma_mixhi_f16`, and `v_cvt_f32_ubyte0..3` overwrites
+  (`unguarded_valu_overwrite`). Tests: `victory-shader`
+  `emit::gfx_refusal_tests::smem_masked_join_loop_mask_and_lowered_execz_translate`,
+  `image_get_dimensions_arrayed_dword5_translates`, and
+  `dead_on_edge_unguarded_mix_pair_clears_stale_vgpr`.
 
 On macOS (`victory-platform` + `victory-gpu`), buffer views that span unmapped gaps yet lie over
 `PagePool` allocations exposing `PoolInfo.memory_entry = Some(entry)` now wrap a private
@@ -2362,6 +2374,7 @@ On macOS (`victory-platform` + `victory-gpu`), buffer views that span unmapped g
 keeps each `SparseMapping` alive via an Obj-C deallocator block until every GPU command buffer
 referencing it finishes, while `follow_title_pages` and `forget_released` track contiguous-to-sparse
 and remap/unmap transitions; fully unmapped ranges and pools without `memory_entry` continue to use
-null views. Indexed and indirect rectangle-list draws remain deferred in `glue.rs`: `lower/rect.rs`
+null views. Indexed (direct and indirect) rectangle-list draws remain deferred in `glue.rs`
+(non-indexed indirect rectangle lists already run via `list::draw_rects_indirect`): `lower/rect.rs`
 extrapolates fourth corners from sequential `vertex_id / 3` and `vertex_id % 3`, which would require
 index-buffer pulling and vertex ABI changes for indexed draws.

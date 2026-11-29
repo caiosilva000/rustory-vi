@@ -6,7 +6,7 @@
 //! emitter cannot express is `Missing` with a reason, and only fails the
 //! program when something with an effect (an export, a branch) needs it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Module, Term, V, pred};
@@ -338,6 +338,8 @@ struct Lower<'a> {
     unneeded: std::cell::OnceCell<Set<(Value, usize)>>,
     /// [`Lower::load_use`], made at the first descriptor load read as data.
     load_uses: std::cell::OnceCell<Map<Site, Vec<(Site, u8)>>>,
+    /// Memoized results of [`Lower::dead_on_edge`], keyed by `(block, edge, reg)`.
+    dead_edges: std::cell::RefCell<Map<(usize, usize, Reg), bool>>,
     data_phis: Vec<(V, usize, usize)>,
     /// VGPR phis whose DXIL value was made (used to detect whole-vector reads of per-lane partial values).
     vgpr_phis: Set<Value>,
@@ -1193,6 +1195,7 @@ impl<'a> Lower<'a> {
             pending_mask_numbers: Vec::new(),
             unneeded: std::cell::OnceCell::new(),
             load_uses: std::cell::OnceCell::new(),
+            dead_edges: std::cell::RefCell::new(Map::default()),
             data_phis: Vec::new(),
             vgpr_phis: Set::default(),
             missing_lanes: Map::default(),
@@ -7198,7 +7201,8 @@ impl<'a> Lower<'a> {
                 let base = k(self, 0xFAC | ty << 28);
                 let last = self.s.m.bin(c, Bin::Shl, levels, k16);
                 let d3 = self.s.m.bin(c, Bin::Or, base, last);
-                vec![(1, d1), (2, d2), (3, d3), (4, depth)]
+                let d5 = self.s.m.i32(u32::from(matches!(kind, 6 | 7)));
+                vec![(1, d1), (2, d2), (3, d3), (4, depth), (5, d5)]
             }
             None => vec![(2, field(self, 0))],
         };
@@ -12153,23 +12157,8 @@ impl<'a> Lower<'a> {
             // (`s_cmp_eq_u64 exec, 0` and `s_cbranch_scc1` in the IR) with `exec` the EXEC it
             // tests: that edge brings it empty.
             let execz_empties = |q: usize, b: usize, exec: Value| -> bool {
-                let insts = &p.blocks[q].insts;
-                if let Exit::Branch { taken, .. } = p.blocks[q].exit
-                    && taken == b
-                    && let [.., cmp, branch] = &insts[..]
-                    && branch.name() == "s_cbranch_scc1"
-                    // In a wave64 program `s_cmp_eq_u32 exec_lo, 0` sees only the low
-                    // half: the high lanes may still be in EXEC there.
-                    && matches!((cmp.name(), p.wave64), ("s_cmp_eq_u64", _) | ("s_cmp_eq_u32", false))
-                    && cmp.write(Reg::Scc).is_some()
-                    && branch.read(Reg::Scc) == cmp.write(Reg::Scc)
-                    && cmp.read(Reg::S(EXEC)) == Some(exec)
-                    && matches!(&cmp.fields, Fields::Sop { src, .. }
-                        if src.get(1).copied().and_then(scalar_constant) == Some(0))
-                {
-                    return true;
-                }
-                false
+                crate::structure::execz_branch(&p.blocks[q], p.wave64)
+                    .is_some_and(|(taken, lo, hi)| taken == b && (lo == exec || hi == Some(exec)))
             };
             let mut set = Set::default();
             let mut restored_to: Map<Value, Vec<Value>> = Map::default();
@@ -15265,6 +15254,44 @@ impl<'a> Lower<'a> {
         e
     }
 
+    /// If `inst` is an unguarded single-VGPR VALU write whose destination bits (`1` = low half,
+    /// `2` = high half, `3` = whole dword) are overwritten without reading old `vdst`, returns
+    /// `(dreg, clear_bits)`.
+    fn unguarded_valu_overwrite(&self, inst: &Inst, guard: Option<Bool>) -> Option<(u8, u8)> {
+        if guard.is_some() {
+            return None;
+        }
+        let Fields::Valu(v) = &inst.fields else {
+            return None;
+        };
+        if v.dpp.is_some() || v.sdwa.is_some() {
+            return None;
+        }
+        let Some(Operand::Vector { reg: dreg, .. }) = v.dst else {
+            return None;
+        };
+        if inst.writes.len() != 1 || inst.write(Reg::V(dreg)).is_none() {
+            return None;
+        }
+        let reads_dreg_in_src = v
+            .src
+            .iter()
+            .any(|op| matches!(op, Operand::Vector { reg, .. } if *reg == dreg));
+        if reads_dreg_in_src {
+            return None;
+        }
+        let clear = match inst.name() {
+            "v_fma_mixlo_f16" => 1,
+            "v_fma_mixhi_f16" => 2,
+            "v_cvt_f32_ubyte0"
+            | "v_cvt_f32_ubyte1"
+            | "v_cvt_f32_ubyte2"
+            | "v_cvt_f32_ubyte3" => 3,
+            _ => return None,
+        };
+        Some((dreg, clear))
+    }
+
     /// Whether no lane entering IR block `b` from its `n`th predecessor
     /// reads what `reg` holds there before something overwrites it. The
     /// lane is followed along its per-lane branches, with the phis it
@@ -15277,14 +15304,23 @@ impl<'a> Lower<'a> {
     /// if (f) use(x)`, with `f` 0 on the other path), where the register
     /// that holds `x` holds a stale value, often a lane mask, on that path.
     fn dead_on_edge(&self, b: usize, n: usize, reg: Reg) -> bool {
+        if let Some(&cached) = self.dead_edges.borrow().get(&(b, n, reg)) {
+            return cached;
+        }
+        let res = self.compute_dead_on_edge(b, n, reg);
+        self.dead_edges.borrow_mut().insert((b, n, reg), res);
+        res
+    }
+
+    fn compute_dead_on_edge(&self, b: usize, n: usize, reg: Reg) -> bool {
         let p = self.x.p;
         let st = self.x.st;
         // Values computed from the stale one on some path followed.
         let mut tainted = HashSet::new();
-        let mut work = vec![(b, n, HashMap::new(), BTreeSet::from([reg]))];
+        let mut work = vec![(b, n, HashMap::new(), BTreeMap::from([(reg, 3u8)]))];
         // Per block reached and registers holding tainted values on entry:
         // the phi values known there, over the paths so far.
-        let mut at: HashMap<(usize, BTreeSet<Reg>), HashMap<Value, u32>> = HashMap::new();
+        let mut at: HashMap<(usize, BTreeMap<Reg, u8>), HashMap<Value, u32>> = HashMap::new();
         let mut visits = 0;
         while let Some((b, n, mut env, mut regs)) = work.pop() {
             let block = &p.blocks[b];
@@ -15299,24 +15335,24 @@ impl<'a> Lower<'a> {
                     None => env.remove(&v),
                 };
             }
+            if regs.keys().all(|r| matches!(r, Reg::V(_))) {
+                self.seed_edge_phi_masks(b, n, &mut env);
+            }
             for phi in &block.phis {
-                if regs.contains(&phi.reg) {
+                if regs.contains_key(&phi.reg) {
                     tainted.insert(phi.value);
                 }
             }
             let key = (b, regs.clone());
-            if let Some(old) = at.get(&key) {
-                let agreed: HashMap<Value, u32> = old
-                    .iter()
-                    .filter(|&(v, k)| env.get(v) == Some(k))
-                    .map(|(&v, &k)| (v, k))
-                    .collect();
-                if agreed.len() == old.len() {
+            if let Some(old) = at.get_mut(&key) {
+                if old.iter().all(|(v, k)| env.get(v) == Some(k)) {
                     continue;
                 }
-                env = agreed;
+                old.retain(|v, k| env.get(v) == Some(k));
+                env = old.clone();
+            } else {
+                at.insert(key, env.clone());
             }
-            at.insert(key, env.clone());
             visits += 1;
             if visits > 4 * p.blocks.len() + 64 {
                 return false;
@@ -15329,8 +15365,23 @@ impl<'a> Lower<'a> {
                 if guard.is_some_and(|g| self.touches(g, &env, &tainted)) {
                     return false;
                 }
+                if let Some((dreg, clear_bits)) = self.unguarded_valu_overwrite(inst, guard)
+                    && let r = Reg::V(dreg)
+                    && !inst
+                        .reads
+                        .iter()
+                        .any(|&(rr, _)| rr != r && regs.contains_key(&rr))
+                {
+                    if let Some(bits) = regs.get_mut(&r) {
+                        *bits &= !clear_bits;
+                        if *bits == 0 {
+                            regs.remove(&r);
+                        }
+                    }
+                    continue;
+                }
                 // The closing branch is the lane's exit, tested below.
-                if inst.reads.iter().any(|r| regs.contains(&r.0))
+                if inst.reads.iter().any(|r| regs.contains_key(&r.0))
                     && !inst.name().starts_with("s_cbranch")
                 {
                     // Scalar arithmetic and compares into SGPRs only pass the value on.
@@ -15349,7 +15400,7 @@ impl<'a> Lower<'a> {
                         return false;
                     }
                     for &(r, w) in &inst.writes {
-                        regs.insert(r);
+                        regs.insert(r, 3);
                         tainted.insert(w);
                     }
                 } else if guard.is_none() {
@@ -15389,6 +15440,55 @@ impl<'a> Lower<'a> {
             }
         }
         true
+    }
+
+    /// Seeds `env` with constant `Atom::Phi` masks along incoming edge `n` of block `b`.
+    fn seed_edge_phi_masks(&self, b: usize, n: usize, env: &mut HashMap<Value, u32>) {
+        let p = self.x.p;
+        let st = self.x.st;
+        let Some(&q) = p.blocks[b].preds.get(n) else {
+            return;
+        };
+        let edge = self.lane_edge(q, b);
+        for phi in &p.blocks[b].phis {
+            if env.contains_key(&phi.value) {
+                continue;
+            }
+            let Some(&bm) = st.masks.get(&phi.value) else {
+                continue;
+            };
+            let Some((Atom::Phi(id), Bool::FALSE, Bool::TRUE)) = st.bools.node(bm) else {
+                continue;
+            };
+            if id != phi.value {
+                continue;
+            }
+            let arg = phi.args[n];
+            let Some(&am) = st.masks.get(&arg).or_else(|| st.other.get(&arg)) else {
+                continue;
+            };
+            let mut with_true = edge.clone();
+            with_true.push((am, false));
+            let mut with_false = edge.clone();
+            with_false.push((am, true));
+            let val = if !st.bools.meet(&with_true) {
+                Some(u32::MAX)
+            } else if !st.bools.meet(&with_false) {
+                Some(0)
+            } else {
+                None
+            };
+            if let Some(fill) = val {
+                env.insert(phi.value, fill);
+                if p.wave64
+                    && let Reg::S(c) = phi.reg
+                    && c % 2 == 0
+                    && let Some(hi) = p.blocks[b].phis.iter().find(|ph| ph.reg == Reg::S(c + 1))
+                {
+                    env.entry(hi.value).or_insert(fill);
+                }
+            }
+        }
     }
 
     /// Whether deciding `b`, given the values in `env`, may test an atom

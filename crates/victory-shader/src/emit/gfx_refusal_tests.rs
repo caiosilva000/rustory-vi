@@ -3523,3 +3523,161 @@ fn writelane_restored_mask_through_loop_phi_translates() {
     emit_cs(&code, false, 32, false)
         .expect("restored mask read as data through loop spill translates");
 }
+
+/// Loop-carried mask accumulators (`promote_derived_joins`) and lowered
+/// `s_cmp_eq_u32 exec_lo, 0` + `s_cbranch_scc1` `EXEC==0` skips (`execz_branch`) translate while
+/// leaving active-`EXEC` `Smem` joins refused.
+#[test]
+fn smem_masked_join_loop_mask_and_lowered_execz_translate() {
+    use crate::native::tests::{fspx, fspx_resource};
+    // 1. Loop-carried lane-mask accumulator initialized to 0 and updated in loop via `s_or_b32`.
+    let loop_acc = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xBE86_0380, // s_mov_b32 s6, 0
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xD4C4_0008, // LOOP: v_cmp_gt_u32 s8, 16, v0
+        0x0002_0090,
+        0x8806_0806, // s_or_b32 s6, s6, s8
+        0x8007_8107, // s_add_u32 s7, s7, 1
+        0xBF0A_8207, // s_cmp_lt_u32 s7, 2
+        0xBF85_FFF8, // s_cbranch_scc1 LOOP
+        0xBE89_3C06, // s_and_saveexec_b32 s9, s6
+        0x7E04_0281, // v_mov_b32 v2, 1
+        0x887E_097E, // s_or_b32 exec_lo, exec_lo, s9
+        0xDC70_8000,
+        0x0002_0201, // global_store_dword v1, v2, s[2:3]
+        0xBF81_0000, // s_endpgm
+    ];
+    emit_cs(&loop_acc, false, 32, false)
+        .expect("loop-carried mask accumulator translates cleanly");
+
+    // 2. Lowered `s_cmp_eq_u32 exec_lo, 0; s_cbranch_scc1` empty edge (`execz_branch`):
+    // the `Smem` arm skips cleanly with `exec_lo == 0`, while removing that skip leaves an
+    // active-EXEC `Smem` join of a buffer's base address (`dword 0`) refused.
+    let smem_join = |empty_skip: bool| {
+        let mut code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xBE8E_0380, // s_mov_b32 s14, 0
+            0xD4C4_006A,
+            0x0002_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+            0xBE8D_3C6A, // s_and_saveexec_b32 s13, vcc_lo
+            // Lowered `execz`: compare `exec_lo == 0` -> `s_cbranch_scc1 MERGE`
+            0xBF06_807E, // s_cmp_eq_u32 exec_lo, 0
+        ];
+        if empty_skip {
+            code.push(0xBF85_0003); // s_cbranch_scc1 SKIP (+3 words, sets s14 = s8 along dead edge)
+        } else {
+            code.push(0xBF84_0003); // s_cbranch_scc0 SKIP (taken when exec_lo != 0: active Smem!)
+        }
+        code.extend([
+            0xD4C4_000E,
+            0x0002_0088, // v_cmp_gt_u32 s14, 8, v0
+            0xBF82_0002, // s_branch MERGE
+            // SKIP: assign s14 = s8 (Smem buffer dword 0) on empty_skip edge:
+            0xBE8E_0308, // s_mov_b32 s14, s8
+            0xBF82_0000, // s_branch MERGE
+            // MERGE:
+            0x877E_7E0E, // s_and_b32 exec_lo, s14, exec_lo
+            0x7E00_0281, // v_mov_b32 v0, 1
+            0x887E_0D7E, // s_or_b32 exec_lo, exec_lo, s13
+            0xE070_0000,
+            0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ]);
+        let table = [fspx_resource(3, 3, 0, 0, 4, 0)];
+        let part = fspx(&bytes_of(&code), 5 << 1, [1, 1, 1], true, &table);
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    };
+    translate_with(&smem_join(true), Options::default())
+        .expect("lowered EXEC==0 skip drops inactive Smem edge from mask phi");
+    assert!(
+        translate_with(&smem_join(false), Options::default()).is_err(),
+        "Smem-mixed phi reaching masked read with active EXEC must stay refused"
+    );
+}
+
+/// Arrayed image `GetDimensions` reading descriptor `dword 5 & 15 == 1` translates cleanly.
+#[test]
+fn image_get_dimensions_arrayed_dword5_translates() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let code = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (UAV buffer)
+        0xF40C_0302,
+        0xFA00_0040, // s_load_dwordx8 s[12:19], s[4:5], 0x40
+        0xF058_0400, // image_getresinfo v[2:5], v0, s[12:19] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY
+        0x0003_0200,
+        0x8714_8F11, // s_and_b32 s20, s17, 15 (dword 5 & 15 == 1 for arrayed kind=6)
+        0x7E00_0214, // v_mov_b32 v0, s20
+        0xE070_0000,
+        0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
+        0xBF81_0000, // s_endpgm
+    ];
+    // kind = 6 (`Texture2DArray`), root = 3 (descriptor table) at dword 16 (byte offset 0x40)
+    let table = [fspx_resource(3, 3, 0, 0, 4, 0), fspx_resource(6, 3, 16, 0, 4, 0)];
+    let part = fspx(&bytes_of(&code), 5 << 1, [1, 1, 1], true, &table);
+    let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+    translate_with(&container, Options::default())
+        .expect("arrayed image GetDimensions reading dword 5 translates");
+}
+
+/// Unguarded `v_fma_mixlo_f16` + `v_fma_mixhi_f16` overwriting both halves of a VGPR clears
+/// stale `Val::Missing` taint along a `dead_on_edge` fallback path, while observing the old
+/// VGPR between the two half-writes stays refused.
+#[test]
+fn dead_on_edge_unguarded_mix_pair_clears_stale_vgpr() {
+    let layout = vec![root_const(0, 1)];
+    // Pred 0 copies a lane mask (`s5` from `v_cmp_lt_u32`) into `v1` (`Val::Missing("a lane mask read as data")`)
+    // and sets `v2 = 1`; Pred 1 sets `v1 = 0`, `v2 = 0`.
+    // Join tests `v_cmp_eq_u32 vcc_lo, 0, v2` (`dead_on_edge` skips READ arm on Pred 0 and exits to MIX).
+    let shader = |read_between_halves: bool| {
+        let mut w = vec![
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0xBE88_0380, // s_mov_b32 s8, 0
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            0xBF84_0005, // s_cbranch_scc0 ARM1 (+5 words)
+            // ARM0:
+            0xD4C1_0005,
+            0x0002_0080, // v_cmp_lt_u32 s5, 0, v0
+            0x7E02_0205, // v_mov_b32 v1, s5 (lane mask read as data -> Val::Missing)
+            0x7E04_0281, // v_mov_b32 v2, 1
+            0xBF82_0002, // s_branch JOIN
+            // ARM1:
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7E04_0280, // v_mov_b32 v2, 0
+            // JOIN:
+            0xD4C2_006A,
+            0x0002_0480, // v_cmp_eq_u32 vcc_lo, 0, v2 (0 == v2: true only on ARM1!)
+            0xBE88_3C6A, // s_and_saveexec_b32 s8, vcc_lo
+            0xBF88_0002, // s_cbranch_execz MIX
+            // READ (only active when v2 == 0, never reached by ARM0):
+            0xD4C1_006A,
+            0x0002_0280, // v_cmp_lt_u32 vcc_lo, 0, v1
+            // MIX: restore EXEC, then overwrite both halves of v1 with mixlo + mixhi
+            0x887E_087E, // s_or_b32 exec_lo, exec_lo, s8
+            0xCC21_0001,
+            0x0202_0080, // v_fma_mixlo_f16 v1, 0, v0, 0
+        ];
+        if read_between_halves {
+            w.push(0x0602_0300); // v_add_f32 v1, v0, v1 (reads v1 between mixlo and mixhi!)
+        }
+        w.extend([
+            0xCC22_0001,
+            0x0202_0080, // v_fma_mixhi_f16 v1, 0, v0, 0
+            0x7E00_0301, // v_mov_b32 v0, v1
+            0xF800_180F,
+            0x0000_0000, // exp mrt0, v0, v0, v0, v0 done vm
+            0xBF81_0000, // s_endpgm
+        ]);
+        w
+    };
+    lower_ps(&shader(false), false, layout.clone(), vec![], 0, 0, vec![], true)
+        .expect("dead_on_edge across unguarded mixlo+mixhi pair clears stale VGPR taint");
+    assert!(
+        lower_ps(&shader(true), false, layout, vec![], 0, 0, vec![], true).is_err(),
+        "reading v1 between mixlo and mixhi must keep stale VGPR taint refused"
+    );
+}

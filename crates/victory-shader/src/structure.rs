@@ -519,6 +519,10 @@ fn structure_as(program: &Program, helpers: bool, lockstep: bool) -> Result<Stru
         let cond = l.paths()?;
         let wrong = l.wrong_joins(&cond);
         if wrong.is_empty() {
+            if l.promote_derived_joins() {
+                l.reset();
+                continue;
+            }
             return l.finish(&execs, kill_lanes, &cond);
         }
         l.unresolved.extend(wrong);
@@ -574,6 +578,9 @@ struct Lanes<'a> {
     phis: Map<Value, (usize, usize)>,
     /// Mask joins found wrong when resolved to a constant: atoms instead.
     unresolved: HashSet<Value>,
+    /// Phi joins promoted to derived masks after seeing a derived incoming edge
+    /// (such as a loop-carried mask accumulator fed on a backedge).
+    derived_joins: HashSet<Key>,
     b: Bools,
     /// Masks derived from EXEC and VALU results.
     masks: Map<Key, Bool>,
@@ -621,6 +628,8 @@ struct SopMasks {
     scc: Option<Bool>,
 }
 
+type JoinArgs = (Option<(usize, usize)>, Option<(usize, usize)>, usize, Vec<Key>);
+
 const MAX_ROUNDS: usize = 256;
 
 impl<'a> Lanes<'a> {
@@ -655,6 +664,7 @@ impl<'a> Lanes<'a> {
             defs,
             phis,
             unresolved: HashSet::new(),
+            derived_joins: HashSet::new(),
             b: Bools::new(),
             masks: Map::default(),
             other: Map::default(),
@@ -1706,11 +1716,9 @@ impl<'a> Lanes<'a> {
         (m, derived)
     }
 
-    /// A mask joined by phis at a block entry, and whether a mask coming in
-    /// on a forward edge derives from EXEC or a VALU result. Where every
-    /// lane arriving so far has the incoming mask set (or clear), the join
-    /// is that constant, for a lane can only read it after arriving.
-    fn join(&mut self, k: Key) -> Option<(Bool, bool)> {
+    /// Block and aligned incoming edge keys for a phi join `k`, if at least
+    /// one half is defined by a phi.
+    fn join_args(&self, k: Key) -> Option<JoinArgs> {
         let p = self.p;
         let (lo, hi) = (self.phis.get(&k.0).copied(), self.phis.get(&k.1).copied());
         let (lo, hi, block) = match (lo, hi) {
@@ -1737,11 +1745,117 @@ impl<'a> Lanes<'a> {
         let args: Vec<Key> = (0..target.preds.len())
             .map(|n| (arg(lo, k.0, n), arg(hi, k.1, n)))
             .collect();
+        Some((lo, hi, block, args))
+    }
+
+    /// Read-only check whether all incoming edges of `k` are known masks or
+    /// constants (without creating `Atom::Opaque` or mutating `self`),
+    /// returning `Some(true)` if any source derives from EXEC or VALU.
+    fn known_mask_arg(
+        &self,
+        k: Key,
+        depth: u8,
+        memo: &mut Map<(Key, u8), Option<bool>>,
+    ) -> Option<bool> {
+        if depth == 0 {
+            return None;
+        }
+        if let Some(&res) = memo.get(&(k, depth)) {
+            return res;
+        }
+        let res = (|| {
+            if self.masks.contains_key(&k) || self.derives_mask(k, depth) {
+                return Some(true);
+            }
+            if let Some(&m) = self.other.get(&k) {
+                return (!self.has_opaque(m)).then_some(false);
+            }
+            let (u0, u1) = (self.unwrap_half_step(k.0), self.unwrap_half_step(k.1));
+            if u0.is_some() || u1.is_some() {
+                let next = (u0.unwrap_or(k.0), u1.unwrap_or(k.1));
+                if next != k {
+                    return self.known_mask_arg(next, depth - 1, memo);
+                }
+            }
+            let is_const = if self.p.wave64 {
+                self.const32(k.0).is_some() && self.const32(k.1).is_some()
+            } else {
+                self.const32(k.0).is_some()
+            };
+            if is_const {
+                return Some(false);
+            }
+            if (self.phis.contains_key(&k.0) || self.phis.contains_key(&k.1))
+                && !self.joins_loaded(k)
+                && let Some((_, _, block, args)) = self.join_args(k)
+            {
+                let mut any_derived = false;
+                let mut count = 0usize;
+                for (n, &a) in args.iter().enumerate() {
+                    let (q, _) = self.incoming[block][n];
+                    if self.index[q] < self.index[block] {
+                        any_derived |= self.known_mask_arg(a, depth - 1, memo)?;
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    return Some(any_derived);
+                }
+            }
+            None
+        })();
+        memo.insert((k, depth), res);
+        res
+    }
+
+    /// Promotes any phi join in `self.other` whose edges are all known masks or
+    /// constants (never opaque data) and where at least one incoming edge (e.g.
+    /// a loop backedge) derives from EXEC or VALU.
+    fn promote_derived_joins(&mut self) -> bool {
+        let candidates: Vec<(Key, Bool)> = self
+            .other
+            .iter()
+            .filter(|&(&k, &m)| {
+                !self.derived_joins.contains(&k) && !self.has_opaque(m) && !self.joins_loaded(k)
+            })
+            .map(|(&k, &m)| (k, m))
+            .collect();
+        let mut added = false;
+        let mut memo = Map::default();
+        for (k, _) in candidates {
+            let Some((_, _, _, args)) = self.join_args(k) else {
+                continue;
+            };
+            let mut any_derived = false;
+            let mut all_known = true;
+            for a in args {
+                match self.known_mask_arg(a, 16, &mut memo) {
+                    Some(d) => any_derived |= d,
+                    None => {
+                        all_known = false;
+                        break;
+                    }
+                }
+            }
+            if all_known && any_derived {
+                self.derived_joins.insert(k);
+                added = true;
+            }
+        }
+        added
+    }
+
+    /// A mask joined by phis at a block entry, and whether a mask coming in
+    /// on a forward edge derives from EXEC or a VALU result. Where every
+    /// lane arriving so far has the incoming mask set (or clear), the join
+    /// is that constant, for a lane can only read it after arriving.
+    fn join(&mut self, k: Key) -> Option<(Bool, bool)> {
+        let (lo, _, block, args) = self.join_args(k)?;
         if let Some(x) = self.unchanged(k, &args) {
             return Some(self.mask(x));
         }
         let id = lo.map_or(k.1, |_| k.0);
-        let mut derived = false;
+        let mut derived = self.derived_joins.contains(&k);
         // (edge condition, mask) per forward edge; back edges come later.
         let mut forward = Vec::new();
         for (n, &a) in args.iter().enumerate() {
@@ -2504,6 +2618,48 @@ pub(crate) fn xored_back<'a>(
         (b == u).then_some(a).or((a == u).then_some(b))
     };
     other(x, y).or_else(|| other(y, x))
+}
+
+/// If `block` ends in `Exit::Branch { taken, not_taken }` (`taken != not_taken`) whose taken
+/// edge is only followed when `EXEC == 0` (`s_cbranch_execz`, or `s_cmp_eq_u64`/`u32` comparing
+/// `EXEC` to `0` followed by `s_cbranch_scc1`), returns `(taken, exec_lo, exec_hi)`.
+pub(crate) fn execz_branch(
+    block: &crate::ir::Block,
+    wave64: bool,
+) -> Option<(usize, Value, Option<Value>)> {
+    let Exit::Branch { taken, not_taken } = block.exit else {
+        return None;
+    };
+    if taken == not_taken {
+        return None;
+    }
+    let insts = &block.insts;
+    if let Some(branch) = insts.last()
+        && branch.name() == "s_cbranch_execz"
+        && let Some(lo) = branch.read(Reg::S(EXEC))
+    {
+        let hi = wave64.then(|| branch.read(Reg::S(EXEC + 1))).flatten();
+        return Some((taken, lo, hi));
+    }
+    if let [.., cmp, branch] = &insts[..]
+        && branch.name() == "s_cbranch_scc1"
+        && matches!(
+            (cmp.name(), wave64),
+            ("s_cmp_eq_u64", _) | ("s_cmp_eq_u32", false)
+        )
+        && cmp.write(Reg::Scc).is_some()
+        && branch.read(Reg::Scc) == cmp.write(Reg::Scc)
+        && let Some(lo) = cmp.read(Reg::S(EXEC))
+        && matches!(
+            &cmp.fields,
+            Fields::Sop { src, .. }
+                if matches!(src.get(1), Some(Operand::Const(128) | Operand::Literal(0)))
+        )
+    {
+        let hi = wave64.then(|| cmp.read(Reg::S(EXEC + 1))).flatten();
+        return Some((taken, lo, hi));
+    }
+    None
 }
 
 #[cfg(test)]
