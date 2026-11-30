@@ -941,6 +941,17 @@ impl Halves<'_> {
         out: &mut Vec<Site>,
     ) -> Result<(), &'static str> {
         if let Some(&site) = self.defs.get(&v) {
+            let inst = &self.p.blocks[site.0].insts[site.1];
+            if let (Fields::Valu(c), "v_mov_b32") = (&inst.fields, inst.name())
+                && c.dpp.is_none()
+                && c.sdwa.is_none()
+                && let Some(&Operand::Vector { reg: from, .. }) = c.src.first()
+                && let Some(src) = inst.read(Reg::V(from))
+                && !seen.contains(&v)
+            {
+                seen.push(v);
+                return self.sites(src, seen, out);
+            }
             if !out.contains(&site) {
                 out.push(site);
             }

@@ -204,6 +204,8 @@ pub struct RenderPipeline {
     stencil: bool,
     /// A mesh pipeline: its thread-group size (the converter's reflection of the mesh shader).
     mesh: Option<MTLSize>,
+    /// Bound vertex buffer `(slot, stride)` layouts declared by the pipeline.
+    vertex_streams: Vec<(usize, usize)>,
     /// Each stage's static samplers, which the stage's argument buffer points at.
     vs_static: Option<StaticSamplers>,
     ps_static: Option<StaticSamplers>,
@@ -605,6 +607,23 @@ impl Metal {
                 .enumerate()
                 .for_each(|(i, w)| p.add(i).write_volatile(*w));
         }
+        if let Some((ref r, ref tex_view)) = keep {
+            let r_ptr = (&**r as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize;
+            let tv_ptr = tex_view
+                .as_deref()
+                .map(|t| (t as *const ProtocolObject<dyn MTLTexture>).cast::<()>() as usize);
+            let same = heap.refs.borrow().get(&index).is_some_and(|(old_r, old_tv)| {
+                let old_r_ptr =
+                    (&**old_r as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize;
+                let old_tv_ptr = old_tv
+                    .as_deref()
+                    .map(|t| (t as *const ProtocolObject<dyn MTLTexture>).cast::<()>() as usize);
+                old_r_ptr == r_ptr && old_tv_ptr == tv_ptr
+            });
+            if same {
+                return;
+            }
+        }
         let added_typed = matches!(keep, Some((_, Some(_))));
         let old = match keep {
             Some((r, tex_view)) => {
@@ -672,6 +691,7 @@ impl Metal {
 
     /// A command buffer of `queue`, with encoder execution status when tracing failures.
     fn new_command_buffer(&self, queue: &Queue) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>, String> {
+        crate::run_guard::check(&self.dev, 0)?;
         if self.trace_fails {
             let d = MTLCommandBufferDescriptor::new();
             d.setErrorOptions(MTLCommandBufferErrorOption::EncoderExecutionStatus);
@@ -731,8 +751,14 @@ impl Metal {
         attached_heaps: &mut Vec<*const Heap>,
         attach: impl FnOnce(&ProtocolObject<dyn MTLResidencySet>),
     ) {
+        if crate::run_guard::stopping() {
+            return;
+        }
         if let Some(set) = &heap.set {
             if heap.dirty.get() {
+                if crate::run_guard::check(&self.dev, 0).is_err() {
+                    return;
+                }
                 Self::commit_heap_set(heap, set, "add_commit");
                 self.request(set);
                 self.count(|c| {
@@ -968,9 +994,11 @@ impl ResourceBackend for Metal {
     }
 
     fn create_heap(&self, kind: HeapKind, count: usize) -> Result<Heap, String> {
+        let len = count.checked_mul(ENTRY).ok_or("descriptor heap size overflow")?;
+        crate::run_guard::check(&self.dev, len as u64)?;
         let buf = self
             .dev
-            .newBufferWithLength_options(count * ENTRY, MTLResourceOptions::StorageModeShared)
+            .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
             .ok_or("descriptor heap allocation failed")?;
         let set = if self.residency_sets {
             let d = MTLResidencySetDescriptor::new();
@@ -1070,25 +1098,36 @@ impl ResourceBackend for Metal {
             self.write_buffer(heap, index, buffer, title, size);
             return false;
         }
-        let td = MTLTextureDescriptor::new();
-        td.setTextureType(MTLTextureType::TypeTextureBuffer);
-        td.setPixelFormat(pf);
-        // SAFETY: `width` is in `1..=(1 << 26)` and fits inside `buffer.buf`.
-        unsafe {
-            td.setWidth(width);
-        }
-        td.setStorageMode(MTLStorageMode::Shared);
-        let mut usage = MTLTextureUsage::ShaderRead;
-        if writable {
-            usage |= MTLTextureUsage::ShaderWrite;
-        }
-        td.setUsage(usage);
-        let Some(tex) = buffer
-            .buf
-            .newTextureWithDescriptor_offset_bytesPerRow(&td, offset, width * elem_bytes)
-        else {
-            self.write_buffer(heap, index, buffer, title, size);
-            return false;
+        let key = (offset, width, pf.0, writable);
+        let tex = if let Some(cached) = buffer.typed_views.borrow().get(&key).cloned() {
+            cached
+        } else {
+            let td = MTLTextureDescriptor::new();
+            td.setTextureType(MTLTextureType::TypeTextureBuffer);
+            td.setPixelFormat(pf);
+            // SAFETY: `width` is in `1..=(1 << 26)` and fits inside `buffer.buf`.
+            unsafe {
+                td.setWidth(width);
+            }
+            td.setStorageMode(MTLStorageMode::Shared);
+            let mut usage = MTLTextureUsage::ShaderRead;
+            if writable {
+                usage |= MTLTextureUsage::ShaderWrite;
+            }
+            td.setUsage(usage);
+            let Some(tex) = buffer
+                .buf
+                .newTextureWithDescriptor_offset_bytesPerRow(&td, offset, width * elem_bytes)
+            else {
+                self.write_buffer(heap, index, buffer, title, size);
+                return false;
+            };
+            let mut cache = buffer.typed_views.borrow_mut();
+            if cache.len() >= 4096 {
+                cache.clear();
+            }
+            cache.insert(key, tex.clone());
+            tex
         };
         let gpu = self.gpu_address(buffer, title);
         let tex_id = resource_id(tex.gpuResourceID());
@@ -1165,6 +1204,12 @@ impl ResourceBackend for Metal {
     }
 
     fn create_texture(&self, d: &TextureDesc) -> Result<Texture, String> {
+        if crate::run_guard::enabled() {
+            let (block, bytes) = d.format.block();
+            let base = d.width.div_ceil(block).saturating_mul(d.height.div_ceil(block))
+                .saturating_mul(d.depth_or_layers).saturating_mul(bytes);
+            crate::run_guard::check(&self.dev, base as u64)?;
+        }
         let td = MTLTextureDescriptor::new();
         td.setTextureType(tex_type(d.dim));
         td.setPixelFormat(pixel_format(d.format));
@@ -1197,6 +1242,8 @@ impl ResourceBackend for Metal {
             .dev
             .newTextureWithDescriptor(&td)
             .ok_or("newTextureWithDescriptor failed")?;
+        // The actual allocation also includes mips and device alignment.
+        crate::run_guard::check(&self.dev, 0)?;
         Ok(Texture { tex, format: d.format })
     }
 
@@ -1391,7 +1438,7 @@ impl GraphicsBackend for Metal {
             (d.vs_layout, d.ps_layout, d.attributes, d.streams, d.color, d.depth, d.depth_test, d.cull, d.color_state, d.dual_source, d.stencil, d.raster)
         );
         let key = *blake3::Hasher::new().update(d.vs).update(d.ps.unwrap_or_default()).update(state.as_bytes()).finalize().as_bytes();
-        let made = crate::metal::within(&self.compiling_render, key, wait, || {
+        let made = crate::metal::within(self, &self.compiling_render, key, wait, || {
             let (compiler, owned) = (self.compiler()?, OwnedDesc::of(d));
             Ok(move || compiler.render(&owned.desc()))
         })?;
@@ -1403,6 +1450,10 @@ impl GraphicsBackend for Metal {
             let key = Retained::as_ptr(&p.pso) as *const u8 as usize;
             self.pipe_names.borrow_mut().insert(key, name.to_string());
         }
+    }
+
+    fn has_compile_wait(&self) -> bool {
+        self.has_compile_wait()
     }
 
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
@@ -1477,7 +1528,15 @@ impl GraphicsBackend for Metal {
         };
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         let mut first = 0;
+        let stopped = |first: usize, mut refused: Vec<usize>, error| {
+            refused.retain(|&n| n < first);
+            refused.extend(first..work.passes.len());
+            SubmitFailure { committed: first != 0, refused, error }
+        };
         for (n, pass) in work.passes.iter().enumerate() {
+            if crate::run_guard::stopping() {
+                return Err(stopped(first, refused, "Metal run is stopping".into()));
+            }
             let pass_order = order.as_ref().and_then(|o| o.fence.as_ref().map(|f| (&**f, &o.started)));
             let encoded = match pass {
                 Pass::Compute(dispatches) => {
@@ -1507,6 +1566,9 @@ impl GraphicsBackend for Metal {
                 && (n + 1) % per == 0
                 && n + 1 < work.passes.len()
             {
+                if let Err(error) = crate::run_guard::check(&self.dev, 0) {
+                    return Err(stopped(first, refused, error));
+                }
                 let piece = ((n + 1) / per) as u64;
                 cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), piece);
                 let owed = Owed::of(vec![(event.clone(), piece)], &work.passes[first..=n], 0);
@@ -1551,6 +1613,9 @@ impl GraphicsBackend for Metal {
                 }
             }
         }
+        if let Err(error) = crate::run_guard::check(&self.dev, 0) {
+            return Err(stopped(first, refused, error));
+        }
         if ordered {
             cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
@@ -1580,12 +1645,16 @@ impl GraphicsBackend for Metal {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
+            let error = done.error();
+            if let Some(e) = &error {
+                crate::run_guard::trip(format_args!("command buffer failed: {}", e.localizedDescription()));
+            }
             trace_done(serial, done);
-            landed(serial, queue_id, done.error().is_some());
+            landed(serial, queue_id, error.is_some());
             if let Some((s, l, enc)) = &tinfo {
                 let started = IN_FLIGHT.lock().unwrap().remove(s).map(|(t, _)| t);
                 gated_args(*s, true);
-                if done.error().is_none()
+                if error.is_none()
                     && let Some(t) = started
                     && t.elapsed().as_secs_f64() > 1.0
                     && TRACE_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 100
@@ -1598,7 +1667,7 @@ impl GraphicsBackend for Metal {
                     );
                 }
             }
-            if let Some(e) = done.error() {
+            if let Some(e) = error {
                 if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < if trace { 200 } else { 20 } {
                     if trace {
                         trace_failure(done, &e);
@@ -1715,8 +1784,11 @@ impl Metal {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
-            trace_done(serial, done);
             let error = done.error();
+            if let Some(e) = &error {
+                crate::run_guard::trip(format_args!("command buffer failed: {}", e.localizedDescription()));
+            }
+            trace_done(serial, done);
             landed(serial, queue_id, dropped || error.is_some());
             // A piece is traced as a whole command buffer is: slow ones, and what a failed one held
             // (a time-out carries no encoder states, so the label alone does not name the pass).
@@ -1782,6 +1854,7 @@ impl Metal {
             raster: d.raster,
             stencil: has_stencil,
             mesh,
+            vertex_streams: d.streams.iter().map(|s| (s.slot, s.stride)).collect(),
             vs_static: self.static_samplers(d.vs_layout)?,
             ps_static: if d.ps.is_some() {
                 self.static_samplers(d.ps_layout)?
@@ -2069,6 +2142,32 @@ fn flights() -> std::sync::MutexGuard<'static, std::collections::VecDeque<Flight
     FLIGHTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Enables the desktop protection for a title process before it creates Metal work.
+pub fn enable_run_guard(shutdown: fn()) -> std::io::Result<()> {
+    crate::run_guard::enable(shutdown, || flights().front().map(|f| f.since.elapsed()))
+}
+
+/// Tracks presentation buffers too so a stalled display queue wakes the same guard.
+pub(crate) fn observe_present(queue: &Queue, cb: &ProtocolObject<dyn MTLCommandBuffer>) {
+    if !crate::run_guard::enabled() {
+        return;
+    }
+    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let queue = Retained::as_ptr(&queue.0) as *const u8 as usize;
+    let owed = std::sync::Arc::new(Owed::of(Vec::new(), &[], 0));
+    flights().push_back(Flight { serial, queue, since: std::time::Instant::now(), owed });
+    let completed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+        // SAFETY: Metal passes the command buffer that completed.
+        let error = unsafe { done.as_ref() }.error();
+        if let Some(error) = &error {
+            crate::run_guard::trip(format_args!("present command buffer failed: {}", error.localizedDescription()));
+        }
+        landed(serial, queue, error.is_some());
+    });
+    // SAFETY: Metal retains the completion handler until the command buffer completes.
+    unsafe { cb.addCompletedHandler(&*completed as *const _ as *mut _) };
+}
+
 /// Metal reported on command buffer `serial` of `queue` (completed, or `failed`).
 fn landed(serial: u64, queue: usize, failed: bool) {
     flights().retain(|f| f.serial != serial);
@@ -2198,6 +2297,7 @@ const STOP_VALUE: u64 = 1 << 62;
 /// 20 GB "in use" by the GPU driver, owned by no process, until a reboot (#357). Woken first, they
 /// finish and the process exits with nothing pending.
 pub fn stop_gpu(wait: std::time::Duration) -> (usize, usize) {
+    crate::run_guard::begin_shutdown();
     let events: Vec<_> = EVENTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2218,6 +2318,9 @@ pub fn stop_gpu(wait: std::time::Duration) -> (usize, usize) {
         .collect();
     let bytes = release_sets(&sets);
     tracing::warn!(sets = sets.len(), mb = bytes >> 20, "stop: residency sets emptied");
+    if !crate::run_guard::tripped() {
+        crate::archive::flush_all();
+    }
     drained
 }
 
@@ -2715,6 +2818,24 @@ kernel void gate(device const uint *count [[buffer(20)]],
         }
         return;
     }
+    if (at.w == 3u) {
+        // Indirect indexed rectangle list (`D3D12_DRAW_INDEXED_ARGUMENTS`): `at.y` is the scratch
+        // rectangle capacity, or UINT_MAX when no bound vertex streams need gathering.
+        bool ok = run && record[1] == 1u && record[0] <= 67108864u;
+        uint rects = ok ? min(record[0] / 3u, at.y) : 0u;
+        out[0] = 4u;
+        out[1] = rects;
+        out[2] = 0u;
+        out[3] = at.y == 0xffffffffu && ok ? record[2] / 3u : 0u;
+        uint corners = rects * 3u;
+        out[4] = (corners + 63u) / 64u;
+        out[5] = 1u;
+        out[6] = 1u;
+        out[7] = corners;
+        out[8] = record[2];
+        out[9] = record[3];
+        return;
+    }
     if (at.w == 0u) {
         // Sanity-cap counted indirect draws so unfilled garbage buffers (`0xfc007c00`) do not
         // hang Metal with quintillions of vertices or instances.
@@ -2733,54 +2854,158 @@ kernel void gate(device const uint *count [[buffer(20)]],
         out[3] = run ? record[2] / 3u : 0u;
     }
 }
+
+struct GatherArgs {
+    uint stride;
+    uint corner_limit;
+    uint first_index;
+    int base_vertex;
+    uint ib_max_indices;
+    uint vb_avail;
+    uint flags;
+};
+
+kernel void rect_gather(device const uchar *ib [[buffer(20)]],
+                        device const uchar *vb [[buffer(21)]],
+                        device uchar *dst [[buffer(22)]],
+                        constant GatherArgs &args [[buffer(23)]],
+                        device const uint *indirect_gather [[buffer(24)]],
+                        uint gid [[thread_position_in_grid]]) {
+    uint corners = args.corner_limit == 0xffffffffu ? indirect_gather[0] : args.corner_limit;
+    if (gid >= corners) {
+        return;
+    }
+    uint start_index = args.corner_limit == 0xffffffffu ? indirect_gather[1] : args.first_index;
+    int base_vertex = args.corner_limit == 0xffffffffu ? int(indirect_gather[2]) : args.base_vertex;
+    uint stride = args.stride;
+    device uchar *out = dst + ulong(gid) * stride;
+    bool ok = ulong(start_index) + gid < args.ib_max_indices;
+    long vtx = 0;
+    if (ok) {
+        uint idx_slot = start_index + gid;
+        uint raw = (args.flags & 1u) != 0u
+            ? uint(ib[idx_slot * 4u])
+              | (uint(ib[idx_slot * 4u + 1u]) << 8)
+              | (uint(ib[idx_slot * 4u + 2u]) << 16)
+              | (uint(ib[idx_slot * 4u + 3u]) << 24)
+            : uint(ib[idx_slot * 2u])
+              | (uint(ib[idx_slot * 2u + 1u]) << 8);
+        vtx = long(raw) + long(base_vertex);
+        ok = vtx >= 0 && ulong(vtx) * stride + stride <= args.vb_avail;
+    }
+    if (!ok) {
+        for (uint i = 0; i < stride; i++) {
+            out[i] = 0u;
+        }
+        return;
+    }
+    device const uchar *src = vb + ulong(vtx) * stride;
+    if ((((uintptr_t)out | (uintptr_t)src | stride) & 3u) == 0u) {
+        device const uint *src4 = (device const uint *)src;
+        device uint *out4 = (device uint *)out;
+        uint words = stride >> 2u;
+        for (uint i = 0; i < words; i++) {
+            out4[i] = src4[i];
+        }
+    } else {
+        for (uint i = 0; i < stride; i++) {
+            out[i] = src[i];
+        }
+    }
+}
 "#;
 
+#[repr(C)]
+struct GatherArgs {
+    stride: u32,
+    corner_limit: u32,
+    first_index: u32,
+    base_vertex: i32,
+    ib_max_indices: u32,
+    vb_avail: u32,
+    flags: u32,
+}
+
+struct GatherStream<'a> {
+    slot: usize,
+    corner_stride: usize,
+    vb: &'a Buffer,
+    vb_title: *const u8,
+    scratch_off: usize,
+}
+
+struct GatherPlan<'a> {
+    ib: &'a Buffer,
+    ib_title: *const u8,
+    wide: bool,
+    first_index: u32,
+    base_vertex: i32,
+    direct_corners: Option<u32>,
+    streams: Vec<GatherStream<'a>>,
+}
+
+type GateRecord<'a> = (&'a ProtocolObject<dyn MTLBuffer>, usize);
+
+/// The largest gate writes ten u32s. Align each record for both buffer binding and indirect reads.
+const RENDER_GATE_STRIDE: usize = 48;
+
 impl Metal {
-    fn gate_pipeline(&self) -> Result<&ProtocolObject<dyn MTLComputePipelineState>, String> {
-        self.gate
-            .get_or_init(|| {
-                let lib = self
-                    .dev
-                    .newLibraryWithSource_options_error(
-                        &objc2_foundation::NSString::from_str(GATE),
-                        None,
-                    )
-                    .map_err(|e| e.localizedDescription().to_string())?;
-                let f = lib
-                    .newFunctionWithName(&objc2_foundation::NSString::from_str("gate"))
-                    .ok_or("no gate function")?;
-                self.dev
-                    .newComputePipelineStateWithFunction_error(&f)
-                    .map_err(|e| e.localizedDescription().to_string())
-            })
-            .as_deref()
-            .map_err(Clone::clone)
+    fn compute_kernel<'a>(
+        &self,
+        cell: &'a std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
+        name: &str,
+    ) -> Result<&'a ProtocolObject<dyn MTLComputePipelineState>, String> {
+        cell.get_or_init(|| {
+            let lib = self
+                .dev
+                .newLibraryWithSource_options_error(
+                    &objc2_foundation::NSString::from_str(GATE),
+                    None,
+                )
+                .map_err(|e| e.localizedDescription().to_string())?;
+            let f = lib
+                .newFunctionWithName(&objc2_foundation::NSString::from_str(name))
+                .ok_or_else(|| format!("no {name} function"))?;
+            self.dev
+                .newComputePipelineStateWithFunction_error(&f)
+                .map_err(|e| e.localizedDescription().to_string())
+        })
+        .as_deref()
+        .map_err(Clone::clone)
     }
 
-    /// Encodes the gate of one counted (`count`: buffer, address, index), rectangle-list (`kind` 1)
-    /// or dispatch or mesh dispatch (`kind` 2) record (`words` long at `record`) into `e`; returns the
-    /// buffer the indirect command reads instead of the record. Tracked by Metal (unlike the
-    /// title's pools), so whatever reads it later in the command buffer waits for the write.
-    /// shortcut: one gate dispatch and one small buffer per record; gate all the records of one
-    /// `ExecuteIndirect` in a single dispatch if a large `MaxCommandCount` shows up in profiles.
+    fn gate_pipeline(&self) -> Result<&ProtocolObject<dyn MTLComputePipelineState>, String> {
+        self.compute_kernel(&self.gate, "gate")
+    }
+
+    fn rect_gather_pipeline(&self) -> Result<&ProtocolObject<dyn MTLComputePipelineState>, String> {
+        self.compute_kernel(&self.rect_gather, "rect_gather")
+    }
+
+    fn gate_buffer(&self, len: usize) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, String> {
+        self.dev
+            .newBufferWithLength_options(
+                len,
+                // Tracing reads the record the GPU used back (`GATED`).
+                if self.trace_fails { MTLResourceOptions::StorageModeShared } else { MTLResourceOptions::StorageModePrivate },
+            )
+            .ok_or_else(|| "no buffer for gated indirect records".into())
+    }
+
+    /// Encodes the gate of one counted (`count`: buffer, address, index), rectangle-list (`kind` 1),
+    /// dispatch or mesh dispatch (`kind` 2), or indexed rectangle-list (`kind` 3) record (`arg_y` is
+    /// `words` for `kind` 0/1/2 or scratch rectangle capacity for `kind` 3) into `out`. The caller
+    /// orders dependent accesses. Gates in a render pass write disjoint records in a shared buffer.
     fn encode_gate(
         &self,
         e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         count: Option<(&Buffer, *const u8, u32)>,
         (record, title): (&Buffer, *const u8),
-        words: u32,
+        arg_y: u32,
         kind: u32,
         set_on_queue: bool,
-    ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, String> {
-        let out = self
-            .dev
-            .newBufferWithLength_options(
-                // A dispatch's gate also keeps what the record asked for.
-                if kind == 2 { 24 } else { words as usize * 4 },
-                // Tracing reads the record the GPU used back (`GATED`).
-                if self.trace_fails { MTLResourceOptions::StorageModeShared } else { MTLResourceOptions::StorageModePrivate },
-            )
-            .ok_or("no buffer for a gated indirect record")?;
+        (out, out_offset): GateRecord<'_>,
+    ) -> Result<(), String> {
         let counted = u32::from(count.is_some());
         // Without a count, slot 20 is bound to the record (not read).
         let (count, at, index) = count.unwrap_or((record, title, 0));
@@ -2789,10 +3014,8 @@ impl Metal {
                 e.useResource_usage(ProtocolObject::from_ref(&*b.buf), MTLResourceUsage::Read);
             }
         }
-        // What the work before wrote (the count, the record) is seen.
-        e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
         e.setComputePipelineState(self.gate_pipeline()?);
-        let args = [index, words, counted, kind];
+        let args = [index, arg_y, counted, kind];
         // SAFETY: both title ranges lie inside live buffers (the caller resolved them); the bytes
         // are copied before the call returns.
         unsafe {
@@ -2802,7 +3025,7 @@ impl Metal {
                 title as usize - record.base as usize,
                 21,
             );
-            e.setBuffer_offset_atIndex(Some(&out), 0, 22);
+            e.setBuffer_offset_atIndex(Some(out), out_offset, 22);
             e.setBytes_length_atIndex(
                 NonNull::new(args.as_ptr().cast_mut().cast()).unwrap(),
                 16,
@@ -2810,8 +3033,75 @@ impl Metal {
             );
         }
         e.dispatchThreadgroups_threadsPerThreadgroup(size([1, 1, 1]), size([1, 1, 1]));
-        e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-        Ok(out)
+        Ok(())
+    }
+
+    fn encode_rect_gather(
+        &self,
+        e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        scratch: &ProtocolObject<dyn MTLBuffer>,
+        plan: &GatherPlan<'_>,
+        gate: Option<GateRecord<'_>>,
+        set_on_queue: bool,
+    ) -> Result<(), String> {
+        let ib_off = plan.ib_title as usize - plan.ib.base as usize;
+        let ib_avail = plan.ib.buf.length().saturating_sub(ib_off);
+        let idx_width = if plan.wide { 4 } else { 2 };
+        let ib_max_indices = u32::try_from(ib_avail / idx_width).unwrap_or(u32::MAX);
+        if self.names(plan.ib, set_on_queue) {
+            e.useResource_usage(ProtocolObject::from_ref(&*plan.ib.buf), MTLResourceUsage::Read);
+        }
+        e.setComputePipelineState(self.rect_gather_pipeline()?);
+        for s in &plan.streams {
+            let vb_off = s.vb_title as usize - s.vb.base as usize;
+            let vb_avail = u32::try_from(s.vb.buf.length().saturating_sub(vb_off)).unwrap_or(u32::MAX);
+            if self.names(s.vb, set_on_queue) {
+                e.useResource_usage(ProtocolObject::from_ref(&*s.vb.buf), MTLResourceUsage::Read);
+            }
+            let args = GatherArgs {
+                stride: s.corner_stride as u32,
+                corner_limit: plan.direct_corners.unwrap_or(u32::MAX),
+                first_index: plan.first_index,
+                base_vertex: plan.base_vertex,
+                ib_max_indices,
+                vb_avail,
+                flags: u32::from(plan.wide),
+            };
+            // SAFETY: resolved title buffers are live; `args` is copied synchronously and
+            // `scratch_off` lies within the pass-allocated scratch buffer.
+            unsafe {
+                e.setBuffer_offset_atIndex(Some(&plan.ib.buf), ib_off, 20);
+                e.setBuffer_offset_atIndex(Some(&s.vb.buf), vb_off, 21);
+                e.setBuffer_offset_atIndex(Some(scratch), s.scratch_off, 22);
+                e.setBytes_length_atIndex(
+                    NonNull::new((&raw const args).cast_mut().cast()).unwrap(),
+                    std::mem::size_of::<GatherArgs>(),
+                    23,
+                );
+                match gate {
+                    Some((g, offset)) => e.setBuffer_offset_atIndex(Some(g), offset + 28, 24),
+                    None => e.setBuffer_offset_atIndex(Some(scratch), s.scratch_off, 24),
+                }
+            }
+            match (plan.direct_corners, gate) {
+                (Some(corners), _) if corners > 0 => {
+                    let groups = (corners as usize).div_ceil(64);
+                    e.dispatchThreadgroups_threadsPerThreadgroup(size([groups, 1, 1]), size([64, 1, 1]));
+                }
+                (None, Some((g, offset))) => {
+                    // SAFETY: `gate` wrote `(corners + 63) / 64, 1, 1` at byte offset 16.
+                    unsafe {
+                        e.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
+                            g,
+                            offset + 16,
+                            size([64, 1, 1]),
+                        )
+                    };
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Whether encoder `use` calls are needed for `b`: not when the queue has the pool residency set
@@ -2866,10 +3156,14 @@ impl Metal {
             // groups a record may ask for.
             let gated = match d.indirect {
                 // An open encoder left behind makes Metal abort at the next pass's encoder.
-                Some(record) => Some(
-                    self.encode_gate(&e, d.count, record, 3, 2, set_on_queue)
-                        .inspect_err(|_| e.endEncoding())?,
-                ),
+                Some(record) => {
+                    let out = self.gate_buffer(24).inspect_err(|_| e.endEncoding())?;
+                    e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                    self.encode_gate(&e, d.count, record, 3, 2, set_on_queue, (&out, 0))
+                        .inspect_err(|_| e.endEncoding())?;
+                    e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                    Some(out)
+                }
                 None => None,
             };
             if let (true, Some(g)) = (self.trace_fails, &gated) {
@@ -3073,42 +3367,173 @@ impl Metal {
             }
         }
         // Counted indirect draws, indirect rectangle lists and indirect mesh dispatches (for the
-        // most groups they may ask for) are gated first, in a compute pass of their own; when
-        // tracing, every indirect draw is, so what the GPU read is known.
+        // most groups they may ask for) are gated first, in a compute pass of their own; indexed
+        // rectangle lists also gather bound vertex streams into three-corner per-instance scratch
+        // records before rendering; when tracing, every indirect draw is gated too.
+        let mut gather_plans: Vec<Option<GatherPlan<'_>>> = Vec::with_capacity(rp.draws.len());
+        let mut gather_caps: Vec<u32> = vec![0; rp.draws.len()];
+        let mut scratch_len = 0usize;
+        for d in &rp.draws {
+            let stage_ok = matches!(
+                (d.pipeline.mesh, d.call),
+                (Some(_), DrawCall::Mesh { .. })
+                    | (
+                        None,
+                        DrawCall::Arrays { .. }
+                            | DrawCall::Indexed { .. }
+                            | DrawCall::Rects
+                            | DrawCall::IndexedRects { .. }
+                    )
+            );
+            if !stage_ok || (d.indirect.is_none() && empty_draw(&d.call)) {
+                gather_plans.push(None);
+                continue;
+            }
+            if let DrawCall::IndexedRects {
+                index_count,
+                instance_count,
+                first_index,
+                base_vertex,
+                wide,
+                ..
+            } = d.call
+            {
+                if d.indirect.is_none() && instance_count != 1 {
+                    gather_plans.push(None);
+                    continue;
+                }
+                let Some((ib, ib_title)) = d.index_buffer else {
+                    if d.indirect.is_some() {
+                        return Err("indexed draw without an index buffer".into());
+                    }
+                    gather_plans.push(None);
+                    continue;
+                };
+                let mut streams: Vec<GatherStream<'_>> = d
+                    .pipeline
+                    .vertex_streams
+                    .iter()
+                    .filter(|&&(_, s_stride)| s_stride >= 3 && s_stride % 3 == 0)
+                    .filter_map(|&(slot, s_stride)| {
+                        let &(_, vb, vb_title) = d.vertex_buffers.iter().find(|&&(s, _, _)| s == slot)?;
+                        Some(GatherStream {
+                            slot,
+                            corner_stride: s_stride / 3,
+                            vb,
+                            vb_title,
+                            scratch_off: 0,
+                        })
+                    })
+                    .collect();
+                if streams.is_empty() {
+                    gather_caps[gather_plans.len()] = u32::MAX;
+                    gather_plans.push(None);
+                    continue;
+                }
+                let rects_cap = if d.indirect.is_some() {
+                    let ib_off = ib_title as usize - ib.base as usize;
+                    let ib_avail = ib.buf.length().saturating_sub(ib_off);
+                    let ib_max_rects = ib_avail / (if wide { 4 } else { 2 }) / 3;
+                    let total_3corner: usize = streams.iter().map(|s| s.corner_stride * 3).sum();
+                    let max_by_bytes = (4usize << 20) / total_3corner.max(1);
+                    ib_max_rects.min(65_536).min(max_by_bytes)
+                } else {
+                    index_count as usize / 3
+                };
+                if rects_cap == 0 {
+                    gather_plans.push(None);
+                    continue;
+                }
+                gather_caps[gather_plans.len()] = rects_cap as u32;
+                for s in &mut streams {
+                    scratch_len = (scratch_len + 15) & !15;
+                    s.scratch_off = scratch_len;
+                    scratch_len = scratch_len
+                        .checked_add(rects_cap.saturating_mul(s.corner_stride * 3))
+                        .ok_or("indexed rectangle scratch buffer overflow")?;
+                }
+                gather_plans.push(Some(GatherPlan {
+                    ib,
+                    ib_title,
+                    wide,
+                    first_index,
+                    base_vertex,
+                    direct_corners: d.indirect.is_none().then_some(rects_cap as u32 * 3),
+                    streams,
+                }));
+            } else {
+                gather_plans.push(None);
+            }
+        }
+        let scratch = if scratch_len > 0 {
+            Some(
+                self.dev
+                    .newBufferWithLength_options(scratch_len, MTLResourceOptions::StorageModePrivate)
+                    .ok_or("no scratch buffer for indexed rectangle gather")?,
+            )
+        } else {
+            None
+        };
         let gated = |d: &Draw<'_, Metal>| {
             d.indirect.is_some()
-                && (d.count.is_some() || matches!(d.call, DrawCall::Rects | DrawCall::Mesh { .. }) || self.trace_fails)
+                && (d.count.is_some()
+                    || matches!(d.call, DrawCall::Rects | DrawCall::IndexedRects { .. } | DrawCall::Mesh { .. })
+                    || self.trace_fails)
         };
-        let mut gates = Vec::new();
-        if rp.draws.iter().any(gated) {
+        let gate_count = rp.draws.iter().filter(|d| gated(d)).count();
+        let gate_buffer = (gate_count != 0)
+            .then(|| {
+                let len = gate_count.checked_mul(RENDER_GATE_STRIDE).ok_or("render gate buffer overflow")?;
+                self.gate_buffer(len)
+            })
+            .transpose()?;
+        let mut gates = Vec::with_capacity(rp.draws.len());
+        if gate_buffer.is_some() || gather_plans.iter().any(Option::is_some) {
             let c = cb.computeCommandEncoder().ok_or("no compute encoder")?;
             if let Some((f, started)) = order
                 && started.get()
             {
                 c.waitForFence(f);
             }
-            for d in &rp.draws {
+            c.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            let mut next_gate = 0;
+            for (k, d) in rp.draws.iter().enumerate() {
                 let words = match d.call {
-                    DrawCall::Indexed { .. } => 5,
+                    DrawCall::Indexed { .. } | DrawCall::IndexedRects { .. } => 5,
                     DrawCall::Arrays { .. } | DrawCall::Rects => 4,
                     DrawCall::Mesh { .. } => 3,
                 };
                 let kind = match d.call {
                     DrawCall::Rects => 1,
                     DrawCall::Mesh { .. } => 2,
+                    DrawCall::IndexedRects { .. } => 3,
                     _ => 0,
                 };
-                gates.push(match d.indirect {
+                let gate = match d.indirect {
                     Some(record) if gated(d) => {
-                        let g = self.encode_gate(&c, d.count, record, words, kind, set_on_queue).inspect_err(|_| c.endEncoding())?;
+                        let arg_y = if kind == 3 { gather_caps[k] } else { words };
+                        let out = gate_buffer.as_deref().expect("allocated for gated draws");
+                        let offset = next_gate;
+                        next_gate += RENDER_GATE_STRIDE;
+                        self.encode_gate(&c, d.count, record, arg_y, kind, set_on_queue, (out, offset))
+                            .inspect_err(|_| c.endEncoding())?;
                         if self.trace_fails {
-                            let name = format!("{} {}", if kind == 2 { "mesh draw" } else { "draw" }, gates.len());
-                            self.trace_args.borrow_mut().push((name, g.contents().as_ptr() as usize, if kind == 2 { 6 } else { words as usize }));
+                            let name = format!("{} {k}", if kind == 2 { "mesh draw" } else { "draw" });
+                            let trace_words = if kind == 2 { 6 } else if kind == 3 { 4 } else { words as usize };
+                            self.trace_args.borrow_mut().push((name, out.contents().as_ptr() as usize + offset, trace_words));
                         }
-                        Some(g)
+                        Some((out, offset))
                     }
                     _ => None,
-                });
+                };
+                if let (Some(plan), Some(buf)) = (&gather_plans[k], &scratch) {
+                    if gate.is_some() {
+                        c.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                    }
+                    self.encode_rect_gather(&c, buf, plan, gate, set_on_queue)
+                        .inspect_err(|_| c.endEncoding())?;
+                }
+                gates.push(gate);
             }
             if let Some((f, started)) = order {
                 c.updateFence(f);
@@ -3167,7 +3592,7 @@ impl Metal {
             // The stage that reads the draw's buffers before the pixel shader.
             let first = match (d.pipeline.mesh, d.call) {
                 (Some(_), DrawCall::Mesh { .. }) => MTLRenderStages::Mesh,
-                (None, DrawCall::Arrays { .. } | DrawCall::Indexed { .. } | DrawCall::Rects) => MTLRenderStages::Vertex,
+                (None, DrawCall::Arrays { .. } | DrawCall::Indexed { .. } | DrawCall::Rects | DrawCall::IndexedRects { .. }) => MTLRenderStages::Vertex,
                 _ => {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| eprintln!("metal: a mesh draw of a vertex pipeline, or the reverse, is dropped"));
@@ -3282,6 +3707,15 @@ impl Metal {
                 );
             }
             for &(slot, b, title) in &d.vertex_buffers {
+                if let (Some(plan), Some(buf)) = (&gather_plans[k], &scratch)
+                    && let Some(s) = plan.streams.iter().find(|s| s.slot == slot)
+                {
+                    // SAFETY: `scratch` is live and holds the gathered three-corner records at `s.scratch_off`.
+                    unsafe {
+                        e.setVertexBuffer_offset_atIndex(Some(buf), s.scratch_off, VERTEX_BUFFERS + slot)
+                    };
+                    continue;
+                }
                 let off = title as usize - b.base as usize;
                 // SAFETY: the buffer is live and `off` is inside it.
                 unsafe {
@@ -3317,10 +3751,8 @@ impl Metal {
                     );
                 }
                 // A counted record is read from its gate's buffer.
-                let (args, at) = match gates.get(k).and_then(Option::as_ref) {
-                    Some(g) => (&**g, 0),
-                    None => (&*ab.buf, title as usize - ab.base as usize),
-                };
+                let (args, at) = gates.get(k).copied().flatten()
+                    .unwrap_or((&*ab.buf, title as usize - ab.base as usize));
                 if let (Some(threads), DrawCall::Mesh { .. }) = (d.pipeline.mesh, d.call) {
                     // SAFETY: the record (three group counts) is inside the live buffer.
                     unsafe {
@@ -3336,7 +3768,7 @@ impl Metal {
                 // SAFETY: the record is inside the live buffer (the caller resolved it).
                 unsafe { e.setVertexBuffer_offset_atIndex(Some(args), at, DRAW_ARGUMENTS) };
                 match (d.call, d.index_buffer) {
-                    (DrawCall::Arrays { .. } | DrawCall::Rects, _) => {
+                    (DrawCall::Arrays { .. } | DrawCall::Rects | DrawCall::IndexedRects { .. }, _) => {
                         set_index_type(&e, 0);
                         // SAFETY: as above.
                         unsafe { e.drawPrimitives_indirectBuffer_indirectBufferOffset(prim, args, at) };
@@ -3415,6 +3847,42 @@ impl Metal {
                     };
                 }
                 DrawCall::Rects => unreachable!("an indirect-only call, and so empty here"),
+                DrawCall::IndexedRects {
+                    index_count,
+                    instance_count,
+                    first_index,
+                    ..
+                } => {
+                    if instance_count != 1 {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| {
+                            tracing::warn!("metal: instanced indexed rectangle-list draw dropped");
+                        });
+                        continue;
+                    }
+                    if d.index_buffer.is_none() {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| {
+                            eprintln!("metal: an indexed draw without an index buffer is dropped")
+                        });
+                        continue;
+                    }
+                    let rects = index_count / 3;
+                    let base_instance = if gather_plans[k].is_some() { 0 } else { first_index / 3 };
+                    dp[..4].copy_from_slice(&[4, rects, 0, base_instance]);
+                    ib = 0;
+                    set_draw_bytes(&e, &dp, ib);
+                    // SAFETY: arguments draw `rects` four-vertex strip instances.
+                    unsafe {
+                        e.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                            prim,
+                            0,
+                            4,
+                            rects as usize,
+                            base_instance as usize,
+                        )
+                    };
+                }
                 DrawCall::Indexed {
                     index_count,
                     instance_count,
@@ -3509,6 +3977,9 @@ fn empty_draw(call: &DrawCall) -> bool {
         DrawCall::Mesh { groups } => groups.contains(&0),
         // Only an indirect call.
         DrawCall::Rects => true,
+        DrawCall::IndexedRects { index_count, instance_count, .. } => {
+            index_count < 3 || instance_count == 0
+        }
     }
 }
 
@@ -3597,6 +4068,7 @@ mod render_target_tests {
             raster: Raster::default(),
             stencil: false,
             mesh: None,
+            vertex_streams: Vec::new(),
             vs_static: None,
             ps_static: None,
         };
@@ -4484,5 +4956,51 @@ mod heap_usage_tests {
         m.residency_sets = false;
         let plain = m.create_heap(HeapKind::Resource, 1).unwrap();
         assert_eq!(m.heap_allocations(&plain, &[0]), None);
+    }
+
+    #[test]
+    fn typed_views_cache_reuses_view_and_heap_entry_skips_redundant_residency_update() {
+        let Ok(m) = Metal::new() else { return };
+        let m = m.with_heap_sets();
+        let arena = crate::mem::Alias::new(4096).unwrap();
+        // SAFETY: `arena.primary` is a writable `4096`-byte allocation.
+        unsafe { std::ptr::write_bytes(arena.primary, 0, arena.len) };
+        let buf = victory_backend::backend::ComputeBackend::wrap_title_memory(
+            &m,
+            arena.primary,
+            arena.len,
+        )
+        .unwrap();
+        let heap = m.create_heap(HeapKind::Resource, 8).unwrap();
+
+        m.write_typed_buffer(&heap, 0, &buf, arena.primary, 64, Format::Rgba32Float, false);
+        m.write_typed_buffer(&heap, 1, &buf, arena.primary, 64, Format::Rgba32Float, false);
+        assert_eq!(buf.typed_views.borrow().len(), 1);
+        let tv0 = {
+            let refs = heap.refs.borrow();
+            let t0 = refs[&0].1.as_ref().expect("slot 0 typed view");
+            let t1 = refs[&1].1.as_ref().expect("slot 1 typed view");
+            let p0 = (&**t0 as *const ProtocolObject<dyn MTLTexture>).cast::<()>() as usize;
+            let p1 = (&**t1 as *const ProtocolObject<dyn MTLTexture>).cast::<()>() as usize;
+            assert_eq!(p0, p1, "matching typed buffer slices should share one cached MTLTexture");
+            p0
+        };
+
+        // Writing the exact same `(buffer, typed view)` back to slot 0 skips residency set churn.
+        heap.dirty.set(false);
+        m.write_typed_buffer(&heap, 0, &buf, arena.primary, 64, Format::Rgba32Float, false);
+        assert!(
+            !heap.dirty.get(),
+            "repeating the exact same typed buffer resource must not dirty residency"
+        );
+        assert_eq!(heap.typed_views.get(), 2);
+
+        // A different format creates and caches a distinct view (`tv0 != tv2`).
+        m.write_typed_buffer(&heap, 2, &buf, arena.primary, 64, Format::Rg32Float, false);
+        assert_eq!(buf.typed_views.borrow().len(), 2);
+        let refs = heap.refs.borrow();
+        let t2 = refs[&2].1.as_ref().expect("slot 2 typed view");
+        let tv2 = (&**t2 as *const ProtocolObject<dyn MTLTexture>).cast::<()>() as usize;
+        assert_ne!(tv0, tv2);
     }
 }

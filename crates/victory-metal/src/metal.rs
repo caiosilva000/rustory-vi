@@ -31,11 +31,16 @@ pub struct Metal {
     pub(crate) title_buffer_bytes: std::sync::Arc<AtomicU64>,
     /// Compiled pipelines kept across runs, opened at the first pipeline (when the cache folder is set).
     pub(crate) archive: std::cell::OnceCell<Option<std::sync::Arc<crate::archive::Archive>>>,
-    /// Compute pipelines being made on threads of their own (`create_compute_pipeline_within`),
-    /// by their DXIL and layout.
+    /// pipelines a `pipeline-compile` thread is making or has made, by what they are made of.
     compiling: Compiling<Result<ComputeState, String>>,
     /// As `compiling`, the render and mesh pipelines (`create_render_pipeline_within`).
     pub(crate) compiling_render: Compiling<Result<(crate::gfx::RenderState, Option<MTLSize>), String>>,
+    /// Optional inline wait cap for `within_capped`: if set and exceeded, `within_capped` stores
+    /// `(CompileWait, remaining_wait)` in `pending_wait` so callers holding an outer lock can drop
+    /// their lock and wait off-lock before polling again.
+    pub(crate) compile_cap: std::cell::Cell<Option<std::time::Duration>>,
+    pub(crate) pending_wait:
+        std::cell::RefCell<Option<(std::sync::Arc<CompileWait>, std::time::Duration)>>,
     /// `VICTORY_TRACE_GPU_FAILS`: label command buffers and encoders, report failures with them.
     pub(crate) trace_fails: bool,
     /// The most passes of a submission in one command buffer (`VICTORY_PASSES_PER_BUFFER`;
@@ -56,6 +61,9 @@ pub struct Metal {
     /// The kernel that gates `ExecuteIndirect` records by a count (`gfx.rs`), made at first use.
     pub(crate) gate:
         std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
+    /// The kernel that gathers indexed rectangle-list vertex corners into a scratch buffer (`gfx.rs`).
+    pub(crate) rect_gather:
+        std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
     /// Every sampler made, by descriptor: a heap entry holds only the sampler's ID, which Metal
     /// hands to a new sampler once the old one is freed. Few distinct descriptors exist.
     #[allow(clippy::type_complexity)]
@@ -72,9 +80,60 @@ pub struct Metal {
 const PASSES_PER_BUFFER: usize = 0;
 
 type ComputeState = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+
+/// Notification handle allowing a caller to wait for an in-flight background pipeline compile
+/// without holding outer locks (such as `TITLE`).
+pub struct CompileWait {
+    ready: (std::sync::Mutex<bool>, std::sync::Condvar),
+}
+
+impl CompileWait {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(CompileWait {
+            ready: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+        })
+    }
+
+    pub(crate) fn notify(&self) {
+        let mut done = self.ready.0.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        self.ready.1.notify_all();
+    }
+
+    /// Blocks up to `dur` until the compile finishes. Returns `true` if finished.
+    pub fn wait_timeout(&self, dur: std::time::Duration) -> bool {
+        let mut done = self.ready.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *done {
+            return true;
+        }
+        let deadline = std::time::Instant::now() + dur;
+        while !*done {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            let (guard, timeout) = self
+                .ready
+                .1
+                .wait_timeout(done, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            done = guard;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+        *done
+    }
+}
+
+pub(crate) struct PendingCompile<T> {
+    pub(crate) rx: std::sync::mpsc::Receiver<crate::archive::Sendable<T>>,
+    pub(crate) wait: std::sync::Arc<CompileWait>,
+    /// The first draw or dispatch still has its normal wait budget.
+    prefetched: bool,
+}
+
 /// Pipelines a `pipeline-compile` thread is making or has made, by what they are made of.
-pub(crate) type Compiling<T> =
-    std::cell::RefCell<std::collections::HashMap<[u8; 32], std::sync::mpsc::Receiver<crate::archive::Sendable<T>>>>;
+pub(crate) type Compiling<T> = std::cell::RefCell<std::collections::HashMap<[u8; 32], PendingCompile<T>>>;
 
 /// Seconds since the first `Metal::new` (about process start), for the failure trace.
 pub(crate) fn since_start() -> f64 {
@@ -184,6 +243,10 @@ pub struct Pipeline(
     pub(crate) Option<crate::gfx::StaticSamplers>,
 );
 
+pub(crate) type TypedViewKey = (usize, usize, usize, bool);
+pub(crate) type TypedViewCache =
+    std::collections::HashMap<TypedViewKey, Retained<ProtocolObject<dyn MTLTexture>>>;
+
 /// A wrapped range of title memory.
 pub struct Buffer {
     pub(crate) buf: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -193,6 +256,8 @@ pub struct Buffer {
     pub(crate) title_bytes: std::sync::Arc<AtomicU64>,
     /// The residency set it is in (so that dropping it leaves the set).
     pub(crate) resident: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
+    /// Reused buffer-backed `TypeTextureBuffer` views keyed by `(offset, width, format, writable)`.
+    pub(crate) typed_views: std::cell::RefCell<TypedViewCache>,
 }
 
 impl Drop for Buffer {
@@ -298,6 +363,8 @@ impl Metal {
             archive: Default::default(),
             compiling: Default::default(),
             compiling_render: Default::default(),
+            compile_cap: Default::default(),
+            pending_wait: Default::default(),
             trace_fails: {
                 since_start();
                 std::env::var_os("VICTORY_TRACE_GPU_FAILS").is_some()
@@ -314,6 +381,7 @@ impl Metal {
             trace_enc: Default::default(),
             trace_args: Default::default(),
             gate: Default::default(),
+            rect_gather: Default::default(),
             samplers: Default::default(),
         })
     }
@@ -327,9 +395,49 @@ impl Metal {
         Ok(Compiler { dev: self.dev.clone(), msc: self.msc.clone()?, archive: self.archive().cloned() })
     }
 
+    /// Starts a likely first-use compute pipeline without blocking on compilation.
+    pub fn prewarm_compute(&self, dxil: &[u8], layout: Option<&RootLayout>) -> bool {
+        use std::time::Duration;
+        let mut compiling = self.compiling.borrow_mut();
+        // Limit retained results and leave the other workers available for work requested by a frame.
+        if compiling.len() >= 12 || compiling.values().any(|p| !p.wait.wait_timeout(Duration::ZERO)) {
+            return false;
+        }
+        let key = compile_key(dxil, layout);
+        if compiling.contains_key(&key) || crate::run_guard::stopping() {
+            return false;
+        }
+        let Ok(make) = self.compute_job(dxil, layout) else { return false };
+        compiling.insert(key, enqueue_compile(make, true));
+        true
+    }
+
+    fn compute_job(
+        &self,
+        dxil: &[u8],
+        layout: Option<&RootLayout>,
+    ) -> Result<impl FnOnce() -> Result<ComputeState, String> + Send + 'static + use<>, String> {
+        let (compiler, dxil, layout) = (self.compiler()?, dxil.to_vec(), layout.cloned());
+        Ok(move || compiler.compute(&dxil, layout.as_ref()))
+    }
+
     /// The pipeline archive, if the cache is on.
     pub(crate) fn archive(&self) -> Option<&std::sync::Arc<crate::archive::Archive>> {
         self.archive.get_or_init(|| crate::archive::Archive::open(&self.dev)).as_ref()
+    }
+
+    /// Limits how long `create_*_pipeline_within` waits synchronously; longer waits return `Ok(None)`
+    /// and stash a [`CompileWait`] handle to await outside outer locks.
+    pub fn set_inline_compile_cap(&self, cap: Option<std::time::Duration>) {
+        self.compile_cap.set(cap);
+    }
+
+    pub fn take_compile_wait(&self) -> Option<(std::sync::Arc<CompileWait>, std::time::Duration)> {
+        self.pending_wait.borrow_mut().take()
+    }
+
+    pub fn has_compile_wait(&self) -> bool {
+        self.pending_wait.borrow().is_some()
     }
 
     /// At most `n` passes of a submission in one command buffer (0: no limit).
@@ -382,6 +490,7 @@ impl Metal {
         len: usize,
         owner: Option<Box<dyn std::any::Any + Send + Sync>>,
     ) -> Result<Buffer, String> {
+        crate::run_guard::check(&self.dev, len as u64)?;
         let p = NonNull::new(ptr.cast()).ok_or("null title memory")?;
         let dealloc = owner.map(|owner| {
             let slot = std::sync::Mutex::new(Some(owner));
@@ -408,6 +517,7 @@ impl Metal {
             bytes: len as u64,
             title_bytes: self.title_buffer_bytes.clone(),
             resident: Default::default(),
+            typed_views: Default::default(),
         })
     }
 }
@@ -438,7 +548,8 @@ static JOBS: (std::sync::Mutex<Vec<Job>>, std::sync::Condvar) = (std::sync::Mute
 fn compile_later(job: Job) {
     static THREADS: std::sync::Once = std::sync::Once::new();
     THREADS.call_once(|| {
-        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 4));
+        for _ in 0..workers {
             let _ = std::thread::Builder::new().name("pipeline-compile".into()).spawn(|| {
                 loop {
                     let mut jobs = JOBS.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -458,10 +569,25 @@ fn compile_later(job: Job) {
     JOBS.1.notify_one();
 }
 
+fn enqueue_compile<T: 'static>(job: impl FnOnce() -> T + Send + 'static, prefetched: bool) -> PendingCompile<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let notifier = CompileWait::new();
+    let notify_tx = std::sync::Arc::clone(&notifier);
+    compile_later(Box::new(move || {
+        let _ = tx.send(crate::archive::Sendable(job()));
+        notify_tx.notify();
+    }));
+    PendingCompile { rx, wait: notifier, prefetched }
+}
+
 /// What the job `start` gives makes, on a `pipeline-compile` thread, if it comes within `wait`.
 /// `None` while it is still being made: the same `key` later picks it up, without waiting again
 /// (its draws come many times a frame, and frames after the first would stall on it in turn).
+/// A prefetch preserves the first draw's wait budget if the pipeline is still compiling.
+/// When `metal` has `compile_cap` set (`Some(cap)`) and `wait > cap`, waits only `cap` inline and
+/// records `(CompileWait, remaining)` in `metal.pending_wait` if the compile is still running.
 pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
+    metal: &Metal,
     compiling: &Compiling<T>,
     key: [u8; 32],
     wait: std::time::Duration,
@@ -469,21 +595,26 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
 ) -> Result<Option<T>, String> {
     use std::sync::mpsc::RecvTimeoutError;
     let started = compiling.borrow_mut().remove(&key);
-    let (rx, wait) = match started {
-        Some(rx) => (rx, std::time::Duration::ZERO),
-        None => {
-            let job = start()?;
-            let (tx, rx) = std::sync::mpsc::channel();
-            compile_later(Box::new(move || {
-                let _ = tx.send(crate::archive::Sendable(job()));
-            }));
-            (rx, wait)
+    let (entry, wait) = match started {
+        Some(mut entry) => {
+            let wait = if std::mem::take(&mut entry.prefetched) { wait } else { std::time::Duration::ZERO };
+            (entry, wait)
         }
+        None => (enqueue_compile(start()?, false), wait),
     };
-    match rx.recv_timeout(wait) {
+    let cap = metal.compile_cap.get();
+    let (inline_wait, deferred_rem) = match cap {
+        Some(c) if wait > c => (c, wait.saturating_sub(c)),
+        _ => (wait, std::time::Duration::ZERO),
+    };
+    match entry.rx.recv_timeout(inline_wait) {
         Ok(made) => Ok(Some(made.0)),
         Err(RecvTimeoutError::Timeout) => {
-            compiling.borrow_mut().insert(key, rx);
+            if !deferred_rem.is_zero() {
+                *metal.pending_wait.borrow_mut() =
+                    Some((std::sync::Arc::clone(&entry.wait), deferred_rem));
+            }
+            compiling.borrow_mut().insert(key, entry);
             Ok(None)
         }
         Err(RecvTimeoutError::Disconnected) => Err("the pipeline's compile thread ended without a result".into()),
@@ -576,6 +707,7 @@ impl ComputeBackend for Metal {
     }
 
     fn host_buffer(&self, len: usize) -> Result<(Buffer, *mut u8), String> {
+        crate::run_guard::check(&self.dev, len as u64)?;
         let buf = self
             .dev
             .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
@@ -587,6 +719,7 @@ impl ComputeBackend for Metal {
             bytes: 0,
             title_bytes: self.title_buffer_bytes.clone(),
             resident: Default::default(),
+            typed_views: Default::default(),
         };
         Ok((buffer, base))
     }
@@ -595,6 +728,7 @@ impl ComputeBackend for Metal {
         if !self.pool_sets {
             return Ok(());
         }
+        crate::run_guard::check(&self.dev, 0)?;
         let set = {
             let mut slot = self.pool_set.borrow_mut();
             match &*slot {
@@ -658,10 +792,7 @@ impl ComputeBackend for Metal {
         layout: Option<&RootLayout>,
         wait: std::time::Duration,
     ) -> Result<Option<Pipeline>, String> {
-        let made = within(&self.compiling, compile_key(dxil, layout), wait, || {
-            let (compiler, dxil, layout) = (self.compiler()?, dxil.to_vec(), layout.cloned());
-            Ok(move || compiler.compute(&dxil, layout.as_ref()))
-        })?;
+        let made = within(self, &self.compiling, compile_key(dxil, layout), wait, || self.compute_job(dxil, layout))?;
         made.map(|state| Ok(Pipeline(state?, self.static_samplers(layout)?))).transpose()
     }
 
@@ -929,7 +1060,10 @@ mod tests {
         let Some(m) = backend() else { return };
         let none = std::time::Duration::ZERO;
         let (tx, rx) = std::sync::mpsc::channel();
-        m.compiling.borrow_mut().insert(compile_key(AFFINE, None), rx);
+        m.compiling.borrow_mut().insert(
+            compile_key(AFFINE, None),
+            PendingCompile { rx, wait: CompileWait::new(), prefetched: false },
+        );
         assert!(m.create_compute_pipeline_within(AFFINE, None, none).unwrap().is_none());
         // Not waited for again, whatever the frame has left.
         let asked = std::time::Instant::now();
@@ -942,5 +1076,71 @@ mod tests {
         let other = include_bytes!("../tests/fixtures/heap_rw.dxil");
         assert!(m.create_compute_pipeline_within(other, None, std::time::Duration::MAX).unwrap().is_some());
         assert!(m.compiling.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_prewarmed_compute_pipeline_is_reused_on_first_request() {
+        let Some(m) = backend() else { return };
+        assert!(m.prewarm_compute(AFFINE, None));
+        assert!(!m.prewarm_compute(AFFINE, None));
+        let wait = m.compiling.borrow()[&compile_key(AFFINE, None)].wait.clone();
+        assert!(wait.wait_timeout(std::time::Duration::from_secs(30)));
+        assert!(m.create_compute_pipeline_within(AFFINE, None, std::time::Duration::ZERO).unwrap().is_some());
+        assert!(m.compiling.borrow().is_empty());
+    }
+
+    #[test]
+    fn an_unfinished_prefetch_preserves_the_first_dispatch_wait_budget() {
+        use std::time::Duration;
+        let Some(m) = backend() else { return };
+        let (_tx, rx) = std::sync::mpsc::channel();
+        m.compiling.borrow_mut().insert(compile_key(AFFINE, None), PendingCompile {
+            rx, wait: CompileWait::new(), prefetched: true,
+        });
+        m.set_inline_compile_cap(Some(Duration::ZERO));
+        let budget = Duration::from_secs(1);
+        assert!(m.create_compute_pipeline_within(AFFINE, None, budget).unwrap().is_none());
+        assert_eq!(m.pending_wait.borrow_mut().take().unwrap().1, budget);
+        assert!(m.create_compute_pipeline_within(AFFINE, None, budget).unwrap().is_none());
+        assert!(m.pending_wait.borrow().is_none());
+    }
+
+    #[test]
+    fn inline_compile_cap_yields_waiter_for_off_lock_wait() {
+        let Some(m) = backend() else { return };
+        let key = [0xABu8; 32];
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_bg = std::sync::Arc::clone(&called);
+        // Simulate starting a slow compile with a 5ms cap: since `started` isn't cached, `within`
+        // starts the background thread, caps inline wait to 5ms, and hands out `CompileWait`.
+        m.set_inline_compile_cap(Some(std::time::Duration::from_millis(5)));
+        let cap_test = within(
+            &m,
+            &m.compiling,
+            key,
+            std::time::Duration::from_secs(2),
+            || {
+                Ok(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    called_bg.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Err::<ComputeState, String>("done".into())
+                })
+            },
+        )
+        .unwrap();
+        assert!(cap_test.is_none());
+        let (handle, rem) = m.take_compile_wait().expect("slow compile must yield off-lock waiter");
+        assert!(rem > std::time::Duration::from_secs(1));
+        assert!(handle.wait_timeout(rem));
+        assert!(called.load(std::sync::atomic::Ordering::Relaxed));
+        m.set_inline_compile_cap(None);
+        let err = within(&m, &m.compiling, key, std::time::Duration::ZERO, || {
+            unreachable!("already started");
+            #[allow(unreachable_code)]
+            Ok(|| Err("unreachable".into()))
+        })
+        .unwrap()
+        .expect("ready after wait_timeout");
+        assert!(err.is_err());
     }
 }

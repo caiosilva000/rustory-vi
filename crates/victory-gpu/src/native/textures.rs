@@ -11,7 +11,7 @@
 //! shortcut: the detile runs on the CPU (`Layout::detile`, the code the D3D12 host uses too) and
 //! a thread hashes the memory of every sampled texture round after round (see `Watch`); a compute detile that reads the
 //! pool buffer directly and a per-page change test (what `watch.rs` gives the D3D12 host) are the
-//! next step. A change detiles the whole texture.
+//! next step. Sampled texture updates detile the changed mips.
 //!
 //! A submission's textures are read, hashed and detiled on a few threads without the host's lock
 //! ([`prepare`]); only the probes that pick them ([`Title::sync_jobs`]) and the uploads
@@ -316,6 +316,147 @@ fn is_all_zero(bytes: &[u8]) -> bool {
     chunks.iter().all(|&c| c == [0u8; 64]) && tail.iter().all(|&b| b == 0)
 }
 
+/// The bounds of a mip's blocks in one array slice or depth slab, outside the shared tail.
+fn mip_span(layout: &Layout, mip: usize) -> std::ops::Range<usize> {
+    let end = mip.checked_sub(1).map_or(layout.slice_size, |prev| layout.mips[prev].offset);
+    layout.mips[mip].offset as usize..end as usize
+}
+
+fn mip_blocks<'a>(
+    layout: &Layout,
+    tiled: &'a [u8],
+    span: std::ops::Range<usize>,
+) -> Option<impl Iterator<Item = &'a [u8]> + use<'a>> {
+    let slice_size = layout.slice_size as usize;
+    if span.is_empty() || span.end > slice_size {
+        return None;
+    }
+    Some(tiled.get(..layout.size as usize)?.chunks_exact(slice_size).map(move |slice| &slice[span.clone()]))
+}
+
+/// A slice's chain in physical order, from the shared tail or smallest mip to the largest mip.
+struct MipRegions {
+    lengths: Box<[usize]>,
+    slice_size: usize,
+}
+
+impl MipRegions {
+    fn new(layout: &Layout) -> Option<Self> {
+        let first_tail = layout.first_tail_mip as usize;
+        let slice_size = layout.slice_size as usize;
+        let mut lengths: Vec<_> = (0..first_tail).rev().map(|mip| mip_span(layout, mip).len()).collect();
+        if first_tail < layout.mips.len() {
+            let tail_size = first_tail.checked_sub(1).map_or(slice_size, |mip| layout.mips[mip].offset as usize);
+            lengths.insert(0, tail_size);
+        }
+        if lengths.is_empty() || lengths.contains(&0) || lengths.iter().sum::<usize>() != slice_size {
+            return None;
+        }
+        Some(Self { lengths: lengths.into_boxed_slice(), slice_size })
+    }
+
+    fn hashes(&self, mut bytes: &[u8]) -> Vec<blake3::Hash> {
+        if bytes.len() == self.slice_size {
+            self.lengths.iter().map(|&len| {
+                let (region, rest) = bytes.split_at(len);
+                bytes = rest;
+                blake3::hash(region)
+            }).collect()
+        } else {
+            let mut digest = RegionHasher::new(self);
+            digest.update(bytes);
+            digest.finish()
+        }
+    }
+}
+
+/// Hashes a contiguous read in scanner-sized pieces while keeping mip boundaries across chunks.
+struct RegionHasher<'a> {
+    regions: &'a MipRegions,
+    hashes: Vec<blake3::Hasher>,
+    index: usize,
+    remaining: usize,
+}
+
+impl<'a> RegionHasher<'a> {
+    fn new(regions: &'a MipRegions) -> Self {
+        Self {
+            regions, hashes: vec![blake3::Hasher::new(); regions.lengths.len()],
+            index: 0, remaining: regions.lengths[0],
+        }
+    }
+
+    fn update(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let (region, rest) = bytes.split_at(bytes.len().min(self.remaining));
+            self.hashes[self.index].update(region);
+            bytes = rest;
+            self.remaining -= region.len();
+            if self.remaining == 0 {
+                self.index = (self.index + 1) % self.hashes.len();
+                self.remaining = self.regions.lengths[self.index];
+            }
+        }
+    }
+
+    fn finish(self) -> Vec<blake3::Hash> {
+        self.hashes.into_iter().map(|hash| hash.finalize()).collect()
+    }
+}
+
+fn join_mip_hashes(hashes: &[blake3::Hash]) -> blake3::Hash {
+    if let [only] = hashes { return *only; }
+    let mut digest = blake3::Hasher::new();
+    for hash in hashes {
+        digest.update(hash.as_bytes());
+    }
+    digest.finalize()
+}
+
+#[derive(Clone)]
+struct MipTracking {
+    regions: Arc<MipRegions>,
+    hashes: Arc<MipHashes>,
+}
+
+#[derive(Default)]
+struct MipHashes {
+    levels: Box<[blake3::Hash]>,
+    tail: Option<blake3::Hash>,
+}
+
+impl MipHashes {
+    fn read(&self, layout: &Layout, tiled: &[u8], raw: &[blake3::Hash], skip: usize) -> Option<(Arc<Self>, u32)> {
+        let first_tail = layout.first_tail_mip as usize;
+        let tail = (first_tail < layout.mips.len()).then_some(raw[0]);
+        let mut levels = Vec::with_capacity(layout.mips.len() - skip);
+        let mut changed = 0;
+        for mip in skip..layout.mips.len() {
+            let old = self.levels.get(mip - skip).copied();
+            let hash = if mip < first_tail {
+                raw[raw.len() - 1 - mip]
+            } else if let Some(hash) = old.filter(|_| self.tail == tail) {
+                hash
+            } else {
+                // Tail mips share a block, so compare only this mip's texels when it changes.
+                let mut digest = blake3::Hasher::new();
+                let slices = if layout.desc.dimension == Dimension::Tex3d { 1 } else { layout.slices };
+                for slice in 0..slices {
+                    layout.visit_texel_bytes(tiled, mip as u32, slice, |bytes| {
+                        digest.update(bytes);
+                    }).ok()?;
+                }
+                digest.finalize()
+            };
+            levels.push(hash);
+            if old != Some(hash) {
+                changed |= 1 << mip;
+            }
+        }
+        Some((Arc::new(Self { levels: levels.into_boxed_slice(), tail }), changed))
+    }
+}
+
 /// Detiles the mips of `tiled` needed to bring a host texture up to date. Mips whose bit in
 /// `uploaded_mips` (`mip < 32`) is still clear sit at zero in the fresh host texture, so non-tail
 /// mips whose tiled bytes are all zero (unmapped fine mips of a streamed texture) skip staging
@@ -329,6 +470,7 @@ fn detile_changed(
     tiled: &[u8],
     uploaded_mips: u32,
     skip: usize,
+    changed: u32,
 ) -> (Vec<Level>, u32, Result<(), String>) {
     if !layout.addressable() {
         return (
@@ -342,28 +484,17 @@ fn detile_changed(
     }
     let slices = if dimension == Dimension::Tex3d { 1 } else { layout.slices };
     let n = layout.desc.element_bytes as usize;
-    let slice_size = layout.slice_size as usize;
     let mut levels = Vec::new();
     let mut detiled_mips = 0u32;
     for mip in skip as u32..layout.mips.len() as u32 {
         let bit = if mip < 32 { 1u32 << mip } else { 0 };
-        if bit != 0 && uploaded_mips & bit == 0 && mip < layout.first_tail_mip {
-            let mip_start = layout.mips[mip as usize].offset as usize;
-            let mip_end = if mip > 0 {
-                layout.mips[mip as usize - 1].offset as usize
-            } else {
-                slice_size
-            };
-            let zero_across_slices = mip_start <= mip_end
-                && (0..layout.slices as usize).all(|s| {
-                    let base = s * slice_size;
-                    tiled
-                        .get(base + mip_start..base + mip_end)
-                        .is_some_and(is_all_zero)
-                });
-            if zero_across_slices {
-                continue;
-            }
+        if bit != 0 && changed & bit == 0 {
+            continue;
+        }
+        if bit != 0 && uploaded_mips & bit == 0 && mip < layout.first_tail_mip
+            && mip_blocks(layout, tiled, mip_span(layout, mip as usize)).is_some_and(|mut blocks| blocks.all(is_all_zero))
+        {
+            continue;
         }
         let m = &layout.mips[mip as usize];
         let row = m.width as usize * n;
@@ -392,7 +523,7 @@ fn detile_changed(
 /// and the error that stopped it short if one did.
 /// `skip` as for [`detile_changed`].
 fn detile(layout: &Layout, dimension: Dimension, format: u32, tiled: &[u8], skip: usize) -> (Vec<Level>, Result<(), String>) {
-    let (levels, _, result) = detile_changed(layout, dimension, format, tiled, u32::MAX, skip);
+    let (levels, _, result) = detile_changed(layout, dimension, format, tiled, u32::MAX, skip, u32::MAX);
     (levels, result)
 }
 
@@ -572,16 +703,18 @@ struct Watch {
     /// read in userspace rather than trapping into Mach VM per page.
     pools: HashMap<usize, Arc<PoolTable>>,
     dirty: std::collections::HashSet<usize>,
-    /// The hash of each texture's memory as last read whole, by the scanner or by a submission.
-    /// What a submission read, the host texture holds: the scanner does not report it again (it
-    /// used to report every new texture and every write a probe had caught already, and each
-    /// report is the whole texture read once more).
-    seen: HashMap<usize, blake3::Hash>,
+    /// Last applied hash, or the scanner's first observation for a render target. Keep it until
+    /// a submission applies the read so a discarded job's change can be found again.
+    baseline: HashMap<usize, blake3::Hash>,
+    /// Sampled mip chains use the same regions for scanner and submission fingerprints.
+    mip_regions: HashMap<usize, Arc<MipRegions>>,
     /// Textures whose last whole read met an unmapped or protected range (fine mips not mapped yet).
     partial: std::collections::HashSet<usize>,
     /// Bumped whenever a submission begins or applies a whole read of a watched texture, so an
     /// in-flight scanner round that started earlier discards its older (possibly torn) hash.
     epoch: HashMap<usize, u64>,
+    /// Reads owned by batches until applied or dropped. The serial distinguishes a reused key.
+    readers: HashMap<(usize, u64), usize>,
 }
 
 impl Watch {
@@ -592,9 +725,25 @@ impl Watch {
         self.entries.remove(&key);
         self.pools.remove(&key);
         self.dirty.remove(&key);
-        self.seen.remove(&key);
+        self.baseline.remove(&key);
+        self.mip_regions.remove(&key);
         self.partial.remove(&key);
         self.epoch.remove(&key);
+    }
+
+    fn queued(&self, key: usize, serial: u64) -> bool {
+        self.dirty.contains(&key) || self.readers.contains_key(&(key, serial))
+    }
+
+    fn applied(&mut self, key: usize, hash: blake3::Hash, unreadable: bool) {
+        *self.epoch.entry(key).or_default() += 1;
+        self.baseline.insert(key, hash);
+        self.dirty.remove(&key);
+        if unreadable {
+            self.partial.insert(key);
+        } else {
+            self.partial.remove(&key);
+        }
     }
 }
 
@@ -610,37 +759,86 @@ fn watch_in<R>(watched: &Watched, f: impl FnOnce(&mut Watch) -> R) -> R {
     f(watched.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
 }
 
+/// Suppresses scanner reads while a batch owns the next whole read of these textures.
+struct Reading<'a> {
+    watched: &'a Watched,
+    keys: Vec<(usize, u64)>,
+}
+
+impl<'a> Reading<'a> {
+    fn begin(watched: &'a Watched, jobs: impl Iterator<Item = (usize, u64)>) -> Self {
+        let keys = watch_in(watched, |w| {
+            let mut keys = Vec::new();
+            for (key, serial) in jobs {
+                if w.entries.get(&key).is_some_and(|entry| entry.3 == serial) {
+                    *w.epoch.entry(key).or_default() += 1;
+                    *w.readers.entry((key, serial)).or_default() += 1;
+                    w.dirty.remove(&key);
+                    keys.push((key, serial));
+                }
+            }
+            keys
+        });
+        Self { watched, keys }
+    }
+}
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        if self.keys.is_empty() {
+            return;
+        }
+        watch_in(self.watched, |w| {
+            for key in &self.keys {
+                let count = w.readers.get_mut(key).expect("registered read");
+                *count -= 1;
+                if *count == 0 {
+                    w.readers.remove(key);
+                }
+            }
+        });
+    }
+}
+
 /// One round of the scanner: hashes the memory of each texture `watched` lists, without holding
-/// it, and marks those that changed since they were last read whole.
-fn scan_round(watched: &Watched, buf: &mut [u8]) {
+/// it. A texture already queued for a whole read needs no further scan until the batch finishes.
+/// Returns the number of bytes scanned.
+fn scan_round(watched: &Watched, buf: &mut [u8]) -> u64 {
     let list: Vec<(usize, (usize, usize, bool, u64))> = watch_in(watched, |w| {
-        let Watch { entries, pools, seen, partial, epoch, .. } = w;
+        let Watch { entries, pools, baseline, mip_regions, partial, epoch, .. } = w;
         pools.retain(|k, _| entries.contains_key(k));
-        seen.retain(|k, _| entries.contains_key(k));
+        baseline.retain(|k, _| entries.contains_key(k));
+        mip_regions.retain(|k, _| entries.contains_key(k));
         partial.retain(|k| entries.contains_key(k));
         epoch.retain(|k, _| entries.contains_key(k));
-        entries.iter().map(|(&k, &v)| (k, v)).collect()
+        w.entries.iter().filter_map(|(&key, &entry)| (!w.queued(key, entry.3)).then_some((key, entry))).collect()
     });
+    let mut bytes = 0;
     for &(key, entry) in &list {
-        let (at, size, target, _) = entry;
-        // What it is compared with; `None` (skipped) if it was released since the list.
+        let (at, size, target, serial) = entry;
         let known = |w: &Watch| {
-            (w.entries.get(&key) == Some(&entry))
-                .then(|| (w.seen.get(&key).copied(), w.epoch.get(&key).copied().unwrap_or(0)))
+            (w.entries.get(&key) == Some(&entry) && !w.queued(key, serial))
+                .then(|| (w.baseline.get(&key).copied(), w.epoch.get(&key).copied().unwrap_or(0)))
         };
-        let Some((state @ (before, _), was_partial, pool)) = watch_in(watched, |w| {
-            known(w).map(|s| (s, w.partial.contains(&key), w.pools.get(&key).cloned()))
+        let Some((state @ (before, _), was_partial, pool, mip_regions)) = watch_in(watched, |w| {
+            known(w).map(|s| (s, w.partial.contains(&key), w.pools.get(&key).cloned(), w.mip_regions.get(&key).cloned()))
         }) else {
             continue;
         };
+        bytes += size as u64;
         let mut h = blake3::Hasher::new();
+        let mut mip_digest = mip_regions.as_deref().map(RegionHasher::new);
         let mut unreadable = false;
         for off in (0..size).step_by(buf.len()) {
             let n = buf.len().min(size - off);
             unreadable |= !read_bytes(pool.as_deref(), at + off, &mut buf[..n], was_partial);
-            h.update(&buf[..n]);
+            if let Some(digest) = &mut mip_digest {
+                digest.update(&buf[..n]);
+            } else {
+                h.update(&buf[..n]);
+            }
         }
-        let h = h.finalize();
+        let h = mip_digest.map_or_else(|| h.finalize(), |digest| join_mip_hashes(&digest.finish()));
         watch_in(watched, |w| {
             // Released, or begun/applied by a submission while it was hashed here: this reading is
             // the older one, and the next round compares with the submission's.
@@ -652,12 +850,14 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
             } else {
                 w.partial.remove(&key);
             }
-            w.seen.insert(key, h);
-            if before != Some(h) && !(target && before.is_none()) {
+            if target && before.is_none() {
+                w.baseline.insert(key, h);
+            } else if before != Some(h) {
                 w.dirty.insert(key);
             }
         });
     }
+    bytes
 }
 
 fn start_scanner() {
@@ -681,6 +881,8 @@ pub struct Tracked<B: ResourceBackend> {
     serial: u64,
     /// The hash of the memory last uploaded; `None` for targets and before the first upload.
     last: Option<blake3::Hash>,
+    /// Individual mip baselines for sampled textures. An empty set precedes the first read.
+    mip_tracking: Option<MipTracking>,
     /// Uploads of its memory so far.
     pub uploads: u64,
     /// Bitmask of mip levels (`mip < 32`) uploaded with non-zero texels (or `u32::MAX` for targets
@@ -714,6 +916,46 @@ pub struct Tracked<B: ResourceBackend> {
     /// The submission ([`Budget::serial`]) it was last named or shown at: the texture budget gives
     /// up the least recently used first.
     used: u64,
+    /// Bytes the backend reported allocated for `texture`.
+    allocated: usize,
+    /// Title keys that expose a view of this texture's mip range.
+    mip_aliases: Vec<usize>,
+}
+
+pub(super) struct MipView<B: ResourceBackend> {
+    owner: usize,
+    info: TextureInfo,
+    view: Rc<B::Texture>,
+}
+
+/// A sampled 2D texture can use a mip view if both title layouts put each texel at the same
+/// address. Keep separate backing for tails, XOR swizzles, volumes, arrays and GPU targets.
+fn matching_mips(parent: &TextureInfo, child: &TextureInfo) -> Option<usize> {
+    let (p, c) = (parent.desc()?, child.desc()?);
+    let (pl, cl) = (&parent.layout, &child.layout);
+    if p.dim != TexDim::D2 || c.dim != TexDim::D2 || p.format != c.format || p.format.is_depth()
+        || p.render_target || c.render_target || p.unordered_access || c.unordered_access
+        || (parent.format == 115) != (child.format == 115)
+        || parent.dropped_levels() != 0 || child.dropped_levels() != 0
+        || !pl.addressable() || !cl.addressable() || pl.desc.swizzle.xor()
+        || pl.desc.swizzle != cl.desc.swizzle || pl.block != cl.block
+        || pl.desc.dimension != cl.desc.dimension || pl.desc.samples != cl.desc.samples
+        || pl.desc.element_bytes != cl.desc.element_bytes || pl.desc.block != cl.desc.block
+    {
+        return None;
+    }
+    let distance = child.memory.addr().checked_sub(parent.memory.addr())? as u64;
+    let first = pl.mips.iter().position(|m| m.offset == distance && m.tail.is_none())?;
+    if p.width.checked_shr(first as u32)?.max(1) != c.width
+        || p.height.checked_shr(first as u32)?.max(1) != c.height
+    {
+        return None;
+    }
+    let levels = pl.mips.get(first..first + cl.mips.len())?;
+    levels.iter().zip(&cl.mips).all(|(p, c)| {
+        p.tail.is_none() && c.tail.is_none() && p.offset.checked_sub(distance) == Some(c.offset)
+            && victory_formats::texture::Mip { offset: c.offset, ..*p } == *c
+    }).then_some(first)
 }
 
 impl<B: ResourceBackend> Tracked<B> {
@@ -722,6 +964,29 @@ impl<B: ResourceBackend> Tracked<B> {
     fn kept_from_memory(&self) -> bool {
         self.gpu_written && (self.uploads > 0 || self.info.render_target())
     }
+}
+
+/// The other format of an sRGB or signed pair sharing the exact same channel/block layout in Metal.
+fn format_twin(f: Format) -> Option<Format> {
+    Some(match f {
+        Format::Rgba8Unorm => Format::Rgba8UnormSrgb,
+        Format::Rgba8UnormSrgb => Format::Rgba8Unorm,
+        Format::Bgra8Unorm => Format::Bgra8UnormSrgb,
+        Format::Bgra8UnormSrgb => Format::Bgra8Unorm,
+        Format::Bc1 => Format::Bc1Srgb,
+        Format::Bc1Srgb => Format::Bc1,
+        Format::Bc3 => Format::Bc3Srgb,
+        Format::Bc3Srgb => Format::Bc3,
+        Format::Bc7 => Format::Bc7Srgb,
+        Format::Bc7Srgb => Format::Bc7,
+        Format::Bc6h => Format::Bc6hSigned,
+        Format::Bc6hSigned => Format::Bc6h,
+        _ => return None,
+    })
+}
+
+fn same_pixel_layout(a: Format, b: Format) -> bool {
+    a == b || format_twin(a) == Some(b)
 }
 
 /// The other format of an sRGB pair.
@@ -747,13 +1012,15 @@ pub(super) const HOT: u32 = 600;
 ///
 /// shortcut: past a few thousand blank textures a write is noticed a few submissions late (unless
 /// the scanner catches it first); at least `MIN_SYNC_HOT` of each are probed whatever the time.
-const PROBE_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
+pub(super) const PROBE_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
 /// Hot textures a submission probes at least, however long the probes take.
 const MIN_SYNC_HOT: usize = 32;
 /// Pages of a large hot texture's memory a probe reads, spread over it.
 const PROBE_PAGES: usize = 8;
 /// Bytes sampled per page when probing a large hot texture.
 const PROBE_SAMPLE: usize = 256;
+/// A probe up to this size already checks every byte.
+const PROBE_COMPLETE: usize = PROBE_PAGES * PROBE_SAMPLE;
 /// Hot textures up to this size whose last write its samples missed are read whole at every probe
 /// (a glyph cache gets a few glyphs at a time). Those written so that the samples showed it (a
 /// streamed texture, written whole after its blank upload) are read whole now and then
@@ -880,7 +1147,7 @@ fn probe_read(
     scratch: &mut Vec<u8>,
     mut seen: impl FnMut(&[u8]),
 ) {
-    if whole || size <= PROBE_PAGES * PROBE_SAMPLE {
+    if whole || size <= PROBE_COMPLETE {
         const CHUNK: usize = 1 << 20;
         let cap = size.min(CHUNK);
         if scratch.len() < cap {
@@ -1003,6 +1270,10 @@ fn probe_round<B: ResourceBackend>(
             remove(keys, idx, &mut start, wrapped);
             continue;
         }
+        if dirty.contains(&key) {
+            idx += 1;
+            continue;
+        }
         probed += 1;
         let at = t.info.memory as usize;
         let leave = if let Some(sync_serial) = hot_serial {
@@ -1018,7 +1289,7 @@ fn probe_round<B: ResourceBackend>(
             // Its samples at the last upload (`sync_apply` moves them on).
             let before = t.probe;
             let changed = before != Some(sampled);
-            if !changed && t.uploads >= 2 && t.info.size <= PROBE_WHOLE {
+            if !changed && t.uploads >= 2 && (PROBE_COMPLETE + 1..=PROBE_WHOLE).contains(&t.info.size) {
                 let every = if t.sampled_sees_writes {
                     WHOLE_EVERY << u32::from(t.unchanged_whole).min(WHOLE_BACKOFF_MAX)
                 } else {
@@ -1207,7 +1478,11 @@ impl<B: PresentBackend> Title<B> {
     /// Makes the host texture of title texture `key` if it has none yet and registers it for
     /// views. `false` when there is none (not a title texture, or one the host cannot represent).
     pub fn realize(&mut self, key: usize) -> bool {
-        if self.textures.contains_key(&key) || self.copies_of.contains_key(&key) {
+        self.realize_with_budget(key, true)
+    }
+
+    fn realize_with_budget(&mut self, key: usize, allow_new_copy: bool) -> bool {
+        if self.textures.contains_key(&key) || self.copies_of.contains_key(&key) || self.mip_views.contains_key(&key) {
             return true;
         }
         let Some(info) = self.pending.remove(&key) else {
@@ -1224,15 +1499,35 @@ impl<B: PresentBackend> Title<B> {
             }
             return false;
         };
-        if self.host.is_evicted(key) {
-            BUDGET_TRACE[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        let rebuilt = self.host.is_evicted(key);
+        let note_rebuilt = || {
+            if rebuilt {
+                BUDGET_TRACE[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
         if let Some(owner) = self.identical_copy(&info) {
             let tex = self.textures[&owner].texture.clone();
             self.host.register_texture(key, &tex);
             self.copies_of.insert(key, (owner, info));
             SHARED_TRACE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            note_rebuilt();
             return true;
+        }
+        if let Some((owner, first)) = self.mip_copy(&info) {
+            let view = ViewDesc { format: desc.format, mips: (first, desc.mips), slices: (0, 1) };
+            if let Ok(view) = self.host.backend.create_texture_view(&self.textures[&owner].texture, &view) {
+                let view = Rc::new(view);
+                self.host.register_texture(key, &view);
+                self.mip_views.insert(key, MipView { owner, info, view });
+                self.textures.get_mut(&owner).expect("live backing").mip_aliases.push(key);
+                SHARED_TRACE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                note_rebuilt();
+                return true;
+            }
+        }
+        if !allow_new_copy {
+            self.texture_created(key, info);
+            return false;
         }
         let tex = match self.host.texture(&desc) {
             Ok(t) => t,
@@ -1241,10 +1536,15 @@ impl<B: PresentBackend> Title<B> {
                 return false;
             }
         };
+        note_rebuilt();
+        let allocated = self.host.backend.allocated_size(&tex);
         self.at_memory.entry(info.memory as usize).or_default().push(key);
+        self.index_mip_starts(&info, key, true);
+        self.placed_reach = self.placed_reach.max(info.size as u64);
         self.host.register_texture(key, &tex);
         self.host.set_dropped_levels(key, info.dropped_levels(), desc.mips);
         self.budget.live += info.size as u64;
+        self.budget.allocated += allocated as u64;
         static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Depth-stencil textures are GPU-written depth targets whose CPU tile layout (e.g.
@@ -1272,7 +1572,7 @@ impl<B: PresentBackend> Title<B> {
                     self.host.backend.upload_texture(&tex, 0, 0, &linear, row, row * m.height as usize);
                 }
             } else {
-                // Sampled textures enter `WATCH` once their first submission read populates `seen`
+                // Sampled textures enter `WATCH` once their first submission sets a baseline
                 // (`sync_apply`), avoiding a duplicate whole read by the background scanner.
                 self.unloaded.insert(key);
             }
@@ -1282,6 +1582,12 @@ impl<B: PresentBackend> Title<B> {
         } else {
             0
         };
+        static INITIAL_MIPS: std::sync::OnceLock<Arc<MipHashes>> = std::sync::OnceLock::new();
+        let mip_tracking = (uploaded_mips == 0 && desc.mips > 1 && info.layout.addressable()
+            && info.layout.size == info.size as u64)
+            .then(|| MipRegions::new(&info.layout)).flatten().map(|regions| MipTracking {
+                regions: Arc::new(regions), hashes: INITIAL_MIPS.get_or_init(Arc::default).clone(),
+            });
         self.textures.insert(
             key,
             Tracked {
@@ -1289,6 +1595,7 @@ impl<B: PresentBackend> Title<B> {
                 info,
                 serial,
                 last: None,
+                mip_tracking,
                 uploads: 0,
                 uploaded_mips,
                 hot_until: 0,
@@ -1302,15 +1609,18 @@ impl<B: PresentBackend> Title<B> {
                 target_views: Vec::new(),
                 gpu_written: false,
                 used: self.budget.serial,
+                allocated,
+                mip_aliases: Vec::new(),
             },
         );
         true
     }
 
     /// A live copy that title texture `info` would duplicate: one over the same memory with the
-    /// same layout, dimensions and host format, filled from that memory the same way (B4G4R4A4 is
-    /// converted on upload), not a render target or depth (the GPU's, not memory's) and not
-    /// GPU-written. Views of either then sample the same texels from one texture.
+    /// same layout, dimensions and compatible host format (exact match or sRGB/signed twin),
+    /// filled from that memory the same way (B4G4R4A4 is converted on upload), not a render
+    /// target or depth (the GPU's, not memory's) and not GPU-written. Views of either then sample
+    /// the same texels from one texture.
     fn identical_copy(&self, info: &TextureInfo) -> Option<usize> {
         let desc = info.desc()?;
         if info.render_target() || desc.format.is_depth() {
@@ -1326,30 +1636,63 @@ impl<B: PresentBackend> Title<B> {
                 && (o.width, o.height, o.depth_or_layers) == (info.width, info.height, info.depth_or_layers)
                 && o.flags & UNORDERED_ACCESS == info.flags & UNORDERED_ACCESS
                 && (o.format == 115) == (info.format == 115)
-                && o.desc().is_some_and(|d| d.format == desc.format)
+                && o.desc().is_some_and(|d| same_pixel_layout(d.format, desc.format))
         })
+    }
+
+    fn mip_copy(&self, info: &TextureInfo) -> Option<(usize, usize)> {
+        self.mip_starts.get(&info.memory.addr())?.iter().find_map(|&key| {
+            let parent = &self.textures[&key];
+            if !self.holds_only_memory(key, parent) {
+                return None;
+            }
+            matching_mips(&parent.info, info).map(|first| (key, first))
+        })
+    }
+
+    fn index_mip_starts(&mut self, info: &TextureInfo, key: usize, add: bool) {
+        if info.desc().is_none_or(|d| d.dim != TexDim::D2 || d.render_target || d.unordered_access)
+            || info.layout.desc.swizzle.xor() || !info.layout.addressable()
+        {
+            return;
+        }
+        for level in info.layout.mips.iter().filter(|m| m.tail.is_none()) {
+            let Some(at) = info.memory.addr().checked_add(level.offset as usize) else { continue };
+            if add {
+                self.mip_starts.entry(at).or_default().push(key);
+            } else if let Some(keys) = self.mip_starts.get_mut(&at) {
+                keys.retain(|&k| k != key);
+                if keys.is_empty() {
+                    self.mip_starts.remove(&at);
+                }
+            }
+        }
     }
 
     /// The key whose copy title texture `key` uses: its own, or the identical copy it shares.
     fn owner_of(&self, key: usize) -> usize {
-        self.copies_of.get(&key).map_or(key, |&(owner, _)| owner)
+        self.copies_of.get(&key).map(|&(owner, _)| owner)
+            .or_else(|| self.mip_views.get(&key).map(|view| view.owner)).unwrap_or(key)
     }
 
     /// The format of the host texture of title texture `key`.
     pub fn format_of(&self, key: usize) -> Option<Format> {
-        let key = self.owner_of(key);
-        self.textures.get(&key).and_then(|t| t.info.desc()).map(|d| d.format)
+        self.mip_views.get(&key).and_then(|view| view.info.desc())
+            .or_else(|| self.copies_of
+            .get(&key)
+            .and_then(|(_, i)| i.desc()))
+            .or_else(|| self.textures.get(&self.owner_of(key)).and_then(|t| t.info.desc()))
+            .map(|d| d.format)
     }
 
     /// The host texture of title texture `key`.
     pub fn texture_of(&mut self, key: usize) -> Option<Rc<B::Texture>> {
         self.realize(key);
-        let key = self.owner_of(key);
         let serial = self.budget.serial;
-        self.textures.get_mut(&key).map(|t| {
-            t.used = serial;
-            t.texture.clone()
-        })
+        let owner = self.owner_of(key);
+        let texture = self.textures.get_mut(&owner)?;
+        texture.used = serial;
+        Some(self.mip_views.get(&key).map_or(&texture.texture, |view| &view.view).clone())
     }
 
     /// Resolves a render-target view to its attachment and its effective format. The base
@@ -1361,6 +1704,9 @@ impl<B: PresentBackend> Title<B> {
     ) -> Option<(Rc<B::Texture>, Format)> {
         let key = record.resource as usize;
         self.realize(key);
+        if self.mip_views.contains_key(&key) {
+            return None;
+        }
         let key = self.owner_of(key);
         let t = self.textures.get_mut(&key)?;
         let desc = t.info.desc()?;
@@ -1413,6 +1759,7 @@ impl<B: PresentBackend> Title<B> {
         let key = self.shared.iter().find(|(_, (_, placed))| *placed == key).map_or(key, |(&object, _)| object);
         if let Some(t) = self.textures.get_mut(&key) {
             t.gpu_written = true;
+            t.mip_tracking = None;
             (t.hot_until, t.blank) = (0, false);
             if t.kept_from_memory() {
                 watch(|w| w.released(key));
@@ -1592,11 +1939,16 @@ impl<B: PresentBackend> Title<B> {
 
     pub fn texture_released(&mut self, key: usize) {
         self.copies_of.remove(&key);
+        if let Some(view) = self.mip_views.remove(&key) {
+            self.textures.get_mut(&view.owner).expect("live backing").mip_aliases.retain(|&k| k != key);
+        }
         self.covered.remove(&key);
         if let Some(t) = self.textures.remove(&key) {
             self.budget.live -= t.info.size as u64;
+            self.budget.allocated -= t.allocated as u64;
             self.budget.min_deferred_room = 0;
             let at = t.info.memory as usize;
+            self.index_mip_starts(&t.info, key, false);
             if let Some(keys) = self.at_memory.get_mut(&at) {
                 keys.retain(|&k| k != key);
                 if keys.is_empty() {
@@ -1607,19 +1959,36 @@ impl<B: PresentBackend> Title<B> {
             // show it, so it is neither made nor uploaded again), the others share its.
             let mut sharing: Vec<usize> = self.copies_of.iter().filter(|(_, (o, _))| *o == key).map(|(&k, _)| k).collect();
             sharing.sort_unstable();
-            if let Some((&first, rest)) = sharing.split_first() {
-                let (_, info) = self.copies_of.remove(&first).expect("listed");
-                for k in rest {
-                    self.copies_of.get_mut(k).expect("listed").0 = first;
+            let keep = sharing.first().copied().or_else(|| t.mip_aliases.iter().copied().min());
+            if let Some(first) = keep {
+                let mut t = t;
+                if let Some((_, info)) = self.copies_of.remove(&first) {
+                    t.info = info;
+                }
+                for k in sharing.into_iter().filter(|&k| k != first) {
+                    self.copies_of.get_mut(&k).expect("listed").0 = first;
+                }
+                for alias in &t.mip_aliases {
+                    self.mip_views.get_mut(alias).expect("listed").owner = first;
                 }
                 if self.unloaded.contains(&key) {
                     self.unloaded.insert(first);
                 }
-                self.budget.live += info.size as u64;
+                self.budget.live += t.info.size as u64;
+                self.budget.allocated += t.allocated as u64;
                 self.at_memory.entry(at).or_default().push(first);
-                watch(|w| w.entries.insert(first, (at, info.size, false, t.serial)));
-                let mut t = t;
-                t.info = info;
+                self.index_mip_starts(&t.info, first, true);
+                watch(|w| {
+                    if let Some(entry) = w.entries.remove(&key) { w.entries.insert(first, entry); }
+                    if let Some(pools) = w.pools.remove(&key) { w.pools.insert(first, pools); }
+                    if let Some(hash) = w.baseline.remove(&key) { w.baseline.insert(first, hash); }
+                    if let Some(regions) = w.mip_regions.remove(&key) { w.mip_regions.insert(first, regions); }
+                    if let Some(epoch) = w.epoch.remove(&key) { w.epoch.insert(first, epoch); }
+                    if w.dirty.remove(&key) { w.dirty.insert(first); }
+                    if w.partial.remove(&key) { w.partial.insert(first); }
+                });
+                if t.hot_until != 0 { self.hot_keys.push(first); }
+                if t.blank { self.blank_keys.push(first); }
                 self.textures.insert(first, t);
             }
         }
@@ -1661,33 +2030,46 @@ impl<B: PresentBackend> Title<B> {
                 REPLACED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 REPLACED[1].fetch_add(u64::from(were.contains(&(address, key))), std::sync::atomic::Ordering::Relaxed);
             }
-            self.host.forget_resource(old);
+            // Clear heap entries that still showed `old` so replaced placements drop Metal
+            // residency immediately instead of lingering until their slots are overwritten.
+            self.host.release_resource(old);
             self.texture_released(old);
         }
     }
 
-    /// Placed copies over `[address, address + size)` that start elsewhere, which placed texture
-    /// `key` now covers, are marked covered: given up once nothing uses them
-    /// ([`Self::give_up_covered`]). Guess: the title is done with a placed view once it places
-    /// another over its memory (it does so when it streams something else in). Never marked:
-    /// copies that hold what title memory does not (render targets, depth, GPU-written, ever
-    /// viewed for unordered access).
+    /// Realized textures (placed views or sampled objects) over `[address, address + size)` that
+    /// start elsewhere, which placed texture `key` now covers, are marked covered: given up once
+    /// nothing uses them ([`Self::give_up_covered`]). Guess: the title is done with a placed view
+    /// or prior object once it places another over its memory (it does so when it streams something
+    /// else in). Never marked: copies that hold what title memory does not (render targets, depth,
+    /// GPU-written, ever viewed for unordered access), or shared object/placed aliases.
     fn give_up_overlapped(&mut self, address: u64, key: usize, size: u64) {
         let end = address.saturating_add(size);
-        let over: Vec<usize> = self
-            .placed
-            .range(address.saturating_sub(self.placed_reach)..end)
-            .filter(|&(&a, &(k, _))| a != address && k != key)
-            .map(|(_, &(k, _))| k)
-            .filter(|k| {
-                self.textures.get(k).is_some_and(|t| {
+        let min_addr = usize::try_from(address.saturating_sub(self.placed_reach)).unwrap_or(usize::MAX);
+        let max_addr = usize::try_from(end).unwrap_or(usize::MAX);
+        let mut over = Vec::new();
+        for (&a, keys) in self.at_memory.range(min_addr..max_addr) {
+            if a as u64 == address {
+                continue;
+            }
+            for &k in keys {
+                if k == key
+                    || self.shared.get(&k).is_some_and(|&(_, p)| p == key)
+                    || self.shared.get(&key).is_some_and(|&(_, p)| p == k)
+                {
+                    continue;
+                }
+                if let Some(t) = self.textures.get(&k) {
                     let o = t.info.memory as u64;
-                    o < end
-                        && o + t.info.size as u64 > address
-                        && self.holds_only_memory(*k, t)
-                })
-            })
-            .collect();
+                    if o < end
+                        && o.saturating_add(t.info.size as u64) > address
+                        && self.holds_only_memory(k, t)
+                    {
+                        over.push(k);
+                    }
+                }
+            }
+        }
         self.covered.extend(over);
     }
 
@@ -1706,12 +2088,7 @@ impl<B: PresentBackend> Title<B> {
             if self.budget.named.contains_key(&k) || !self.evictable(k, t) {
                 continue;
             }
-            let info = t.info.clone();
-            OVERLAP_TRACE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            OVERLAP_TRACE[1].fetch_add(info.size as u64, std::sync::atomic::Ordering::Relaxed);
-            self.host.evict_texture(k);
-            self.texture_released(k);
-            self.pending.insert(k, info);
+            self.evict_tracked(k, true);
         }
     }
 
@@ -1811,6 +2188,380 @@ impl<B: PresentBackend> Title<B> {
             self.sync_apply(prepared);
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+const PROBE_SNAPSHOT_CAP: usize = 512;
+
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct ProbeJobMeta {
+    format: u32,
+    dimension: Dimension,
+    last: Option<blake3::Hash>,
+    mip_tracking: Option<MipTracking>,
+    uploaded_mips: u32,
+    skip: usize,
+}
+
+#[cfg(target_os = "macos")]
+pub(super) struct ProbeCandidate {
+    key: usize,
+    serial: u64,
+    pools: Arc<PoolTable>,
+    memory: usize,
+    size: usize,
+    layout: Layout,
+    partial: bool,
+    probe: Option<blake3::Hash>,
+    uploads: u64,
+    sampled_sees_writes: bool,
+    unchanged_whole: u8,
+    skipped: u32,
+    job_meta: Option<ProbeJobMeta>,
+}
+
+#[cfg(target_os = "macos")]
+impl ProbeCandidate {
+    fn to_job(&self) -> Option<Job> {
+        let meta = self.job_meta.as_ref()?;
+        Some(Job {
+            key: self.key,
+            serial: self.serial,
+            pools: self.pools.clone(),
+            memory: self.memory,
+            size: self.size,
+            format: meta.format,
+            dimension: meta.dimension,
+            layout: self.layout.clone(),
+            last: meta.last,
+            mip_tracking: meta.mip_tracking.clone(),
+            uploaded_mips: meta.uploaded_mips,
+            partial: self.partial,
+            skip: meta.skip,
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) struct SyncCollect {
+    sync_serial: u64,
+    budget: Option<std::time::Duration>,
+    already_queued: HashSet<usize>,
+    initial_jobs: Vec<Job>,
+    hot_candidates: Vec<ProbeCandidate>,
+    blank_candidates: Vec<ProbeCandidate>,
+}
+
+#[cfg(target_os = "macos")]
+struct HotProbeUpdate {
+    key: usize,
+    serial: u64,
+    skipped: u32,
+    changed: bool,
+}
+
+#[cfg(target_os = "macos")]
+struct BlankProbeUpdate {
+    key: usize,
+    serial: u64,
+}
+
+#[cfg(target_os = "macos")]
+pub(super) struct ProbeResult {
+    sync_serial: u64,
+    hot_updates: Vec<HotProbeUpdate>,
+    blank_updates: Vec<BlankProbeUpdate>,
+    first_unprobed_hot: Option<usize>,
+    first_unprobed_blank: Option<usize>,
+    probe_cost: [std::time::Duration; 2],
+}
+
+#[cfg(target_os = "macos")]
+fn collect_probe_candidates<B: ResourceBackend>(
+    textures: &mut Textures<B>,
+    pools: &Arc<PoolTable>,
+    keys: &mut Vec<usize>,
+    cursor: &mut usize,
+    sync_serial: u64,
+    hot: bool,
+    cap: usize,
+) -> Vec<ProbeCandidate> {
+    if keys.is_empty() || cap == 0 {
+        *cursor = 0;
+        return Vec::new();
+    }
+    let remove = |keys: &mut Vec<usize>, idx: usize, start: &mut usize, wrapped: bool| {
+        if wrapped {
+            *start -= 1;
+            keys.swap(idx, *start);
+            keys.swap_remove(*start);
+        } else {
+            keys.swap_remove(idx);
+        }
+    };
+    let mut out = Vec::with_capacity(keys.len().min(cap));
+    let mut start = *cursor % keys.len();
+    let mut idx = start;
+    let mut wrapped = false;
+    while out.len() < cap {
+        if !wrapped && idx >= keys.len() {
+            idx = 0;
+            wrapped = true;
+        }
+        if wrapped && idx >= start {
+            break;
+        }
+        let key = keys[idx];
+        let Some(t) = textures.get_mut(&key) else {
+            remove(keys, idx, &mut start, wrapped);
+            continue;
+        };
+        if hot {
+            if t.hot_until == 0 || t.hot_until < sync_serial {
+                t.hot_until = 0;
+                remove(keys, idx, &mut start, wrapped);
+                continue;
+            }
+        } else if !t.blank {
+            remove(keys, idx, &mut start, wrapped);
+            continue;
+        }
+        let job_meta = (!t.info.desc().is_some_and(|d| d.format.is_depth())
+            && !t.kept_from_memory())
+        .then(|| ProbeJobMeta {
+            format: t.info.format,
+            dimension: t.info.dimension,
+            last: t.last,
+            mip_tracking: t.mip_tracking.clone(),
+            uploaded_mips: t.uploaded_mips,
+            skip: t.info.dropped_levels(),
+        });
+        out.push(ProbeCandidate {
+            key,
+            serial: t.serial,
+            pools: pools.clone(),
+            memory: t.info.memory as usize,
+            size: t.info.size,
+            layout: t.info.layout.clone(),
+            partial: t.partial,
+            probe: t.probe,
+            uploads: t.uploads,
+            sampled_sees_writes: t.sampled_sees_writes,
+            unchanged_whole: t.unchanged_whole,
+            skipped: t.skipped,
+            job_meta,
+        });
+        idx += 1;
+    }
+    *cursor = if keys.is_empty() { 0 } else { idx % keys.len() };
+    out
+}
+
+/// Runs hot and blank texture probes without holding the host `TITLE` lock and merges newly
+/// discovered dirty textures into the submission's `Job` list.
+#[cfg(target_os = "macos")]
+pub(super) fn probe_and_collect_jobs(collected: SyncCollect) -> (ProbeResult, Vec<Job>) {
+    let SyncCollect {
+        sync_serial,
+        budget,
+        mut already_queued,
+        mut initial_jobs,
+        hot_candidates,
+        blank_candidates,
+    } = collected;
+    let mut scratch = Vec::new();
+    let mut extra_jobs = Vec::new();
+
+    let started = std::time::Instant::now();
+    let until = budget.map(|b| started + b);
+    let mut hot_updates = Vec::with_capacity(hot_candidates.len());
+    let mut first_unprobed_hot = None;
+    let mut probed = 0usize;
+    let mut whole = 0usize;
+    let mut spare = 0usize;
+    for c in &hot_candidates {
+        if probed >= MIN_SYNC_HOT
+            && until.is_some_and(|u| std::time::Instant::now() >= u || whole >= WHOLE_BUDGET)
+        {
+            first_unprobed_hot = Some(c.key);
+            break;
+        }
+        if already_queued.contains(&c.key) {
+            continue;
+        }
+        probed += 1;
+        let sampled = probe_hash(
+            Some(&c.pools),
+            c.memory,
+            c.size,
+            Some(&c.layout),
+            false,
+            c.partial,
+            &mut scratch,
+        );
+        let changed = c.probe != Some(sampled);
+        let mut skipped = c.skipped;
+        let mut trigger_dirty = changed;
+        if !changed && c.uploads >= 2 && (PROBE_COMPLETE + 1..=PROBE_WHOLE).contains(&c.size) {
+            let every = if c.sampled_sees_writes {
+                WHOLE_EVERY << u32::from(c.unchanged_whole).min(WHOLE_BACKOFF_MAX)
+            } else {
+                1
+            };
+            skipped = skipped.saturating_add(1);
+            if skipped >= every && !(c.sampled_sees_writes && spare >= WHOLE_SPARE) {
+                skipped = 0;
+                if c.sampled_sees_writes {
+                    spare += c.size;
+                }
+                trigger_dirty = true;
+                whole += c.size;
+                WHOLE_PROBES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                WHOLE_PROBES[1].fetch_add(c.size as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if changed {
+            skipped = 0;
+        }
+        if trigger_dirty && already_queued.insert(c.key)
+            && let Some(job) = c.to_job()
+        {
+            extra_jobs.push(job);
+        }
+        hot_updates.push(HotProbeUpdate {
+            key: c.key,
+            serial: c.serial,
+            skipped,
+            changed,
+        });
+    }
+
+    let hot_done = std::time::Instant::now();
+    let until = budget.map(|b| hot_done + b);
+    let mut blank_updates = Vec::new();
+    let mut first_unprobed_blank = None;
+    probed = 0;
+    for c in &blank_candidates {
+        if probed >= MIN_SYNC_HOT && until.is_some_and(|u| std::time::Instant::now() >= u) {
+            first_unprobed_blank = Some(c.key);
+            break;
+        }
+        if already_queued.contains(&c.key) {
+            continue;
+        }
+        probed += 1;
+        if probe_nonzero(c.memory, c.size, &c.layout, &mut scratch) {
+            blank_updates.push(BlankProbeUpdate { key: c.key, serial: c.serial });
+            if already_queued.insert(c.key)
+                && let Some(job) = c.to_job()
+            {
+                extra_jobs.push(job);
+            }
+        }
+    }
+    let blank_done = std::time::Instant::now();
+
+    initial_jobs.extend(extra_jobs);
+
+    (
+        ProbeResult {
+            sync_serial,
+            hot_updates,
+            blank_updates,
+            first_unprobed_hot,
+            first_unprobed_blank,
+            probe_cost: [hot_done - started, blank_done - hot_done],
+        },
+        initial_jobs,
+    )
+}
+
+impl<B: PresentBackend> Title<B> {
+    /// Collects pending texture maintenance and snapshots hot/blank probe candidates under the host
+    /// lock so [`probe_and_collect_jobs`] can inspect game memory off the lock.
+    #[cfg(target_os = "macos")]
+    pub(super) fn sync_collect(&mut self, budget: Option<std::time::Duration>) -> SyncCollect {
+        self.sync_serial = self.sync_serial.wrapping_add(1);
+        self.release_placed();
+        for key in self.host.take_wanted() {
+            self.realize(key);
+        }
+        self.keep_to_budget();
+        self.give_up_covered();
+        let pools = self.host.memory();
+        let dirty = watch(|w| std::mem::take(&mut w.dirty));
+        let unloaded = std::mem::take(&mut self.unloaded);
+        let initial_keys = keys_to_sync(&unloaded, &dirty);
+        let initial_jobs = self.jobs(initial_keys.clone());
+        let already_queued = initial_keys.into_iter().collect();
+        let hot_candidates = collect_probe_candidates(
+            &mut self.textures,
+            &pools,
+            &mut self.hot_keys,
+            &mut self.hot_cursor,
+            self.sync_serial,
+            true,
+            PROBE_SNAPSHOT_CAP,
+        );
+        let blank_candidates = collect_probe_candidates(
+            &mut self.textures,
+            &pools,
+            &mut self.blank_keys,
+            &mut self.blank_cursor,
+            self.sync_serial,
+            false,
+            PROBE_SNAPSHOT_CAP,
+        );
+        SyncCollect {
+            sync_serial: self.sync_serial,
+            budget,
+            already_queued,
+            initial_jobs,
+            hot_candidates,
+            blank_candidates,
+        }
+    }
+
+    /// Writes back hot/blank probe state transitions discovered by [`probe_and_collect_jobs`].
+    #[cfg(target_os = "macos")]
+    pub(super) fn apply_probes(&mut self, res: ProbeResult) {
+        for u in res.hot_updates {
+            let Some(t) = self.textures.get_mut(&u.key) else { continue };
+            if t.serial != u.serial {
+                continue;
+            }
+            t.skipped = u.skipped;
+            if !u.changed && t.hot_until <= res.sync_serial {
+                t.hot_until = 0;
+            }
+        }
+        for u in res.blank_updates {
+            let Some(t) = self.textures.get_mut(&u.key) else { continue };
+            if t.serial != u.serial {
+                continue;
+            }
+            t.blank = false;
+        }
+        if let Some(key) = res.first_unprobed_hot
+            && let Some(pos) = self.hot_keys.iter().position(|&k| k == key)
+        {
+            self.hot_cursor = pos;
+        }
+        if let Some(key) = res.first_unprobed_blank
+            && let Some(pos) = self.blank_keys.iter().position(|&k| k == key)
+        {
+            self.blank_cursor = pos;
+        }
+        if env_set!("VICTORY_TRACE_TEXTURE_SYNC") {
+            SyncCost {
+                probe: res.probe_cost,
+                hot: self.hot_keys.len() as u64,
+                ..Default::default()
+            }
+            .log();
+        }
+    }
 
     /// The textures a submission must read: those not uploaded yet, and those the scanner or
     /// the probes of hot and blank textures found changed.
@@ -1865,22 +2616,13 @@ impl<B: PresentBackend> Title<B> {
                 dimension: t.info.dimension,
                 layout: t.info.layout.clone(),
                 last: t.last,
+                mip_tracking: t.mip_tracking.clone(),
                 uploaded_mips: t.uploaded_mips,
                 partial: t.partial,
                 skip: t.info.dropped_levels(),
             })
         };
-        let out: Vec<Job> = keys.into_iter().filter_map(job).collect();
-        if !out.is_empty() {
-            watch(|w| {
-                for j in &out {
-                    if w.entries.contains_key(&j.key) {
-                        *w.epoch.entry(j.key).or_default() += 1;
-                    }
-                }
-            });
-        }
-        out
+        keys.into_iter().filter_map(job).collect()
     }
 
     /// Uploads what [`prepare`] detiled, into the textures that are still the ones it read.
@@ -1891,6 +2633,7 @@ impl<B: PresentBackend> Title<B> {
             sync_serial,
             hot_keys,
             blank_keys,
+            unloaded,
             stats,
             ..
         } = self;
@@ -1910,6 +2653,11 @@ impl<B: PresentBackend> Title<B> {
                 continue;
             };
             let key = r.key;
+            if t.last != r.previous && t.last != Some(r.hash) {
+                // The prepared delta used a different baseline. Read against the current copy.
+                unloaded.insert(key);
+                continue;
+            }
             t.partial = r.unreadable;
             t.skipped = 0;
             let entry = (t.info.memory as usize, t.info.size, t.info.render_target(), t.serial);
@@ -1962,11 +2710,20 @@ impl<B: PresentBackend> Title<B> {
                 Ok(()) => {
                     t.uploads += 1;
                     stats.detiles += 1;
+                    if let Some(tracking) = &mut t.mip_tracking {
+                        tracking.hashes = r.mip_hashes.unwrap_or_default();
+                    }
                     if !t.info.render_target() && t.info.flags & UNORDERED_ACCESS == 0 {
                         t.uploaded_mips = if r.blank { 0 } else { t.uploaded_mips | detiled_mips };
                     }
                 }
                 Err(e) => {
+                    // Some levels may have uploaded before the failure. Rebuild the baseline
+                    // with a full upload on the next observed change.
+                    if let Some(tracking) = &mut t.mip_tracking {
+                        tracking.hashes = Arc::default();
+                    }
+                    t.uploaded_mips = u32::MAX;
                     stats.undetilable += 1;
                     tracing::warn!(texture = key, error = %e, "a title texture was not detiled");
                 }
@@ -1986,16 +2743,10 @@ impl<B: PresentBackend> Title<B> {
                 };
                 if watch_entry {
                     w.pools.entry(key).or_insert_with(|| pools.clone());
-                    *w.epoch.entry(key).or_default() += 1;
-                    if unreadable {
-                        w.partial.insert(key);
-                    } else {
-                        w.partial.remove(&key);
+                    if let Some(tracking) = &textures[&key].mip_tracking {
+                        w.mip_regions.entry(key).or_insert_with(|| tracking.regions.clone());
                     }
-                    // What the scanner reported while this was read is this same content.
-                    if w.seen.insert(key, hash) == Some(hash) {
-                        w.dirty.remove(&key);
-                    }
+                    w.applied(key, hash, unreadable);
                 }
             }
         });
@@ -2019,6 +2770,7 @@ pub(super) struct Job {
     layout: Layout,
     /// The hash of what the host texture holds: memory that still hashes to it is not detiled.
     last: Option<blake3::Hash>,
+    mip_tracking: Option<MipTracking>,
     uploaded_mips: u32,
     /// Whether an earlier whole read met an unmapped or protected range.
     partial: bool,
@@ -2032,6 +2784,8 @@ struct Ready {
     serial: u64,
     bytes: usize,
     hash: blake3::Hash,
+    previous: Option<blake3::Hash>,
+    mip_hashes: Option<Arc<MipHashes>>,
     /// What a sampled probe of that memory hashes to ([`probe_hash`]).
     probe: blake3::Hash,
     /// Some of it could not be read (and counts as zeros).
@@ -2049,6 +2803,7 @@ struct Ready {
 pub(super) struct Prepared {
     ready: Vec<Ready>,
     took: std::time::Duration,
+    _reading: Reading<'static>,
 }
 
 /// Threads a submission's textures are read on (the submitting thread is one of them).
@@ -2076,26 +2831,24 @@ impl Job {
     /// faults in new pages) and detiles it unless it is what the host texture holds.
     fn read(&self, tiled: &mut Vec<u8>) -> Ready {
         let started = std::time::Instant::now();
-        // Sampled before the whole read: a write between the two is then a change to the next
-        // probe, not part of what it compares with.
-        let probe = probe_hash(
-            Some(&self.pools),
-            self.memory,
-            self.size,
-            Some(&self.layout),
-            false,
-            self.partial,
-            tiled,
-        );
+        // A sampled probe runs before the whole read so the next probe can see writes that
+        // arrive in between. For small textures the whole read is itself a complete probe.
+        let probe = (self.size > PROBE_COMPLETE).then(|| {
+            probe_hash(Some(&self.pools), self.memory, self.size, Some(&self.layout), false, self.partial, tiled)
+        });
         if tiled.len() < self.size {
             tiled.resize(self.size, 0);
         }
         let tiled = &mut tiled[..self.size];
         let unreadable = read_into(Some(&self.pools), self.memory, tiled, self.partial);
         let read = started.elapsed();
-        let hash = blake3::hash(tiled);
-        let hashed = started.elapsed();
+        let raw = self.mip_tracking.as_ref().map(|tracking| tracking.regions.hashes(tiled));
+        let hash = raw.as_deref().map_or_else(|| blake3::hash(tiled), join_mip_hashes);
         let changed = self.last != Some(hash);
+        let mips = self.mip_tracking.as_ref().zip(raw.as_deref()).filter(|_| changed)
+            .and_then(|(tracking, raw)| tracking.hashes.read(&self.layout, tiled, raw, self.skip));
+        let (mip_hashes, mask) = mips.map_or((None, u32::MAX), |(hashes, mask)| (Some(hashes), mask));
+        let hashed = started.elapsed();
         let addressable = self.layout.addressable();
         let blank = changed && addressable && is_all_zero(tiled);
         let levels = changed.then(|| {
@@ -2105,7 +2858,7 @@ impl Job {
                 // all-zero texture needs neither staging allocation, CPU detile, nor `replaceRegion`.
                 (Vec::new(), 0, Ok(()))
             } else {
-                detile_changed(&self.layout, self.dimension, self.format, tiled, self.uploaded_mips, self.skip)
+                detile_changed(&self.layout, self.dimension, self.format, tiled, self.uploaded_mips, self.skip, mask)
             }
         });
         Ready {
@@ -2113,7 +2866,9 @@ impl Job {
             serial: self.serial,
             bytes: self.size,
             hash,
-            probe,
+            previous: self.last,
+            mip_hashes,
+            probe: probe.unwrap_or(hash),
             unreadable,
             blank,
             levels,
@@ -2126,6 +2881,7 @@ impl Job {
 /// sync and needs nothing of the host, so it runs without the host's lock, on a few threads.
 pub(super) fn prepare(jobs: &[Job]) -> Prepared {
     let started = std::time::Instant::now();
+    let reading = Reading::begin(&WATCH, jobs.iter().map(|job| (job.key, job.serial)));
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
     let work = || {
@@ -2146,7 +2902,7 @@ pub(super) fn prepare(jobs: &[Job]) -> Prepared {
     });
     let mut done = done.into_inner().unwrap_or_else(|e| e.into_inner());
     done.sort_by_key(|&(i, _)| i);
-    Prepared { ready: done.into_iter().map(|(_, r)| r).collect(), took: started.elapsed() }
+    Prepared { ready: done.into_iter().map(|(_, r)| r).collect(), took: started.elapsed(), _reading: reading }
 }
 
 /// What syncing textures cost: logged with `VICTORY_TRACE_TEXTURE_SYNC=1`, summed over each second.
@@ -2213,6 +2969,8 @@ pub struct Budget {
     pub limit: u64,
     /// Bytes of every host texture copy made from a title texture (its size in title memory).
     pub live: u64,
+    /// Metal `allocatedSize` bytes backing live realized textures (captures mip/alignment padding).
+    pub allocated: u64,
     /// Submissions so far: the clock [`Tracked::used`] is read on.
     serial: u64,
     /// The next submission a check over budget looks for textures to give up (a check that found
@@ -2232,7 +2990,28 @@ pub struct Budget {
     min_deferred_room: u64,
 }
 
+/// Budget threshold above which real backend `allocatedSize` padding is included in live memory checks.
+const LARGE_BUDGET_THRESHOLD: u64 = 1 << 20;
+
 impl Budget {
+    /// Effective byte usage against `self.limit`. Small unit-test budgets keep logical `live` bytes,
+    /// while MiB-scale budgets include Metal alignment/mip `allocatedSize` overhead.
+    fn live_bytes(&self) -> u64 {
+        if self.limit >= LARGE_BUDGET_THRESHOLD {
+            self.allocated.max(self.live)
+        } else {
+            self.live
+        }
+    }
+
+    fn tracked_bytes<B: ResourceBackend>(&self, t: &Tracked<B>) -> u64 {
+        if self.limit >= LARGE_BUDGET_THRESHOLD {
+            (t.allocated as u64).max(t.info.size as u64)
+        } else {
+            t.info.size as u64
+        }
+    }
+
     /// Whether the trace logs at this submission's check (once a second).
     fn trace_due(&self) -> bool {
         env_set!("VICTORY_TRACE_TEXTURE_SYNC") && self.logged.is_none_or(|t| t.elapsed().as_secs() >= 1)
@@ -2334,7 +3113,7 @@ impl<B: PresentBackend> Title<B> {
     /// yet, one the host can represent, and only ever sampled (not a render target, depth, or
     /// one written through unordered access, which the GPU fills).
     fn deferrable(&self, key: usize) -> bool {
-        if self.textures.contains_key(&key) || self.copies_of.contains_key(&key) || self.host.knows(key) {
+        if self.textures.contains_key(&key) || self.copies_of.contains_key(&key) || self.mip_views.contains_key(&key) || self.host.knows(key) {
             return false;
         }
         let Some(info) = self.pending.get(&key) else {
@@ -2348,18 +3127,89 @@ impl<B: PresentBackend> Title<B> {
     /// Whether `t` (title texture `key`) may be given up: a sampled texture filled only from title
     /// memory (not a render target, depth or GPU-written texture, nor one ever viewed for unordered
     /// access), that no heap entry shows and no recorded or submitted work holds (the host's two
-    /// references are all there are: `Title::textures` and the host's resources).
+    /// references are all there are: `Title::textures` and the host's resources, plus one per
+    /// `copies_of` sharer when all sharers are equally unused).
     fn evictable(&self, key: usize, t: &Tracked<B>) -> bool {
-        self.holds_only_memory(key, t) && Rc::strong_count(&t.texture) <= 2 && !self.host.texture_in_use(key)
+        if !self.holds_only_memory(key, t) || self.host.texture_in_use(key) {
+            return false;
+        }
+        let strong = Rc::strong_count(&t.texture);
+        if t.mip_aliases.iter().any(|alias| {
+            self.budget.named.contains_key(alias) || self.host.texture_in_use(*alias)
+                || Rc::strong_count(&self.mip_views[alias].view) > 2
+        }) {
+            return false;
+        }
+        let mut sharers = 0usize;
+        for (&sharer, (owner, info)) in &self.copies_of {
+            if *owner != key {
+                continue;
+            }
+            if self.budget.named.contains_key(&sharer)
+                || !Self::info_holds_only_memory(info, false, self.host.ever_unordered(sharer))
+                || self.host.texture_in_use(sharer)
+            {
+                return false;
+            }
+            sharers += 1;
+        }
+        let backing_refs = if self.mip_views.contains_key(&key) { 1 } else { 2 };
+        strong <= backing_refs + sharers
+    }
+
+    fn info_holds_only_memory(info: &TextureInfo, gpu_written: bool, ever_unordered: bool) -> bool {
+        !info.render_target()
+            && !gpu_written
+            && info.desc().is_some_and(|d| !d.format.is_depth())
+            && !ever_unordered
     }
 
     /// Whether copy `t` (title texture `key`) holds only what title memory does: a sampled texture
     /// (not a render target or depth), not GPU-written, never viewed for unordered access.
     fn holds_only_memory(&self, key: usize, t: &Tracked<B>) -> bool {
-        !t.info.render_target()
-            && !t.gpu_written
-            && t.info.desc().is_some_and(|d| !d.format.is_depth())
-            && !self.host.ever_unordered(key)
+        Self::info_holds_only_memory(&t.info, t.gpu_written, self.host.ever_unordered(key))
+    }
+
+    /// Evicts `key` (and any `copies_of` keys sharing its backing texture) back into `self.pending`.
+    fn evict_tracked(&mut self, key: usize, count_overlap: bool) {
+        let views: Vec<_> = self.textures[&key].mip_aliases.iter().copied().filter(|&alias| alias != key)
+            .map(|alias| (alias, self.mip_views[&alias].info.clone())).collect();
+        for (alias, info) in views {
+            self.host.evict_texture(alias);
+            self.texture_released(alias);
+            self.pending.insert(alias, info);
+        }
+        if !self.copies_of.is_empty() {
+            let sharing: Vec<(usize, TextureInfo)> = self
+                .copies_of
+                .iter()
+                .filter(|(_, (o, _))| *o == key)
+                .map(|(&k, (_, info))| (k, info.clone()))
+                .collect();
+            for (sharer, s_info) in sharing {
+                self.copies_of.remove(&sharer);
+                self.host.evict_texture(sharer);
+                self.texture_released(sharer);
+                self.pending.insert(sharer, s_info);
+            }
+        }
+        let t = self.textures.get(&key).expect("evict target");
+        let info = self.mip_views.get(&key).map_or(&t.info, |view| &view.info).clone();
+        let bytes = if count_overlap {
+            t.info.size as u64
+        } else {
+            self.budget.tracked_bytes(t)
+        };
+        self.host.evict_texture(key);
+        self.texture_released(key);
+        self.pending.insert(key, info.clone());
+        if count_overlap {
+            OVERLAP_TRACE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            OVERLAP_TRACE[1].fetch_add(info.size as u64, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            BUDGET_TRACE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            BUDGET_TRACE[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// For the trace: bytes of title memory under the copies, each byte once, and bytes of copies
@@ -2393,7 +3243,7 @@ impl<B: PresentBackend> Title<B> {
     /// Whether [`Self::keep_named`] has anything to do: over budget, a texture given up, or the
     /// trace due. Checked before the lists' snapshots are taken for it.
     pub(super) fn names_wanted(&self) -> bool {
-        let over = self.budget.limit > 0 && self.budget.live > self.budget.limit;
+        let over = self.budget.limit > 0 && self.budget.live_bytes() > self.budget.limit;
         over || self.host.any_evicted() || self.host.any_wanted() || self.budget.trace_due()
     }
 
@@ -2436,7 +3286,7 @@ impl<B: PresentBackend> Title<B> {
     /// cannot blow past low-memory limits, and caches `min_deferred_room` so later frames skip
     /// scanning thousands of remaining deferred keys until memory opens or a new texture defers.
     fn realize_deferred_for_heap(&mut self, shader: &str, named: &mut HashSet<usize>) {
-        let room = self.budget.limit.saturating_sub(self.budget.live);
+        let room = self.budget.limit.saturating_sub(self.budget.live_bytes());
         if self.budget.limit > 0 && room < self.budget.min_deferred_room {
             return;
         }
@@ -2453,9 +3303,9 @@ impl<B: PresentBackend> Title<B> {
                 }
                 let Some(info) = self.pending.get(&key) else { continue };
                 let size = info.size as u64;
-                let fits = self.budget.live.saturating_add(size) <= self.budget.limit
-                    || self.identical_copy(info).is_some();
-                if fits && self.realize(key) {
+                let fits = self.budget.live_bytes().saturating_add(size) <= self.budget.limit;
+                let can_share = fits || self.identical_copy(info).is_some() || self.mip_copy(info).is_some();
+                if can_share && self.realize_with_budget(key, fits) {
                     named.insert(key);
                     realized += 1;
                 } else {
@@ -2518,7 +3368,7 @@ impl<B: PresentBackend> Title<B> {
         self.budget.serial += 1;
         let serial = self.budget.serial;
         let trace = self.budget.trace_due();
-        let over = self.budget.live.saturating_sub(self.budget.limit);
+        let over = self.budget.live_bytes().saturating_sub(self.budget.limit);
         let check = self.budget.limit > 0 && over > 0 && serial >= self.budget.next_check;
         if !check && !trace {
             return;
@@ -2528,27 +3378,22 @@ impl<B: PresentBackend> Title<B> {
         for key in keys {
             let t = &self.textures[&key];
             let named = self.budget.named.contains_key(&key);
+            let bytes = self.budget.tracked_bytes(t);
             if !named && self.evictable(key, t) {
-                candidates.push((key, t.info.size as u64, t.used));
-            } else if named || self.host.texture_in_use(key) {
-                shown += t.info.size as u64;
+                candidates.push((key, bytes, t.used));
+            } else if named || self.host.texture_in_use(key) || t.mip_aliases.iter().any(|alias| {
+                self.budget.named.contains_key(alias) || self.host.texture_in_use(*alias)
+            }) {
+                shown += bytes;
                 self.textures.get_mut(&key).expect("listed").used = serial;
             }
         }
         let evictable: u64 = candidates.iter().map(|c| c.1).sum();
         if check {
             for key in choose_evictions(candidates, over) {
-                let t = self.textures.get(&key).expect("a candidate");
-                let bytes = t.info.size as u64;
-                let info = t.info.clone();
-                self.host.evict_texture(key);
-                self.texture_released(key);
-                // Made again when a view names it next ([`Self::realize`]).
-                self.pending.insert(key, info);
-                BUDGET_TRACE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                BUDGET_TRACE[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                self.evict_tracked(key, false);
             }
-            if self.budget.live > self.budget.limit {
+            if self.budget.live_bytes() > self.budget.limit {
                 self.budget.next_check = serial + RECHECK;
             }
         }
@@ -2557,11 +3402,11 @@ impl<B: PresentBackend> Title<B> {
             let take = |a: &std::sync::atomic::AtomicU64| a.swap(0, std::sync::atomic::Ordering::Relaxed);
             let (distinct, outside) = self.memory_under_copies();
             tracing::info!(
-                "host texture copies: {} MiB, budget {} MiB; {} MiB shown by heap entries, named by the submission's tables or viewed for unordered access, {} MiB could be given up; given up in the last second {} ({} MiB), made again {}; {} MiB of distinct title memory under the copies, {} MiB of copies outside the title's pools; in the last second {} textures shared an identical copy ({} share one now), {} placed copies another placement covered were given up ({} MiB), {} covered still in use",
+                "host texture copies: {} MiB, budget {} MiB; {} MiB shown by heap entries, named by the submission's tables or viewed for unordered access, {} MiB could be given up; given up in the last second {} ({} MiB), made again {}; {} MiB of distinct title memory under the copies, {} MiB of copies outside the title's pools; in the last second {} textures shared a copy ({} share one now), {} placed copies another placement covered were given up ({} MiB), {} covered still in use",
                 self.budget.live >> 20, self.budget.limit >> 20, shown >> 20, evictable >> 20,
                 take(&BUDGET_TRACE[0]), take(&BUDGET_TRACE[1]) >> 20, take(&BUDGET_TRACE[2]),
                 distinct >> 20, outside >> 20,
-                take(&SHARED_TRACE[0]), self.copies_of.len(), take(&OVERLAP_TRACE[0]), take(&OVERLAP_TRACE[1]) >> 20, self.covered.len(),
+                take(&SHARED_TRACE[0]), self.copies_of.len() + self.mip_views.len(), take(&OVERLAP_TRACE[0]), take(&OVERLAP_TRACE[1]) >> 20, self.covered.len(),
             );
         }
     }
@@ -2600,8 +3445,8 @@ mod tests {
         watch_in(watched, |w| std::mem::take(&mut w.dirty))
     }
 
-    fn seen(watched: &Watched) -> HashMap<usize, blake3::Hash> {
-        watch_in(watched, |w| w.seen.clone())
+    fn baselines(watched: &Watched) -> HashMap<usize, blake3::Hash> {
+        watch_in(watched, |w| w.baseline.clone())
     }
 
     #[test]
@@ -2611,11 +3456,16 @@ mod tests {
         let w = watched([(1, entry), (2, entry)]);
 
         assert_eq!(dirty_this_round(&w), [1, 2].into());
+        watch_in(&w, |w| {
+            for key in [1, 2] {
+                w.applied(key, blake3::hash(&bytes), false);
+            }
+        });
         assert!(dirty_this_round(&w).is_empty());
 
         watch_in(&w, |w| w.entries.remove(&1));
         assert!(dirty_this_round(&w).is_empty());
-        assert_eq!(seen(&w), HashMap::from([(2, blake3::hash(&bytes))]));
+        assert_eq!(baselines(&w), HashMap::from([(2, blake3::hash(&bytes))]));
 
         watch_in(&w, |w| w.entries.insert(1, entry));
         assert_eq!(dirty_this_round(&w), [1].into());
@@ -2626,11 +3476,12 @@ mod tests {
         let mut bytes = [3u8];
         let w = watched([(1, (bytes.as_ptr() as usize, bytes.len(), true, 0))]);
         assert!(dirty_this_round(&w).is_empty());
-        assert_eq!(seen(&w)[&1], blake3::hash(&bytes));
+        let baseline = blake3::hash(&bytes);
+        assert_eq!(baselines(&w)[&1], baseline);
 
         bytes[0] = 4;
         assert_eq!(dirty_this_round(&w), [1].into());
-        assert_eq!(seen(&w)[&1], blake3::hash(&bytes));
+        assert_eq!(baselines(&w)[&1], baseline);
     }
 
     /// What a submission read whole is what the scanner compares with: it reports the write after
@@ -2642,10 +3493,42 @@ mod tests {
         assert_eq!(dirty_this_round(&w), [1].into());
         bytes[0] = 4;
         // A submission read it meanwhile (`sync_apply`).
-        watch_in(&w, |w| w.seen.insert(1, blake3::hash(&bytes)));
+        watch_in(&w, |w| w.applied(1, blake3::hash(&bytes), false));
         assert!(dirty_this_round(&w).is_empty());
         bytes[0] = 5;
         assert_eq!(dirty_this_round(&w), [1].into());
+    }
+
+    #[test]
+    fn scanner_skips_queued_reads_and_resumes_after_an_apply_or_discard() {
+        const BYTES: usize = 1 << 20;
+        let mut bytes = vec![3u8; BYTES];
+        let mut scratch = vec![0; BYTES];
+        let (key, serial) = (1, 2);
+        let w = watched([(key, (bytes.as_ptr() as usize, BYTES, false, serial))]);
+        watch_in(&w, |w| w.applied(key, blake3::hash(&bytes), false));
+        bytes[BYTES - 1] = 4;
+        assert_eq!(scan_round(&w, &mut scratch), BYTES as u64);
+        assert!(watch_in(&w, |w| w.dirty.contains(&key)));
+        assert_eq!(scan_round(&w, &mut scratch), 0, "the scan already queued this key");
+
+        let reading = Reading::begin(&w, std::iter::once((key, serial)));
+        assert!(!watch_in(&w, |w| w.dirty.contains(&key)));
+        assert_eq!(scan_round(&w, &mut scratch), 0, "the batch owns the pending read");
+        let another = Reading::begin(&w, std::iter::once((key, serial)));
+        drop(reading);
+        assert_eq!(scan_round(&w, &mut scratch), 0, "another batch still owns a read");
+        drop(another);
+        assert_eq!(scan_round(&w, &mut scratch), BYTES as u64, "a dropped job can be queued again");
+        assert!(watch_in(&w, |w| w.dirty.contains(&key)));
+
+        let reading = Reading::begin(&w, std::iter::once((key, serial)));
+        let applied = blake3::hash(&bytes);
+        bytes[BYTES - 1] = 5;
+        watch_in(&w, |w| w.applied(key, applied, false));
+        drop(reading);
+        assert_eq!(dirty_this_round(&w), [key].into(), "a write after the batch read remains visible");
+        assert_eq!(baselines(&w)[&key], applied);
     }
 
     /// A render target released and made again under the same key (an object's address is used
@@ -2658,18 +3541,130 @@ mod tests {
         let (old, new) = (entry(0), entry(1));
         let w = watched([(1, old)]);
         assert!(dirty_this_round(&w).is_empty());
-        assert_eq!(seen(&w)[&1], blake3::hash(&bytes));
+        assert_eq!(baselines(&w)[&1], blake3::hash(&bytes));
 
         // Released and made again between two rounds, its memory holding something else by then.
+        let old_read = Reading::begin(&w, std::iter::once((1, old.3)));
         watch_in(&w, |w| {
             w.released(1);
             w.entries.insert(1, new);
         });
         bytes[0] = 6;
         assert!(dirty_this_round(&w).is_empty(), "the new texture's first sight is not a change");
-        assert_eq!(seen(&w)[&1], blake3::hash(&bytes));
+        assert_eq!(baselines(&w)[&1], blake3::hash(&bytes));
         bytes[0] = 7;
         assert_eq!(dirty_this_round(&w), [1].into(), "a write into it after that is");
+        drop(old_read);
+    }
+
+    #[test]
+    fn updating_one_streamed_mip_uploads_only_that_level() {
+        use victory_formats::texture::{Desc, Swizzle};
+        let Ok(metal) = victory_metal::metal::Metal::new() else { return };
+        let mut title = Title::new(metal, Arc::default());
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d, width: 512, height: 512, depth: 1, mips: 10,
+            element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_D_X,
+        }).unwrap();
+        assert_eq!(layout.first_tail_mip, 3);
+        let mut bytes = vec![1u8; layout.size as usize];
+        let key = bytes.as_ptr() as usize;
+        title.texture_created(key, TextureInfo {
+            dimension: Dimension::Tex2d, format: 28, width: 512, height: 512, depth_or_layers: 1,
+            flags: 0, automatic_layout: false, size: bytes.len(), memory: bytes.as_ptr(), layout: layout.clone(),
+        });
+        assert!(title.realize(key));
+        title.sync(title.jobs(vec![key]));
+        let tex = title.texture_of(key).unwrap();
+        let mut expected = [1; 10];
+        let regions = title.textures[&key].mip_tracking.as_ref().unwrap().regions.clone();
+        let scan = watched([(key, (key, bytes.len(), false, 0))]);
+        watch_in(&scan, |w| {
+            w.mip_regions.insert(key, regions);
+            w.applied(key, title.textures[&key].last.unwrap(), false);
+        });
+        let mut scan_buf = vec![0; 100_000];
+        scan_round(&scan, &mut scan_buf);
+        assert!(watch_in(&scan, |w| w.dirty.is_empty()), "scanner and upload hashes agree");
+
+        for (mip, new) in [(2, 0x96), (4, 0x47), (2, 0)] {
+            let m = &layout.mips[mip];
+            let row = m.width as usize * 4;
+            let size = row * m.height as usize;
+            layout.tile(&mut bytes, mip as u32, 0, &vec![new; size], row, size).unwrap();
+            expected[mip] = new;
+
+            let jobs = title.jobs(vec![key]);
+            let full = detile_changed(&layout, Dimension::Tex2d, 28, &bytes, u32::MAX, 0, u32::MAX);
+            assert!(full.2.is_ok());
+            let previous_bytes: usize = full.0.iter().map(|l| l.texels.len()).sum();
+            let prepared = prepare(&jobs);
+            let (levels, _, result) = prepared.ready[0].levels.as_ref().unwrap();
+            assert!(result.is_ok());
+            assert_eq!(levels.iter().map(|l| (l.mip, l.texels.len())).collect::<Vec<_>>(), [(mip, size)]);
+            println!("mip {mip}, upload bytes: {previous_bytes} for the whole chain, {size} for the update");
+            title.sync_apply(prepared);
+
+            for (mip, &want) in expected.iter().enumerate() {
+                let m = &layout.mips[mip];
+                let row = m.width as usize * 4;
+                let mut readback = vec![0xff; row * m.height as usize];
+                title.host.backend.read_texture(&tex, mip, 0, &mut readback, row, 0);
+                assert!(readback.iter().all(|&b| b == want), "pixels in mip {mip}");
+            }
+        }
+        title.unloaded.remove(&key);
+        let stale_byte = layout.offset(2, 0, 0, 0).unwrap() as usize;
+        bytes[stale_byte] = 0x95;
+        let stale = prepare(&title.jobs(vec![key]));
+        bytes[stale_byte] = 0;
+        let newer_byte = layout.offset(4, 0, 0, 0).unwrap() as usize;
+        bytes[newer_byte] = 0x29;
+        let newer = prepare(&title.jobs(vec![key]));
+        let newer_hash = newer.ready[0].hash;
+        title.sync_apply(newer);
+        title.sync_apply(stale);
+        assert_eq!(title.textures[&key].last, Some(newer_hash));
+        assert!(title.unloaded.contains(&key), "a stale delta is queued against the new baseline");
+        let mut mip2 = vec![0xff; 128 * 128 * 4];
+        title.host.backend.read_texture(&tex, 2, 0, &mut mip2, 128 * 4, 0);
+        assert!(mip2.iter().all(|&b| b == 0));
+        title.host.release_resource(key);
+        title.texture_released(key);
+    }
+
+    #[test]
+    fn mip_fingerprints_cover_array_slices_and_volume_depth() {
+        use victory_formats::texture::{Desc, Swizzle};
+        for (dimension, swizzle, block) in [
+            (Dimension::Tex2d, Swizzle::LINEAR, 1),
+            (Dimension::Tex2d, Swizzle::SW_64KB_D_X, 4),
+            (Dimension::Tex3d, Swizzle::LINEAR, 1),
+            (Dimension::Tex3d, Swizzle::SW_64KB_S_X, 1),
+        ] {
+            let layout = Layout::new(&Desc {
+                dimension, width: 128, height: 64, depth: 8, mips: 6,
+                element_bytes: if block == 4 { 16 } else { 4 }, block, samples: 1, swizzle,
+            }).unwrap();
+            let mut bytes = vec![1u8; layout.size as usize];
+            let regions = MipRegions::new(&layout).unwrap();
+            let raw = regions.hashes(&bytes);
+            let (mut hashes, _) = MipHashes::default().read(&layout, &bytes, &raw, 0).unwrap();
+            for (mip, m) in layout.mips.iter().enumerate() {
+                let z = if dimension == Dimension::Tex3d { m.depth } else { layout.slices } - 1;
+                let at = layout.offset(mip as u32, m.width - 1, m.height - 1, z).unwrap() as usize;
+                bytes[at] = 7;
+                let raw = regions.hashes(&bytes);
+                let mut scanner = RegionHasher::new(&regions);
+                for chunk in bytes.chunks(16_381) {
+                    scanner.update(chunk);
+                }
+                assert_eq!(scanner.finish(), raw);
+                let (updated, mask) = hashes.read(&layout, &bytes, &raw, 0).unwrap();
+                assert_eq!(mask, 1 << mip, "{dimension:?}, {swizzle:?}, mip {mip}");
+                hashes = updated;
+            }
+        }
     }
 
     /// Every mip, array slice and depth slice goes up and comes back where it was: 1D, 2D and 3D,
@@ -2857,6 +3852,42 @@ mod tests {
             h0_whole,
             probe_hash(None, mem.as_ptr() as usize, mem.len(), None, true, false, &mut scratch)
         );
+    }
+
+    #[test]
+    fn a_complete_hot_probe_queues_an_upload_only_when_bytes_change() {
+        use victory_formats::texture::{Desc, Swizzle};
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d, width: 16, height: 1, depth: 1, mips: 1,
+            element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::LINEAR,
+        }).unwrap();
+        let mut bytes = vec![1u8; layout.size as usize];
+        assert!(bytes.len() <= PROBE_COMPLETE);
+        let old = blake3::hash(&bytes);
+        let memory = bytes.as_ptr() as usize;
+        let size = bytes.len();
+        let collect = || probe_and_collect_jobs(SyncCollect {
+            sync_serial: 10, budget: None, already_queued: HashSet::new(), initial_jobs: vec![],
+            hot_candidates: vec![ProbeCandidate {
+                key: 1, serial: 2, pools: Arc::default(), memory, size, layout: layout.clone(),
+                partial: false, probe: Some(old), uploads: 2, sampled_sees_writes: false,
+                unchanged_whole: 0, skipped: 0,
+                job_meta: Some(ProbeJobMeta {
+                    format: 28, dimension: Dimension::Tex2d, last: Some(old), mip_tracking: None,
+                    uploaded_mips: 1, skip: 0,
+                }),
+            }],
+            blank_candidates: vec![],
+        }).1;
+        assert!(collect().is_empty(), "the full probe already checked every byte");
+        let last_texel_byte = layout.offset(0, 15, 0, 0).unwrap() as usize + 3;
+        bytes[last_texel_byte] = 9;
+        let prepared = prepare(&collect());
+        let [ready] = prepared.ready.as_slice() else { panic!("one changed texture") };
+        assert_eq!(ready.hash, ready.probe);
+        let (levels, _, result) = ready.levels.as_ref().unwrap();
+        assert!(result.is_ok());
+        assert_eq!(levels[0].texels[63], 9);
     }
 
     #[test]
@@ -3058,8 +4089,8 @@ mod tests {
 
         let layout = Layout::new(&Desc {
             dimension: Dimension::Tex2d,
-            width: 4,
-            height: 4,
+            width: 32,
+            height: 32,
             depth: 1,
             mips: 1,
             element_bytes: 4,
@@ -3068,7 +4099,7 @@ mod tests {
             swizzle: Swizzle::LINEAR,
         })
         .unwrap();
-        let mem = [0x42u8; 256];
+        let mem = [0x42u8; 4096];
         let pools = PoolTable::default();
         let mut scratch = Vec::new();
         let probe = probe_hash(
@@ -3083,13 +4114,15 @@ mod tests {
         let sync_serial = 10u64;
 
         let make_tracked = |hot_until: u64| Tracked::<Capture> {
-            texture: Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 4, 4)),
+            texture: Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 32, 32)),
             used: 0,
+            allocated: 0,
+            mip_aliases: Vec::new(),
             info: TextureInfo {
                 dimension: Dimension::Tex2d,
                 format: 28,
-                width: 4,
-                height: 4,
+                width: 32,
+                height: 32,
                 depth_or_layers: 1,
                 flags: 0,
                 automatic_layout: false,
@@ -3099,6 +4132,7 @@ mod tests {
             },
             serial: 1,
             last: Some(blake3::hash(&mem)),
+            mip_tracking: None,
             uploads: 2,
             uploaded_mips: u32::MAX,
             hot_until,
@@ -3198,6 +4232,113 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "benchmark: time CPU texture preparation without creating a Metal device"]
+    fn texture_prepare_cost_benchmark() {
+        use victory_formats::texture::{Desc, Swizzle};
+
+        const TEXTURES: usize = 12;
+        const SAMPLES: usize = 21;
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d, width: 512, height: 512, depth: 1, mips: 1,
+            element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_D_X,
+        }).unwrap();
+        let size = layout.size as usize;
+        let bytes = vec![0x5au8; TEXTURES * size];
+        let hash = blake3::hash(&bytes[..size]);
+        let pools = Arc::new(PoolTable::default());
+        let mut jobs: Vec<_> = bytes.chunks_exact(size).enumerate().map(|(key, bytes)| Job {
+            key, serial: 0, pools: pools.clone(), memory: bytes.as_ptr() as usize, size,
+            format: 28, dimension: Dimension::Tex2d, layout: layout.clone(), last: None, mip_tracking: None,
+            uploaded_mips: 0, partial: false, skip: 0,
+        }).collect();
+        let mut sample = |changed| {
+            for job in &mut jobs {
+                job.last = if changed { None } else { Some(hash) };
+            }
+            let result = prepare(&jobs);
+            assert_eq!(result.ready.len(), TEXTURES);
+            assert!(result.ready.iter().all(|r| !r.unreadable && r.hash == hash
+                && r.levels.is_some() == changed && r.levels.as_ref().is_none_or(|(_, _, res)| res.is_ok())));
+            result.took.as_nanos()
+        };
+        sample(true);
+        let mut unchanged = [0; SAMPLES];
+        let mut changed = [0; SAMPLES];
+        for (unchanged, changed) in unchanged.iter_mut().zip(&mut changed) {
+            *unchanged = sample(false);
+            *changed = sample(true);
+        }
+        unchanged.sort_unstable();
+        changed.sort_unstable();
+        println!("{TEXTURES} tiled textures ({} MiB), median prep: unchanged {:.2} ms, changed {:.2} ms",
+            bytes.len() >> 20, unchanged[SAMPLES / 2] as f64 / 1e6, changed[SAMPLES / 2] as f64 / 1e6);
+
+        let w = watched(jobs.iter().map(|j| (j.key, (j.memory, j.size, false, j.serial)))
+            .collect::<HashMap<_, _>>());
+        watch_in(&w, |watch| {
+            let old = blake3::hash(&vec![0; size]);
+            for job in &jobs {
+                watch.applied(job.key, old, false);
+            }
+        });
+        let mut scratch = vec![0; size];
+        let first = scan_round(&w, &mut scratch);
+        let pending = scan_round(&w, &mut scratch);
+        let reading = Reading::begin(&w, jobs.iter().map(|j| (j.key, j.serial)));
+        let active = scan_round(&w, &mut scratch);
+        assert_eq!((first, pending, active), (bytes.len() as u64, 0, 0));
+        println!("queued batch ({} MiB), scan traffic over three rounds: {} MiB with repeated scans, {} MiB with coalescing",
+            bytes.len() >> 20, 3 * (first >> 20), (first + pending + active) >> 20);
+        drop(reading);
+    }
+
+    #[test]
+    #[ignore = "benchmark: compare CPU preparation of a sampled mip update with a full upload"]
+    fn mip_upload_cost_benchmark() {
+        use victory_formats::texture::{Desc, Swizzle};
+        const SAMPLES: usize = 31;
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d, width: 512, height: 512, depth: 1, mips: 10,
+            element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_D_X,
+        }).unwrap();
+        let mut bytes = vec![1u8; layout.size as usize];
+        let last_full = blake3::hash(&bytes);
+        let regions = Arc::new(MipRegions::new(&layout).unwrap());
+        let raw = regions.hashes(&bytes);
+        let last_mip = join_mip_hashes(&raw);
+        let (hashes, _) = MipHashes::default().read(&layout, &bytes, &raw, 0).unwrap();
+        let tracking = MipTracking { regions, hashes };
+        bytes[mip_span(&layout, 2)].fill(0x98);
+        let mut job = Job {
+            key: 1, serial: 0, pools: Arc::default(), memory: bytes.as_ptr() as usize,
+            size: bytes.len(), format: 28, dimension: Dimension::Tex2d, layout, last: Some(last_full),
+            mip_tracking: None, uploaded_mips: u32::MAX, partial: false, skip: 0,
+        };
+        let mut scratch = Vec::new();
+        let mut sample = |mips: Option<MipTracking>| {
+            job.last = Some(if mips.is_some() { last_mip } else { last_full });
+            job.mip_tracking = mips;
+            let read = job.read(&mut scratch);
+            let took: std::time::Duration = read.cost.into_iter().sum();
+            let (levels, _, result) = read.levels.unwrap();
+            assert!(result.is_ok());
+            (took.as_nanos(), levels.iter().map(|l| l.texels.len()).sum::<usize>())
+        };
+        let (_, full_bytes) = sample(None);
+        let (_, mip_bytes) = sample(Some(tracking.clone()));
+        assert_eq!((full_bytes, mip_bytes), (1_398_100, 65_536));
+        let (mut full, mut mip) = ([0; SAMPLES], [0; SAMPLES]);
+        for (first, second) in full.iter_mut().zip(&mut mip) {
+            *first = sample(None).0;
+            *second = sample(Some(tracking.clone())).0;
+        }
+        full.sort_unstable();
+        mip.sort_unstable();
+        println!("mip 2 update, median CPU preparation: {:.3} ms for {full_bytes} bytes, {:.3} ms for {mip_bytes} bytes",
+            full[SAMPLES / 2] as f64 / 1e6, mip[SAMPLES / 2] as f64 / 1e6);
+    }
+
+    #[test]
     #[ignore = "benchmark"]
     fn bench_hot_texture_serial_cooling_under_probe_budget() {
         use crate::native::vertex_tests::Capture;
@@ -3239,6 +4380,8 @@ mod tests {
                     Tracked {
                         texture: Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 128, 128)),
                         used: 0,
+                        allocated: 0,
+                        mip_aliases: Vec::new(),
                         info: TextureInfo {
                             dimension: Dimension::Tex2d,
                             format: 28,
@@ -3253,6 +4396,7 @@ mod tests {
                         },
                         serial: 1,
                         last: None,
+                        mip_tracking: None,
                         uploads: 1,
                         uploaded_mips: u32::MAX,
                         hot_until: u64::from(HOT),
@@ -3354,5 +4498,73 @@ mod drop_top_mip_tests {
         assert!(super::is_writable_range(ptr as usize, page));
         // SAFETY: `ptr` was allocated with `2 * page`.
         unsafe { let _ = release(ptr, 2 * page); }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unlocked_probe_pipeline_detects_hot_and_blank_writes() {
+        use crate::native::title::Title;
+        use victory_formats::texture::Swizzle;
+
+        let Ok(metal) = victory_metal::metal::Metal::new() else { return };
+        let mut title = Title::new(metal, Default::default());
+        let mut hot_bytes = vec![1u8; 64 * 64 * 4];
+        let mut blank_bytes = vec![0u8; 64 * 64 * 4];
+        let r1 = crate::resource::test_texture_at(
+            hot_bytes.as_mut_ptr() as u64,
+            (64, 64),
+            1,
+            28,
+            Swizzle::LINEAR.0,
+            0,
+        );
+        let r2 = crate::resource::test_texture_at(
+            blank_bytes.as_mut_ptr() as u64,
+            (64, 64),
+            1,
+            28,
+            Swizzle::LINEAR.0,
+            0,
+        );
+        let k1 = r1 as usize;
+        let k2 = r2 as usize;
+        let i1 = crate::resource::texture_info(r1).unwrap();
+        let i2 = crate::resource::texture_info(r2).unwrap();
+        title.texture_created(k1, i1);
+        title.texture_created(k2, i2);
+        assert!(title.realize(k1));
+        assert!(title.realize(k2));
+        title.sync_dirty();
+        assert!(title.textures[&k2].blank);
+
+        // Mark `k1` hot, mutate both `k1` and `k2`, and run the unlocked probe pipeline.
+        if let Some(t) = title.textures.get_mut(&k1) {
+            t.hot_until = title.sync_serial + 4;
+            if !title.hot_keys.contains(&k1) {
+                title.hot_keys.push(k1);
+            }
+        }
+        hot_bytes[17] = 99;
+        blank_bytes[8192 + 31] = 77;
+        // Clear any watcher flags so only probes discover the changes.
+        super::watch(|w| w.dirty.clear());
+
+        let collected = title.sync_collect(None);
+        let nhot = collected.hot_candidates.len();
+        let nblank = collected.blank_candidates.len();
+        let (probe_res, jobs) = super::probe_and_collect_jobs(collected);
+        let jkeys: Vec<_> = jobs.iter().map(|j| j.key).collect();
+        assert_eq!(
+            jobs.len(),
+            2,
+            "both hot ({k1}) and blank ({k2}) mutations must be scheduled (hot={nhot}, blank={nblank}, jobs={jkeys:?})"
+        );
+        let prepared = super::prepare(&jobs);
+        title.apply_probes(probe_res);
+        title.sync_apply(prepared);
+
+        assert!(!title.textures[&k2].blank, "written blank texture must no longer be blank");
+        assert_eq!(title.textures[&k1].last, Some(blake3::hash(&hot_bytes)));
+        assert_eq!(title.textures[&k2].last, Some(blake3::hash(&blank_bytes)));
     }
 }

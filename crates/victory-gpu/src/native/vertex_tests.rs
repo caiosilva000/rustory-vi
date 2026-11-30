@@ -29,6 +29,79 @@ fn a_draw_with_only_vertex_slot_two_submits_its_buffer() {
     assert_eq!(*host.backend.draws.borrow(), [vec![(2, 0x40000, 0x40100)]]);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "benchmark: time native host submission using the CPU-only capture backend"]
+fn submission_host_cost_benchmark() {
+    use std::{hint::black_box, time::Instant};
+
+    const DRAWS: usize = 512;
+    const SLOTS: usize = 112;
+    const CHANGED: usize = 64;
+    const SAMPLES: usize = 101;
+    let host = NativeHost::new(Capture::default());
+    let vertex_memory = [0u8; 4096];
+    let vertex = aliased_pool(&host, &vertex_memory);
+    let color = Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 16, 16));
+    let mut slots = vec![[0u32; 8]; SLOTS];
+    let start = slots.as_mut_ptr() as u64;
+    let heap = host.heap(HeapKind::Resource, start, SLOTS).unwrap();
+    // Make two title records so changing a slot below models plain descriptor stores.
+    let mut records = [[0u32; 8]; 2];
+    let mut srv = [0u32; 10];
+    (srv[0], srv[1], srv[5]) = (28, 4, 1);
+    for (i, record) in records.iter_mut().enumerate() {
+        let key = 0x9000 + i;
+        host.register_texture(key, &color);
+        crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, record.as_mut_ptr() as u64);
+    }
+    slots.fill(records[0]);
+
+    let mut list = NativeList::default();
+    list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+    list.set_graphics_binding(Some(Rc::new(super::list::Binding {
+        table_entries: vec![(0, 64)],
+        ..Default::default()
+    })));
+    list.set_render_targets(std::slice::from_ref(&color), None);
+    list.set_vertex_buffer(0, vertex);
+    for i in 0..DRAWS {
+        list.set_graphics_root_table(0, &heap, (i % 4) * 16);
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+    }
+    let execute = || {
+        host.execute(&(), &[&list], &[], &[]).unwrap();
+        let mut draws = host.backend.draws.borrow_mut();
+        assert_eq!(draws.len(), DRAWS);
+        draws.clear();
+    };
+    execute();
+    assert_eq!(host.resources_named(std::iter::once(&list)).len(), 1);
+    let mut discovery = [0; SAMPLES];
+    let mut steady = [0; SAMPLES];
+    let mut dirty = [0; SAMPLES];
+    for i in 0..SAMPLES {
+        let start = Instant::now();
+        black_box(host.resources_named(std::iter::once(&list)));
+        discovery[i] = start.elapsed().as_nanos();
+
+        let start = Instant::now();
+        execute();
+        steady[i] = start.elapsed().as_nanos();
+
+        black_box(&mut slots[..CHANGED]).fill(records[(i + 1) % 2]);
+        let start = Instant::now();
+        execute();
+        dirty[i] = start.elapsed().as_nanos();
+    }
+    for values in [&mut discovery, &mut steady, &mut dirty] {
+        values.sort_unstable();
+    }
+    let median_us = |values: &[u128; SAMPLES]| values[SAMPLES / 2] as f64 / 1_000.0;
+    println!("{DRAWS} draws, median µs per submission: resource discovery {:.1}, host execute steady {:.1}, host execute with {CHANGED} changed descriptors {:.1}",
+        median_us(&discovery), median_us(&steady), median_us(&dirty));
+}
+
 #[derive(Default)]
 pub(super) struct Capture {
     pub(super) views: RefCell<Vec<ViewDesc>>,

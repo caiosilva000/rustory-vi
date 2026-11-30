@@ -2598,7 +2598,16 @@ fn the_setting_reads_one_on_and_true() {
 /// sampled through entry 0 of a heap whose record the title stored with plain stores (no device
 /// call, so the host has not mirrored it), in one submission of `t`; the centre pixel.
 fn draw_sampling(t: &mut Title<victory_metal::metal::Metal>, pool: &Pool, key: usize, queue: usize) -> [u8; 4] {
+    draw_sampling_mip(t, pool, key, 0, queue)
+}
+
+fn draw_sampling_mip(t: &mut Title<victory_metal::metal::Metal>, pool: &Pool, key: usize, mip: u32, queue: usize) -> [u8; 4] {
     let (l, color, records) = sampling_list(t, pool, key);
+    if mip != 0 {
+        let mut srv = [0u32; 10];
+        (srv[0], srv[1], srv[4], srv[5]) = (28, 4, mip, 1);
+        crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, records.0.as_ptr() as u64);
+    }
     let fence = queue + 100;
     t.ensure_queue(queue).unwrap();
     let value = t.fence_value(fence, 0) + 1;
@@ -2618,6 +2627,40 @@ fn draw_sampling(t: &mut Title<victory_metal::metal::Metal>, pool: &Pool, key: u
 }
 
 const SAMPLED: usize = 16;
+
+#[test]
+#[ignore = "benchmark: time command-list snapshots without submitting GPU work"]
+fn submission_snapshot_cost_benchmark() {
+    use std::{hint::black_box, time::Instant};
+    let Some((mut t, pool)) = budget_title() else { return };
+    let texture = budget_placed(&mut t, &pool, 0, 16, 0x66);
+    let (mut list, _target, _records) = sampling_list(&mut t, &pool, texture);
+    for _ in 1..512 {
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+    }
+    let mut recorded = crate::native::title::TitleList::default();
+    recorded.list = list;
+    let sample = |copies| {
+        let start = Instant::now();
+        for _ in 0..50 {
+            for _ in 0..copies {
+                black_box(recorded.segments(black_box(&t)));
+            }
+        }
+        start.elapsed().as_secs_f64() * 20_000.0 // microseconds per submission
+    };
+    let (mut two, mut one) = ([0.0; 5], [0.0; 5]);
+    for (i, (two, one)) in two.iter_mut().zip(&mut one).enumerate() {
+        if i % 2 == 0 {
+            (*two, *one) = (sample(2), sample(1));
+        } else {
+            (*one, *two) = (sample(1), sample(2));
+        }
+    }
+    two.sort_by(f64::total_cmp);
+    one.sort_by(f64::total_cmp);
+    println!("512 draws, snapshot time per submission: two {:.1} µs, one {:.1} µs", two[2], one[2]);
+}
 
 /// The list [`draw_sampling`] submits, its target, and the heaps' records (kept while it is used).
 #[allow(clippy::type_complexity)]
@@ -2922,6 +2965,67 @@ fn a_texture_sharing_a_released_copy_takes_it_over() {
     assert_eq!(draw_sampling(&mut t, &pool, placed, 3), [0x66, 0, 0, 0x66]);
 }
 
+#[test]
+fn an_overlapping_mip_shares_a_copy_and_stays_live_after_the_parent_is_released() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let parent = crate::resource::test_texture_at(pool.va(0), (64, 64), 2, 28, Swizzle::LINEAR.0, 0) as usize;
+    let parent_info = crate::resource::texture_info(parent as _).unwrap();
+    let at = parent_info.layout.mips[1].offset as usize;
+    let object = crate::resource::test_texture_at(pool.va(at), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let words = crate::resource::texture_desc(object).unwrap();
+    let info = crate::resource::placed_info(pool.va(at), &words).unwrap();
+    let child = crate::native::textures::placed_key(pool.va(at), &words);
+    let child_size = info.size;
+    pool.write(0, &vec![0x11; parent_info.size]);
+    pool.write(at, &vec![0x66; child_size]);
+    t.texture_created(parent, parent_info);
+    assert!(t.realize(parent));
+    let (title_bytes, metal_bytes) = (t.budget.live, t.budget.allocated);
+    t.texture_placed(pool.va(at), child, 9141, info.size);
+    t.texture_created(child, info);
+    assert!(t.realize(child));
+    assert_eq!((t.budget.live, t.budget.allocated), (title_bytes, metal_bytes));
+    assert_eq!(draw_sampling(&mut t, &pool, child, 3)[0], 0x66);
+    t.host.release_resource(parent);
+    t.texture_released(parent);
+    assert_eq!((t.budget.live, t.budget.allocated), (title_bytes, metal_bytes));
+    pool.write(at, &vec![0x77; child_size]);
+    t.sync_textures();
+    assert_eq!(t.uploads_of(child), 2);
+    assert_eq!(draw_sampling(&mut t, &pool, child, 3)[0], 0x77);
+    t.set_texture_budget(1);
+    t.keep_to_budget();
+    assert!(t.host.is_evicted(child));
+    assert_eq!((t.budget.live, t.budget.allocated), (0, 0));
+    t.set_texture_budget(0);
+    assert_eq!(draw_sampling(&mut t, &pool, child, 3)[0], 0x77);
+}
+
+#[test]
+fn a_draw_samples_updated_and_unchanged_mips_of_one_texture() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let object = crate::resource::test_texture_at(pool.va(0), (64, 64), 4, 28, Swizzle::SW_4KB_S_X.0, 0);
+    let key = object as usize;
+    let info = crate::resource::texture_info(object).unwrap();
+    let layout = info.layout.clone();
+    let mut tiled = vec![0x24; info.size];
+    pool.write(0, &tiled);
+    t.texture_created(key, info);
+    assert!(t.realize(key));
+    assert_eq!(draw_sampling_mip(&mut t, &pool, key, 2, 3)[0], 0x24);
+
+    let m = &layout.mips[2];
+    let row = m.width as usize * 4;
+    let pitch = row * m.height as usize;
+    layout.tile(&mut tiled, 2, 0, &vec![0x64; pitch], row, pitch).unwrap();
+    pool.write(0, &tiled);
+    t.sync_textures();
+    assert_eq!(draw_sampling_mip(&mut t, &pool, key, 2, 3)[0], 0x64);
+    assert_eq!(draw_sampling_mip(&mut t, &pool, key, 1, 3)[0], 0x24);
+    t.host.release_resource(key);
+    t.texture_released(key);
+}
+
 /// Has the one entry of a host heap over `views` show title texture `key` (a mirrored view).
 fn show(t: &mut Title<victory_metal::metal::Metal>, views: &[u32], key: usize) {
     let at = views.as_ptr() as u64;
@@ -2972,4 +3076,76 @@ fn a_placed_copy_another_placement_covers_is_given_up_once_unused() {
     assert!(t.host.knows(new), "a copy coming back covers nothing anew");
     assert_eq!(draw_sampling(&mut t, &pool, old, 4), [0x44, 0, 0, 0x44]);
     drop(views);
+}
+
+/// Linear/sRGB twins (`R8G8B8A8_UNORM` and `R8G8B8A8_UNORM_SRGB`) over the same memory share one
+/// backing texture and evict together when unused under the budget.
+#[test]
+fn srgb_twin_shares_backing_and_evicts_cleanly_under_budget() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let unorm_res = crate::resource::test_texture_at(pool.va(0), (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+    let unorm = unorm_res as usize;
+    let unorm_info = crate::resource::texture_info(unorm_res).unwrap();
+    let expected_live = unorm_info.size as u64;
+    t.texture_created(unorm, unorm_info);
+    assert!(t.realize(unorm));
+
+    let srgb_res = crate::resource::test_texture_at(pool.va(0), (16, 16), 1, 29, Swizzle::LINEAR.0, 0);
+    let srgb = srgb_res as usize;
+    t.texture_created(srgb, crate::resource::texture_info(srgb_res).unwrap());
+    assert!(t.realize(srgb));
+
+    assert!(std::rc::Rc::ptr_eq(
+        &t.texture_of(unorm).unwrap(),
+        &t.host.texture_at(srgb).expect("registered sRGB twin")
+    ));
+    assert_eq!(t.budget.live, expected_live);
+    assert_eq!(t.format_of(srgb), Some(Format::Rgba8UnormSrgb));
+
+    t.sync_textures();
+    t.set_texture_budget(1);
+    t.keep_to_budget();
+    assert!(!t.host.knows(unorm) && t.host.is_evicted(unorm), "owner must evict with sharer");
+    assert!(!t.host.knows(srgb) && t.host.is_evicted(srgb), "sharer must evict with owner");
+    assert_eq!(t.budget.live, 0);
+    assert_eq!(t.budget.allocated, 0);
+}
+
+/// Replacing a placed texture at an address clears heap entries showing the old one immediately
+/// instead of keeping the Metal texture wired in the heap's residency set, and a new placement
+/// covering an unused sampled object texture releases that overlapped object.
+#[test]
+fn replacing_placed_clears_heap_and_overlapping_placement_covers_objects() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let heap_buf = vec![0u32; 8];
+    let vstart = heap_buf.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, vstart, 1).unwrap();
+
+    // Place `first` at `0`, show it in the heap, then place `second` at `0`: heap slot clears.
+    let r1 = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 28, Swizzle::SW_64KB_S.0, 0);
+    let w1 = crate::resource::texture_desc(r1).unwrap();
+    let k1 = crate::native::textures::placed_key(pool.va(0), &w1);
+    let mut view = [0u32; 16];
+    (view[0], view[1], view[5]) = (28, 4, 1);
+    (view[10], view[11]) = (pool.va(0) as u32, (pool.va(0) >> 32) as u32);
+    t.texture_created(k1, crate::resource::placed_info(pool.va(0), &w1).unwrap());
+    t.realize(k1);
+    t.texture_placed(pool.va(0), k1, 9141, 32 * 32 * 4);
+    crate::descriptor::create_placed_srv(std::ptr::null(), &w1, &view, vstart);
+    assert!(t.host.mirror(vstart).unwrap());
+    assert!(heap.shows_texture(k1));
+
+    let r2 = crate::resource::test_texture_at(pool.va(0), (16, 16), 1, 28, Swizzle::SW_64KB_S.0, 0);
+    let w2 = crate::resource::texture_desc(r2).unwrap();
+    let k2 = crate::native::textures::placed_key(pool.va(0), &w2);
+    t.texture_created(k2, crate::resource::placed_info(pool.va(0), &w2).unwrap());
+    t.realize(k2);
+    t.texture_placed(pool.va(0), k2, 9141, 16 * 16 * 4);
+    assert!(!heap.shows_texture(k1), "replacing a placed texture must clear stale heap slots");
+
+    // Object texture at `0x4000` overlapped by a placement starting at `0x4800` is covered and freed.
+    let obj = budget_texture(&mut t, &pool, 0x4000, 0, 0x22);
+    let _cover = budget_placed(&mut t, &pool, 0x4800, 16, 0x33);
+    let _ = t.sync_jobs();
+    assert!(!t.host.knows(obj) && t.host.is_evicted(obj));
 }

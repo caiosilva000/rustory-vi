@@ -822,6 +822,22 @@ impl Layout {
         )
     }
 
+    /// Visits a subresource's texel bytes in linear order directly in tiled memory.
+    pub fn visit_texel_bytes(
+        &self,
+        tiled: &[u8],
+        mip: u32,
+        slice: u32,
+        mut visit: impl FnMut(&[u8]),
+    ) -> Result<(), Error> {
+        let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
+        let row = m.width as usize * self.desc.element_bytes as usize;
+        let pitch = row * m.height as usize;
+        self.walk(tiled.len(), mip, slice, pitch * m.depth as usize, row, pitch, |at, _, len| {
+            visit(&tiled[at..at + len]);
+        })
+    }
+
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
     pub fn tile(
         &self,

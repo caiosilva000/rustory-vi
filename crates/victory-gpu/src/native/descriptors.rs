@@ -187,6 +187,15 @@ fn texture_view(resource: usize, unordered: bool, d: &[u32]) -> Option<Decoded> 
 }
 
 pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Option<Decoded> {
+    decode_with_key(view, resources, None)
+}
+
+/// Variant of [`decode`] reusing an already computed [`super::textures::placed_key`].
+pub(super) fn decode_with_key<T>(
+    view: &View,
+    resources: &HashMap<usize, Res<T>>,
+    precomputed_placed_key: Option<usize>,
+) -> Option<Decoded> {
     let buffer_base = |r: &usize| match resources.get(r)? {
         Res::Buffer(addr, _) => Some(*addr),
         Res::Texture(_) => None,
@@ -227,8 +236,11 @@ pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Opti
         }
         // A texture the title placed in its own memory: named by address and description.
         View::Placed(unordered, res, d) if res[0] > BUFFER => {
-            let base = u64::from(d[10]) | u64::from(d[11]) << 32;
-            texture_view(super::textures::placed_key(base, res), *unordered, d)
+            let key = precomputed_placed_key.unwrap_or_else(|| {
+                let base = u64::from(d[10]) | u64::from(d[11]) << 32;
+                super::textures::placed_key(base, res)
+            });
+            texture_view(key, *unordered, d)
         }
         View::Shader(r, None) | View::Unordered(r, _, None) => match *resources.get(r)? {
             Res::Buffer(addr, size) => Some(Decoded::Buffer {

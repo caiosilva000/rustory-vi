@@ -212,6 +212,14 @@ pub struct Title<B: PresentBackend> {
     /// How long a new pipeline may hold the frame while Metal compiles it (`glue::compile_wait`);
     /// past it the pipeline is put off (`ShaderStats::put_off`).
     pub compile_wait: std::time::Duration,
+    /// When set, cold pipeline/shader compilation in `with_list_compiled` drops `TITLE` and
+    /// `list` locks to finish heavy work asynchronously before retrying.
+    #[cfg(target_os = "macos")]
+    pub(super) offload_compiles: bool,
+    #[cfg(target_os = "macos")]
+    pub(super) force_zero_compile_wait: bool,
+    #[cfg(target_os = "macos")]
+    pub(super) pending_offload: Option<Box<dyn FnOnce() + Send>>,
     pub(super) libraries: super::shaders::Libraries<B>,
     pub(super) textures: super::textures::Textures<B>,
     /// The byte budget of host texture copies ([`Self::keep_to_budget`]).
@@ -244,8 +252,12 @@ pub struct Title<B: PresentBackend> {
     /// Title textures whose host texture is another's, laid out identically over the same memory
     /// ([`Self::realize`]): that other key (in `textures`), and their own description.
     pub(super) copies_of: HashMap<usize, (usize, super::textures::TextureInfo)>,
-    /// Keys in `textures` by the title memory they start at.
-    pub(super) at_memory: HashMap<usize, Vec<usize>>,
+    /// Compatible mip ranges backed by a live texture, including a view promoted to own it.
+    pub(super) mip_views: HashMap<usize, super::textures::MipView<B>>,
+    /// Backings by the title address at which each of their independently addressable mips starts.
+    pub(super) mip_starts: HashMap<usize, Vec<usize>>,
+    /// Keys in `textures` by the title memory they start at (`BTreeMap` for range overlap lookups).
+    pub(super) at_memory: std::collections::BTreeMap<usize, Vec<usize>>,
     /// Placed copies another placement covered, given up once nothing uses them
     /// ([`Self::give_up_covered`]).
     pub(super) covered: std::collections::HashSet<usize>,
@@ -275,6 +287,12 @@ impl<B: PresentBackend> Title<B> {
             thread_pipes: HashMap::new(),
             shaders: Default::default(),
             compile_wait: std::time::Duration::MAX,
+            #[cfg(target_os = "macos")]
+            offload_compiles: false,
+            #[cfg(target_os = "macos")]
+            force_zero_compile_wait: false,
+            #[cfg(target_os = "macos")]
+            pending_offload: None,
             libraries: Default::default(),
             textures: Default::default(),
             budget: Default::default(),
@@ -292,7 +310,9 @@ impl<B: PresentBackend> Title<B> {
             shared: HashMap::new(),
             placed_reach: 0,
             copies_of: HashMap::new(),
-            at_memory: HashMap::new(),
+            mip_views: HashMap::new(),
+            mip_starts: HashMap::new(),
+            at_memory: std::collections::BTreeMap::new(),
             covered: Default::default(),
             queues: HashMap::new(),
             fences: HashMap::new(),

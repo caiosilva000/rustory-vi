@@ -157,6 +157,7 @@ enum Console {
 #[cfg(target_os = "macos")]
 fn shutdown_gpu() {
     let (in_flight, left) = victory_gpu::stop_gpu(std::time::Duration::from_secs(3));
+    victory_gpu::prepare_exit();
     if in_flight > 0 || left > 0 {
         tracing::warn!(in_flight, left, "stopped the GPU's work before exit");
     }
@@ -164,7 +165,8 @@ fn shutdown_gpu() {
 
 #[cfg(target_os = "macos")]
 extern "C" fn atexit_shutdown() {
-    victory_core::run_shutdown();
+    // `atexit` can run after main-thread TLS destructors have already torn down `tracing`.
+    let _ = std::panic::catch_unwind(victory_core::run_shutdown);
 }
 
 /// Installs one-shot GPU drain across `atexit`, Rust panics, and fatal signals
@@ -236,14 +238,33 @@ static ALLOC: victory_gpu::CountingAlloc = victory_gpu::CountingAlloc;
 
 fn main() -> Result<()> {
     victory_core::logging::init("info");
-    #[cfg(target_os = "macos")]
-    install_gpu_shutdown();
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {
         return Ok(());
     }
     let cli = Cli::parse();
+    #[cfg(target_os = "macos")]
+    struct GpuShutdownGuard;
+    #[cfg(target_os = "macos")]
+    impl Drop for GpuShutdownGuard {
+        fn drop(&mut self) {
+            victory_core::run_shutdown();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let _gpu_shutdown = if matches!(cli.command, Command::Run { .. }) {
+        install_gpu_shutdown();
+        if matches!(cli.command, Command::Run { execute: true, .. }) {
+            victory_gpu::enable_run_guard(|| {
+                victory_core::run_shutdown();
+                std::process::exit(3);
+            })?;
+        }
+        Some(GpuShutdownGuard)
+    } else {
+        None
+    };
     match cli.command {
         Command::Inspect {
             file,

@@ -704,6 +704,111 @@ fn an_indirect_rectangle_list_draws_its_records_as_a_direct_one() {
     }
 }
 
+/// Direct and indirect indexed rectangle-list draws (`DrawCall::IndexedRects`, `u16` and `u32`,
+/// positive/negative `base_vertex`, nonzero `first_index`, and counted indirect arguments) gather
+/// their three indexed corners per rectangle on the GPU and extrapolate the fourth corner as strips.
+#[test]
+fn an_indexed_rectangle_list_draws_both_direct_and_indirect_with_offsets() {
+    const VS_RECT_VB: &[u32] = &[
+        0xF408_0100, 0xFA00_0000, // s_load_dwordx4 s[4:7], s[0:1], 0
+        0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+        0xEA6B_2000, 0x8001_0100, // tbuffer_load_format_xyzw v[1:4], v0, s[4:7], 0 idxen format:58
+        0xBF8C_3F70,              // s_waitcnt vmcnt(0)
+        0xF800_08CF, 0x0403_0201, // exp pos0 v1, v2, v3, v4 done
+        0xBF81_0000,              // s_endpgm
+    ];
+    let Some(mut t) = title() else { return };
+    let vs_bytes: Vec<_> = VS_RECT_VB.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let vs_c = victory_shader::emit::graphics::container(HwStage::Vs, &vs_bytes, &[0; 0x10]).unwrap();
+    let vs = shaders::translate_rect(&vs_c).unwrap();
+    let ps = translate(HwStage::Ps, RED);
+    let reads = crate::native::state::vertex_inputs(&vs.dxil).unwrap();
+    let state = Graphics::guess_base().for_draw(
+        vec![Format::Rgba8Unorm],
+        None,
+        vec![16],
+        &reads,
+        true,
+    );
+    let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "indexed_rect_vb") else {
+        panic!("{:?}", t.shaders.refused);
+    };
+
+    let pool = super::Pool::new(&t.host, 1);
+    let verts: [[f32; 4]; 8] = [
+        [9.0, 9.0, 0.0, 1.0],
+        [9.0, 9.0, 0.0, 1.0],
+        // Rect 0: left half (`x in [-1, 0], y in [-1, 1]`).
+        [-1.0, -1.0, 0.0, 1.0],
+        [0.0, -1.0, 0.0, 1.0],
+        [-1.0, 1.0, 0.0, 1.0],
+        // Rect 1: top-right quarter (`x in [0, 1], y in [0, 1]`).
+        [0.0, 0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0, 1.0],
+        [0.0, 1.0, 0.0, 1.0],
+    ];
+    for (i, v) in verts.iter().enumerate() {
+        pool.write(i * 16, v);
+    }
+    let ib16_off = 256;
+    pool.write(ib16_off, &[99u16, 88, 0, 1, 2, 3, 4, 5]);
+    let ib32_off = 320;
+    pool.write(ib32_off, &[99u32, 2, 3, 4, 5, 6, 7]);
+    let arg_off = 512;
+    let count_off = 640;
+    // Indirect records (20 bytes each):
+    // 0: 6 indices, 1 instance, first_index=2, base_vertex=2 -> left half + top-right quarter.
+    // 1: 6 indices, 2 instances -> culled (`instance_count != 1`).
+    pool.write(arg_off, &[6u32, 1, 2, 2, 0, 6, 2, 2, 2, 0]);
+    pool.write(count_off, &[1u32]);
+
+    let check_lit = |got: &[[u8; 4]], expect_lit: bool, label: &str| {
+        for y in 0..8usize {
+            for x in 0..8usize {
+                let p = got[y * 8 + x];
+                let want = if expect_lit && (x < 4 || y < 4) {
+                    [255, 128, 128, 255]
+                } else {
+                    [0, 0, 0, 0]
+                };
+                assert_eq!(p, want, "{label} at ({x}, {y})");
+            }
+        }
+    };
+
+    // Direct u16 (`first_index = 2, base_vertex = 2`), direct u32 (`first_index = 1, base_vertex = -2` on vb@32),
+    // and direct instanced cull (`instance_count = 2`).
+    for (label, vb_off, ib_off, wide, instances, first_idx, base_vtx, expect_lit) in [
+        ("direct_u16", 0usize, ib16_off, false, 1u32, 2u32, 2i32, true),
+        ("direct_u32", 32, ib32_off, true, 1, 1, -2, true),
+        ("direct_instanced_skip", 0, ib16_off, false, 2, 2, 2, false),
+    ] {
+        let (color, mut list) = list_into(&t, &pso, binding.clone());
+        list.set_graphics_pipeline(&pso, Topology::TriangleStrip);
+        list.set_vertex_buffer(0, pool.va(vb_off));
+        list.set_index_buffer(pool.va(ib_off), wide);
+        list.draw_indexed_rects_instanced(6, instances, first_idx, base_vtx, 0).unwrap();
+        super::run(&t.host, &[&list]);
+        check_lit(&pixels(&t, &color), expect_lit, label);
+    }
+
+    // Indirect u16: uncounted, counted pass, counted fail, and instanced cull.
+    for (label, record, counted, expect_lit) in [
+        ("indirect_none", 0usize, None, true),
+        ("indirect_count_ok", 0, Some(0), true),
+        ("indirect_count_skip", 0, Some(1), false),
+        ("indirect_instanced_skip", 1, None, false),
+    ] {
+        let (color, mut list) = list_into(&t, &pso, binding.clone());
+        list.set_graphics_pipeline(&pso, Topology::TriangleStrip);
+        list.set_vertex_buffer(0, pool.va(0));
+        list.set_index_buffer(pool.va(ib16_off), false);
+        list.draw_indexed_rects_indirect(pool.va(arg_off + 20 * record), counted.map(|i| (pool.va(count_off), i))).unwrap();
+        super::run(&t.host, &[&list]);
+        check_lit(&pixels(&t, &color), expect_lit, label);
+    }
+}
+
 /// The deferred-lighting shape: a pixel program writing a float colour to mrt0 and, in mrt1.x,
 /// the bits of a float it made (pi, 0x40490fdb) into an R32Uint target. Translated for the
 /// integer target (`Options::integer_targets`, the mask `glue::make_host_pipe` computes from the
@@ -959,6 +1064,62 @@ fn an_extra_half_replaces_an_unrequested_half_and_draws_on_metal() {
     let Some(mut t) = title() else { return };
     let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
     let Pipe::Render(pso, binding) = t.render_pipe(&widened_ms, Some(&ps), &state, "mesh extra halves") else {
+        panic!("{:?}", t.shaders);
+    };
+    let (color, mut list) = list_into(&t, &pso, binding);
+    list.dispatch_mesh(1, 1, 1).unwrap();
+    super::run(&t.host, &[&list]);
+    let got = pixels(&t, &color);
+    assert!(got.iter().all(|p| *p == [255, 128, 255, 255]), "{got:?}");
+}
+
+/// When all 16 rows of a mesh output signature are occupied by `TEXCOORD0..14` + `SV_Position`,
+/// widening with `Options::extra_halves` replaces `TEXCOORD` slots in place while keeping their
+/// original register `row`. Parameter lowering (`Target::Param`) must still match `TEXCOORD` by
+/// semantic index (not `row`), or it writes 32-bit values into the replacement `HALF` element and
+/// causes `libmetalirconverter.dylib` (`LazyLinker::CollectReferencedSymbols`) to crash.
+#[test]
+fn an_extra_half_replacing_a_texcoord_row_draws_on_metal() {
+    let mut words = TRIANGLE.to_vec();
+    let at = words.iter().position(|&w| w == 0xF800_08CF).unwrap();
+    // Prepend Plain params 0..=13 and Unknown param 14 holding packed halves (lo=1.0, hi=0.5),
+    // filling all 16 mesh output rows (`TEXCOORD0..14` + `SV_Position`, 0 speculative `HALF`s).
+    let mut exports = vec![
+        0xBE94_03FF, 0x3800_3C00, // s_mov_b32 s20, 0x38003c00
+        0x7E12_0214,              // v_mov_b32 v9, s20
+        0x0610_0DF0,              // v_add_f32 v8, 0.5, v6
+    ];
+    for p in 0..=13u32 {
+        exports.extend([0xF800_0201 | (p << 4), 8]); // exp param<p> v8
+    }
+    exports.extend([0xF800_02E1, 0x0909_0909]); // exp param14 v9
+    words.splice(at..at, exports);
+    let ms_bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut meta = [0; 0x10];
+    meta[12] = 0x40;
+    let ms_c = victory_shader::emit::graphics::container(HwStage::Vs, &ms_bytes, &meta).unwrap();
+    let base_ms = shaders::translate(&ms_c).unwrap();
+    assert_eq!(crate::native::state::halves(&base_ms.dxil, victory_shader::FourCC::OSG1), 0);
+
+    // Pixel stage reads HALF28 (attr14.x low = 1.0) and HALF29 (attr14.x high = 0.5).
+    const PS_HALF28_29: &[u32] = &[
+        0xD742_0002, 0x0202_000E, // v_interp_p1ll_f16 v2, v0, attr14.x
+        0xD75A_0003, 0x040A_020E, // v_interp_p2_f16 v3, v1, attr14.x, v2
+        0xD742_0002, 0x0202_010E, // v_interp_p1ll_f16 v2, v0, attr14.x high
+        0xD75A_0004, 0x040A_030E, // v_interp_p2_f16 v4, v1, attr14.x high, v2
+        0x7E06_1703,              // v_cvt_f32_f16 v3, v3
+        0x7E08_1704,              // v_cvt_f32_f16 v4, v4
+        0x7E0A_02F2,              // v_mov_b32 v5, 1.0
+        0xF800_180F, 0x0505_0403, // exp mrt0 v3, v4, v5, v5 done vm
+        0xBF81_0000,              // s_endpgm
+    ];
+    let ps = translate(HwStage::Ps, PS_HALF28_29);
+    let ps_halves = crate::native::state::halves(&ps.dxil, victory_shader::FourCC::ISG1);
+    assert_eq!(ps_halves, (1u64 << 28) | (1u64 << 29));
+    let widened_ms = shaders::translate_extra(&ms_c, false, 0, ps_halves, [0; 32]).unwrap();
+    let Some(mut t) = title() else { return };
+    let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+    let Pipe::Render(pso, binding) = t.render_pipe(&widened_ms, Some(&ps), &state, "mesh extra halves over texcoord") else {
         panic!("{:?}", t.shaders);
     };
     let (color, mut list) = list_into(&t, &pso, binding);

@@ -206,6 +206,16 @@ impl<B: GraphicsBackend> NativeHeap<B> {
         entries.get(&resource).is_some_and(|e| e.iter().any(|i| of.get(i) == Some(&resource)))
     }
 
+    /// Whether `index` currently shows title texture `resource`.
+    pub fn shows_texture_at(&self, index: usize, resource: usize) -> bool {
+        self.images.borrow().of.get(&index) == Some(&resource)
+    }
+
+    /// Whether `index` is already cleared and awaiting unrealized texture `resource`.
+    pub fn is_awaiting(&self, index: usize, resource: usize) -> bool {
+        self.images.borrow().waiting.get(&index) == Some(&resource)
+    }
+
     /// The entries that show title texture `resource`, which they stop showing.
     pub fn take_entries(&self, resource: usize) -> Vec<usize> {
         let Shown { of, entries, gone, .. } = &mut *self.images.borrow_mut();
@@ -1426,6 +1436,9 @@ impl<B: GraphicsBackend> NativeList<B> {
             }
             DrawCall::Mesh { groups } => groups.contains(&0),
             DrawCall::Rects => false,
+            DrawCall::IndexedRects { index_count, instance_count, .. } => {
+                index_count < 3 || instance_count == 0
+            }
         };
         if empty {
             self.state
@@ -1461,6 +1474,37 @@ impl<B: GraphicsBackend> NativeList<B> {
         self.draw_from(DrawCall::Rects, Some(record), count)
     }
 
+    /// One indexed rectangle-list draw of `ExecuteIndirect` (`DrawCall::IndexedRects`): the
+    /// `D3D12_DRAW_INDEXED_ARGUMENTS` record at title address `record`, with `count` as
+    /// [`Self::draw_indirect_counted`]'s.
+    pub fn draw_indexed_rects_indirect(
+        &mut self,
+        record: u64,
+        count: Option<(u64, u32)>,
+    ) -> Result<(), String> {
+        let wide = self.index_wide()?;
+        self.draw_from(
+            DrawCall::IndexedRects {
+                index_count: 0,
+                instance_count: 0,
+                first_index: 0,
+                base_vertex: 0,
+                first_instance: 0,
+                wide,
+            },
+            Some(record),
+            count,
+        )
+    }
+
+    fn index_wide(&self) -> Result<bool, String> {
+        Ok(self
+            .state
+            .index
+            .ok_or("indexed draw without an index buffer")?
+            .1)
+    }
+
     fn draw_indirect_from(
         &mut self,
         record: u64,
@@ -1474,11 +1518,7 @@ impl<B: GraphicsBackend> NativeList<B> {
                 first_index: 0,
                 base_vertex: 0,
                 first_instance: 0,
-                wide: self
-                    .state
-                    .index
-                    .ok_or("indexed draw without an index buffer")?
-                    .1,
+                wide: self.index_wide()?,
             }
         } else {
             DrawCall::Arrays {
@@ -1553,12 +1593,28 @@ impl<B: GraphicsBackend> NativeList<B> {
         base_vertex: i32,
         first_instance: u32,
     ) -> Result<(), String> {
-        let wide = self
-            .state
-            .index
-            .ok_or("indexed draw without an index buffer")?
-            .1;
+        let wide = self.index_wide()?;
         self.draw_call(DrawCall::Indexed {
+            index_count: indices,
+            instance_count: instances,
+            first_index,
+            base_vertex,
+            first_instance,
+            wide,
+        })
+    }
+
+    /// Direct indexed rectangle-list draw (`DrawCall::IndexedRects`).
+    pub fn draw_indexed_rects_instanced(
+        &mut self,
+        indices: u32,
+        instances: u32,
+        first_index: u32,
+        base_vertex: i32,
+        first_instance: u32,
+    ) -> Result<(), String> {
+        let wide = self.index_wide()?;
+        self.draw_call(DrawCall::IndexedRects {
             index_count: indices,
             instance_count: instances,
             first_index,

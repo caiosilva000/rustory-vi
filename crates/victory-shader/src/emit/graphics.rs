@@ -57,10 +57,19 @@ pub(crate) const HALF: &str = "HALF";
 pub(crate) const MAX_ROWS: u32 = 31;
 
 /// Output elements a guessed vertex or mesh stage may export within Metal's fragment-input row
-/// cap and the converter's 32 KiB mesh-vertex output budget.
+/// cap and the converter's 32 KiB mesh-vertex + per-primitive output budget.
 pub(crate) fn max_output_rows(io: &StageIo) -> usize {
     match io {
-        StageIo::Ms(ms) => (32 * 1024 / (16 * ms.max_vertices.max(1))).min(MAX_ROWS) as usize,
+        StageIo::Ms(ms) => {
+            let prim_bytes = ms
+                .outputs
+                .iter()
+                .filter(|o| o.param & 0x80 != 0)
+                .count()
+                .saturating_mul(16 * ms.max_primitives as usize);
+            let budget = (32usize * 1024).saturating_sub(prim_bytes);
+            (budget / (16 * ms.max_vertices.max(1) as usize)).min(MAX_ROWS as usize)
+        }
         _ => MAX_ROWS as usize,
     }
 }
@@ -448,11 +457,19 @@ fn infer_with(
             }
         }
         // The dwords of the parameters of halves too, as room allows (a pixel program may read
-        // them as 32 bits, flat): after every parameter's halves.
+        // them as 32 bits, flat): after every parameter's halves, never growing past `max`.
         for n in raw {
-            let halves = outs.iter().any(|o| o.name == HALF && o.index == 2 * u32::from(n));
-            if !halves || outs.len() < max {
+            if outs
+                .iter()
+                .any(|o| o.kind == 0 && o.name == "TEXCOORD" && o.index == u32::from(n))
+            {
+                continue;
+            }
+            if outs.len() < max {
                 outs.push(element("TEXCOORD", u32::from(n), 0, u32::from(n), 0xf));
+            } else if let Some(victim) = outs.iter_mut().rev().find(|o| o.name == HALF) {
+                victim.index = u32::from(n);
+                victim.name = "TEXCOORD".into();
             }
         }
         (io, (Vec::new(), outs))

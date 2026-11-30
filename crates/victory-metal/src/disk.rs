@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const MAGIC: &[u8; 4] = b"VML1";
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
+static LEGACY_DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+static ARCHIVE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
@@ -25,9 +27,30 @@ pub fn use_dir(dir: PathBuf) {
     }
 }
 
+/// The shared content-addressed library cache and the per-build stores it replaces.
+pub fn use_shared_dir(dir: PathBuf, legacy: Vec<PathBuf>) {
+    let _ = LEGACY_DIRS.set(legacy);
+    use_dir(dir);
+}
+
+/// Keeps the shared Metal pipeline binary archive in `dir` across shader translator rebuilds.
+pub fn use_archive_dir(dir: PathBuf) {
+    match std::fs::create_dir_all(&dir) {
+        Ok(()) => {
+            let _ = ARCHIVE_DIR.set(dir);
+        }
+        Err(e) => eprintln!("metal: no pipeline archive cache at {}: {e}", dir.display()),
+    }
+}
+
 /// The folder, if libraries are kept.
 pub fn dir() -> Option<&'static Path> {
     DIR.get().map(PathBuf::as_path)
+}
+
+/// The shared folder for `MTLBinaryArchive` persistence, if set.
+pub fn archive_dir() -> Option<&'static Path> {
+    ARCHIVE_DIR.get().map(PathBuf::as_path)
 }
 
 /// The key of a conversion: every part that its output depends on.
@@ -44,13 +67,23 @@ pub fn key(parts: &[&[u8]]) -> String {
 /// The payload stored under `key` in `dir`; `None` if there is none or it is damaged. Counted
 /// in [`counts`].
 pub fn read(dir: &Path, key: &str) -> Option<Vec<u8>> {
-    let found = std::fs::read(dir.join(key)).ok().and_then(|bytes| {
+    let legacy = LEGACY_DIRS.get().filter(|_| self::dir() == Some(dir)).map_or(&[][..], Vec::as_slice);
+    let found = read_with_legacy(dir, legacy, key);
+    (if found.is_some() { &HITS } else { &MISSES }).fetch_add(1, Ordering::Relaxed);
+    found
+}
+
+fn read_with_legacy(dir: &Path, legacy: &[PathBuf], key: &str) -> Option<Vec<u8>> {
+    let payload = |dir: &Path| std::fs::read(dir.join(key)).ok().and_then(|bytes| {
         let rest = bytes.strip_prefix(MAGIC.as_slice())?;
         let (sum, payload) = rest.split_at_checked(32)?;
         (blake3::hash(payload).as_bytes() == sum).then(|| payload.to_vec())
     });
-    (if found.is_some() { &HITS } else { &MISSES }).fetch_add(1, Ordering::Relaxed);
-    found
+    payload(dir).or_else(|| {
+        let data = legacy.iter().find_map(|old| payload(old))?;
+        write(dir, key, &data);
+        Some(data)
+    })
 }
 
 /// Lookups since the start that found their entry, and those that did not: the slow-conversion
@@ -61,7 +94,9 @@ pub fn counts() -> (u64, u64) {
 
 /// Stores `payload` under `key` in `dir`, atomically. Failures are not fatal: the next run converts again.
 pub fn write(dir: &Path, key: &str, payload: &[u8]) {
-    let tmp = dir.join(format!("{key}.{}.tmp", std::process::id()));
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let id = WRITES.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{key}.{}.{id}.tmp", std::process::id()));
     let bytes = [MAGIC.as_slice(), blake3::hash(payload).as_bytes(), payload].concat();
     if std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, dir.join(key))).is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -71,7 +106,15 @@ pub fn write(dir: &Path, key: &str, payload: &[u8]) {
 /// Whether compiling the pipeline `key` names crashed Metal's compiler service on an earlier run
 /// on this OS build ([`remember_crash`]).
 pub fn crashed(key: &[u8]) -> bool {
-    dir().is_some_and(|d| d.join(crash_name(key)).exists())
+    dir().is_some_and(|d| {
+        let name = crash_name(key);
+        d.join(&name).exists() || LEGACY_DIRS.get().is_some_and(|old| {
+            old.iter().any(|dir| dir.join(&name).exists()) && {
+                write(d, &name, b"");
+                true
+            }
+        })
+    })
 }
 
 /// Remembers that compiling the pipeline `key` names crashed Metal's compiler service
@@ -109,6 +152,20 @@ fn os_build() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_library_from_a_previous_build_is_validated_and_kept_in_the_shared_cache() {
+        let bad = tempfile::tempdir().unwrap();
+        let old = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        let k = key(&[b"dxil", b"layout", b"converter"]);
+        std::fs::write(bad.path().join(&k), b"damaged library").unwrap();
+        write(old.path(), &k, b"known library");
+        let legacy = [bad.path().to_path_buf(), old.path().to_path_buf()];
+        assert_eq!(read_with_legacy(shared.path(), &legacy, &k).as_deref(), Some(&b"known library"[..]));
+        drop(old);
+        assert_eq!(read_with_legacy(shared.path(), &[], &k).as_deref(), Some(&b"known library"[..]));
+    }
 
     #[test]
     fn a_compiler_crash_is_remembered_for_its_pipeline_only() {

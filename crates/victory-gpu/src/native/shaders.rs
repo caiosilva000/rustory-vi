@@ -229,6 +229,11 @@ impl<B: GraphicsBackend> Default for Libraries<B> {
 }
 
 impl<B: PresentBackend> Title<B> {
+    #[cfg(target_os = "macos")]
+    pub(super) fn cached_compute(&self, key: &[u8; 32]) -> bool {
+        self.libraries.compute.contains_key(key)
+    }
+
     /// The compute pipeline of a translated shader: from the cache when its DXIL was converted
     /// before, else converted now. [`Pipe::Refused`] (counted) when the host cannot run it.
     pub fn compute_pipe(&mut self, shader: &HostShader, name: &str) -> Pipe<B> {
@@ -245,7 +250,7 @@ impl<B: PresentBackend> Title<B> {
         }
         let put_off = self.shaders.put_off;
         let made = self.make_compute(shader, name);
-        if self.shaders.put_off == put_off {
+        if self.shaders.put_off == put_off && !self.host.backend.has_compile_wait() {
             self.libraries.compute.insert(key, made.clone());
         }
         made
@@ -265,7 +270,13 @@ impl<B: PresentBackend> Title<B> {
             tracing::info!(name, ms = started.elapsed().as_millis() as u64, put_off = matches!(made, Ok(None)), "compute pipeline made");
         }
         match made {
-            Ok(None) => self.put_off(),
+            Ok(None) => {
+                if self.host.backend.has_compile_wait() {
+                    Pipe::Refused
+                } else {
+                    self.put_off()
+                }
+            }
             Ok(Some(pso)) => {
                 self.shaders.pipelines += 1;
                 self.host.backend.name_pipeline(&pso, name);
@@ -309,7 +320,7 @@ impl<B: PresentBackend> Title<B> {
         }
         let put_off = self.shaders.put_off;
         let made = self.make_render(vs, ps, graphics, name);
-        if self.shaders.put_off == put_off {
+        if self.shaders.put_off == put_off && !self.host.backend.has_compile_wait() {
             self.libraries.render.insert(key, made.clone());
         }
         made
@@ -408,7 +419,13 @@ impl<B: PresentBackend> Title<B> {
             tracing::info!(name, ms = started.elapsed().as_millis() as u64, put_off = matches!(made, Ok(None)), "render pipeline made");
         }
         match made {
-            Ok(None) => self.put_off(),
+            Ok(None) => {
+                if self.host.backend.has_compile_wait() {
+                    Pipe::Refused
+                } else {
+                    self.put_off()
+                }
+            }
             Ok(Some(p)) => {
                 self.shaders.pipelines += 1;
                 self.host.backend.name_render_pipeline(&p, name);

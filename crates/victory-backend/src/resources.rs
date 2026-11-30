@@ -632,6 +632,17 @@ pub enum DrawCall {
     /// counts the vertices of three-corner rectangles, and is drawn as a direct rectangle list is,
     /// one four-vertex strip instance a rectangle (`victory_shader::emit::Options::rect_list`).
     Rects,
+    /// Indexed rectangle list (`victory_shader::emit::Options::rect_list`): either direct or
+    /// `ExecuteIndirect` (`D3D12_DRAW_INDEXED_ARGUMENTS`), gathering three indexed corners per
+    /// rectangle from bound vertex streams into four-vertex triangle-strip instances.
+    IndexedRects {
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        base_vertex: i32,
+        first_instance: u32,
+        wide: bool,
+    },
 }
 
 /// A viewport as `RSSetViewports` takes it: top left, size, depth range.
@@ -819,6 +830,10 @@ pub trait GraphicsBackend: ResourceBackend {
     ) -> Result<(), SubmitFailure>;
     /// Names a render pipeline for diagnostics (`VICTORY_TRACE_GPU_FAILS`); the default does nothing.
     fn name_render_pipeline(&self, _p: &Self::RenderPipeline, _name: &str) {}
+    /// Whether an in-flight pipeline compile yielded a waiter for an off-lock compile wait.
+    fn has_compile_wait(&self) -> bool {
+        false
+    }
 }
 
 /// Showing a texture of the title in a window.

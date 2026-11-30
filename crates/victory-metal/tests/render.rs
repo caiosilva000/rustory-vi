@@ -959,6 +959,19 @@ fn zero_count_draws_do_not_fail_validation() {
             0,
             true,
         );
+        let d4_rects = s.draw(
+            0.5,
+            DrawCall::IndexedRects {
+                index_count: 2,
+                instance_count: 1,
+                first_index: 0,
+                base_vertex: 0,
+                first_instance: 0,
+                wide: false,
+            },
+            0,
+            true,
+        );
         let mut d5 = s.draw(
             0.5,
             DrawCall::Arrays {
@@ -978,6 +991,39 @@ fn zero_count_draws_do_not_fail_validation() {
             min_depth: 0.0,
             max_depth: 1.0,
         });
-        s.submit(&[s.pass(vec![d1, d2, d3, d4, d5], [0.0; 4])]);
+        s.submit(&[s.pass(vec![d1, d2, d3, d4, d4_rects, d5], [0.0; 4])]);
     }
+}
+
+#[test]
+fn indirect_indexed_rects_without_index_buffer_refuses_cleanly() {
+    let Some(m) = backend() else { return };
+    let s = Scene::new(&m, None);
+    s.arena.write(0, &[3u32, 1, 0, 0, 0]);
+    let mut bad = s.draw(
+        0.5,
+        DrawCall::IndexedRects {
+            index_count: 0,
+            instance_count: 0,
+            first_index: 0,
+            base_vertex: 0,
+            first_instance: 0,
+            wide: false,
+        },
+        0,
+        false,
+    );
+    bad.indirect = Some((&s.arena.buf, s.arena.at(0) as *const u8));
+    let q = m.create_queue().unwrap();
+    let f = m.create_fence(0).unwrap();
+    let err = m.submit_passes(
+        &q,
+        &PassSubmission {
+            waits: &[],
+            passes: &[s.pass(vec![bad], [0.0; 4])],
+            signals: &[(&f, 1)],
+        },
+    );
+    assert!(err.is_err());
+    assert!(m.wait(&f, 1, 5_000));
 }

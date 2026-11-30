@@ -137,13 +137,13 @@ pub(crate) fn prewarm_next(shader: &Arc<Shader>) {
 #[cfg(target_os = "macos")]
 fn prewarm(shader: &Arc<Shader>) {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-    static POOL: OnceLock<bool> = OnceLock::new();
+    static POOL: OnceLock<Option<bool>> = OnceLock::new();
     static QUEUED: AtomicUsize = AtomicUsize::new(0);
     static DONE: AtomicUsize = AtomicUsize::new(0);
     static DXIL: AtomicUsize = AtomicUsize::new(0);
-    let on = *POOL.get_or_init(|| {
+    let Some(known_only) = *POOL.get_or_init(|| {
         if std::env::var_os("VICTORY_NO_SHADER_PREWARM").is_some_and(|v| !v.is_empty() && v != "0") {
-            return false;
+            return None;
         }
         let cores = std::thread::available_parallelism().map_or(8, usize::from);
         // `VICTORY_PREWARM_WORKERS=<n>`: the pool's size instead of all cores but two.
@@ -157,7 +157,16 @@ fn prewarm(shader: &Arc<Shader>) {
                 crate::prewarm::lower_priority();
                 loop {
                     let s = QUEUE.pop();
-                    let held = s.native().map_or(0, |h| h.dxil.len());
+                    let held = s.native().map_or(0, |h| {
+                        // Prefetch only large compute shaders seen at a bind on a previous run.
+                        if s.stage == "compute" && h.dxil.len() >= 128 * 1024
+                            && with_first_binds(|l| l.contains(&s.hash))
+                            && crate::native::glue::prewarm_compute(h)
+                        {
+                            tracing::debug!(hash = %s.hash, "compute pipeline queued before first use");
+                        }
+                        h.dxil.len()
+                    });
                     let dxil_mb = (DXIL.fetch_add(held, Relaxed) + held) >> 20;
                     let n = DONE.fetch_add(1, Relaxed) + 1;
                     if n.is_power_of_two() {
@@ -167,12 +176,19 @@ fn prewarm(shader: &Arc<Shader>) {
             });
         }
         let first = with_first_binds(|l| l.len());
-        tracing::info!(threads = n, first_binds = first, "shader prewarm pool started");
-        true
-    });
-    if on {
+        let known_only = first != 0
+            && crate::native::textures::lazy_textures(std::env::var("VICTORY_LAZY_TEXTURES").ok().as_deref());
+        tracing::info!(threads = n, first_binds = first, known_only, "shader prewarm pool started");
+        Some(known_only)
+    }) else {
+        return;
+    };
+    let bound_before = with_first_binds(|l| l.contains(&shader.hash));
+    // Prewarming pins the translated DXIL. On a low-memory run with bind history, leave
+    // unseen shaders as containers until a draw or dispatch needs them.
+    if bound_before || !known_only {
         QUEUED.fetch_add(1, Relaxed);
-        QUEUE.push(shader.clone(), with_first_binds(|l| l.contains(&shader.hash)));
+        QUEUE.push(shader.clone(), bound_before);
     }
 }
 
@@ -835,6 +851,36 @@ pub(crate) extern "system" fn create_unread_1c8(
     create_unread_at(0x1c8, desc, iid, out)
 }
 
+/// Reuses graphics inference for identical code, metadata and pixel inputs. This runs before
+/// the native container exists, so the container cache cannot skip the repeated analysis.
+#[cfg(target_os = "macos")]
+fn graphics_shader(
+    stage: victory_shader::HwStage,
+    code: &[u8],
+    meta: &[u8],
+    ps_input: Option<u32>,
+) -> Result<Arc<Shader>, &'static str> {
+    type Key = ([u8; 32], bool, Option<u32>);
+    type Entry = Arc<OnceLock<Result<Arc<Shader>, &'static str>>>;
+    static PIECES: std::sync::LazyLock<Mutex<HashMap<Key, Entry>>> =
+        std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+    let pixel = stage == victory_shader::HwStage::Ps;
+    let ps_input = ps_input.filter(|_| pixel);
+    let digest = blake3::Hasher::new().update(&code.len().to_le_bytes()).update(code).update(meta).finalize();
+    let key = (*digest.as_bytes(), pixel, ps_input);
+    let entry = PIECES.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_default().clone();
+    entry.get_or_init(|| {
+        let name = if pixel { "pixel" } else { "vertex" };
+        match victory_shader::emit::graphics::container_with_inputs(stage, code, meta, ps_input) {
+            Ok(c) => Ok(shader(name, &c)),
+            Err(e) => {
+                tracing::warn!(stage = name, error = %e, "a guessed graphics piece is no program");
+                Err("a graphics piece whose shader could not be inferred")
+            }
+        }
+    }).clone()
+}
+
 /// The vertex and pixel shader containers of the slot at `slot` of a graphics description (pairs
 /// 4/5 and 2/3: code and metadata) as guessed pipelines have them. An empty stage list is a
 /// slot without a vertex piece.
@@ -862,13 +908,6 @@ unsafe fn graphics_containers(slot: *const u8) -> Result<Vec<Arc<Shader>>, &'sta
     };
     // The pixel program's input enables, from the register image (pair 0).
     let ps_input = piece(0).and_then(victory_shader::emit::graphics::ps_input_ena);
-    let make = |stage, name, code, meta| match victory_shader::emit::graphics::container_with_inputs(stage, code, meta, ps_input) {
-        Ok(c) => Ok(shader(name, &c)),
-        Err(e) => {
-            tracing::warn!(stage = name, error = %e, "a guessed graphics piece is no program");
-            Err("a graphics piece whose shader could not be inferred")
-        }
-    };
     // The vertex shader is pair 4/5, or pair 6/7 when that is empty (observed; the pairs vary).
     let (code, meta) = match (piece(4), piece(5)) {
         (Some(code), Some(meta)) => (code, meta),
@@ -880,10 +919,10 @@ unsafe fn graphics_containers(slot: *const u8) -> Result<Vec<Arc<Shader>>, &'sta
             _ => return Err("missing or invalid vertex code or metadata"),
         },
     };
-    let vs = make(HwStage::Vs, "vertex", code, meta)?;
+    let vs = graphics_shader(HwStage::Vs, code, meta, None)?;
     let mut shaders = vec![vs];
     match (piece(2), piece(3)) {
-        (Some(code), Some(meta)) => shaders.push(make(HwStage::Ps, "pixel", code, meta)?),
+        (Some(code), Some(meta)) => shaders.push(graphics_shader(HwStage::Ps, code, meta, ps_input)?),
         _ if entry(2) == (0, 0) && entry(3) == (0, 0) => {}
         _ => return Err("missing or invalid pixel code or metadata"),
     }
@@ -1481,6 +1520,59 @@ mod tests {
         let depth_only = read(&pairs).unwrap();
         assert_eq!(depth_only.len(), 1);
         assert_eq!(depth_only[0].native().unwrap().stage, victory_shader::HwStage::Vs);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "benchmark: VICTORY_BENCH_SHADER_LIST points to a local list of FSPG containers"]
+    fn graphics_inference_cost_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        use victory_shader::{Container, FourCC, HwStage, emit::graphics};
+
+        let list = std::env::var_os("VICTORY_BENCH_SHADER_LIST").expect("local shader list");
+        let buffers: Vec<_> = std::fs::read_to_string(list).unwrap().lines()
+            .map(|path| std::fs::read(path).expect("read local container"))
+            .collect();
+        let containers: Vec<_> = buffers.iter().map(|bytes| Container::parse(bytes).unwrap()).collect();
+        let inputs: Vec<_> = containers.iter().map(|container| {
+            let part = container.part(FourCC::ACCC).expect("native graphics part").data;
+            assert!(part.starts_with(graphics::MAGIC));
+            let word = |i| u32::from_le_bytes(part[i..i + 4].try_into().unwrap());
+            let stage = if word(4) == 0 { HwStage::Vs } else { HwStage::Ps };
+            let code_end = 16 + word(8) as usize;
+            let meta_end = code_end + word(12) as usize;
+            let input = (stage == HwStage::Ps && part.len() >= meta_end + 4).then(|| word(meta_end));
+            (stage, &part[16..code_end], &part[code_end..meta_end], input)
+        }).collect();
+        assert!(!inputs.is_empty());
+        let measure = |cached| {
+            const ROUNDS: usize = 8;
+            let start = Instant::now();
+            for _ in 0..ROUNDS {
+                for &(stage, code, meta, input) in &inputs {
+                    let owned = if cached {
+                        graphics_shader(stage, code, meta, input).unwrap()
+                    } else {
+                        let bytes = graphics::container_with_inputs(stage, code, meta, input).unwrap();
+                        let name = if stage == HwStage::Ps { "pixel" } else { "vertex" };
+                        shader(name, &bytes)
+                    };
+                    black_box(owned);
+                }
+            }
+            start.elapsed().as_secs_f64() * 1e6 / (ROUNDS * inputs.len()) as f64
+        };
+        measure(true); // Populate both the inference and shader caches before timing.
+        let mut uncached = [0.0; 5];
+        let mut cached = [0.0; 5];
+        for (uncached, cached) in uncached.iter_mut().zip(&mut cached) {
+            *uncached = measure(false);
+            *cached = measure(true);
+        }
+        uncached.sort_by(f64::total_cmp);
+        cached.sort_by(f64::total_cmp);
+        println!("{} graphics stages, mean µs per stage in median batch: rebuilt {:.2}, cached {:.2}",
+            inputs.len(), uncached[2], cached[2]);
     }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {

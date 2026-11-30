@@ -88,6 +88,11 @@ pub use host::on_failure;
 /// Wakes and drains the GPU's queued work before the process exits (`victory_metal::gfx::stop_gpu`).
 #[cfg(target_os = "macos")]
 pub use victory_metal::gfx::stop_gpu;
+#[cfg(target_os = "macos")]
+pub use victory_metal::gfx::enable_run_guard;
+/// Stops new `libmetalirconverter` calls and waits briefly for any in-flight conversion before exit.
+#[cfg(target_os = "macos")]
+pub use victory_metal::msc::prepare_exit;
 
 /// The window's visibility, for its presents (`victory_metal::present::set_window_hidden`).
 #[cfg(target_os = "macos")]

@@ -64,13 +64,18 @@ pub fn use_native_cache(dir: PathBuf) -> Option<PathBuf> {
             let _ = NATIVE.set(cache);
             let _ = FIRST_BINDS.set(parent.join(FIRST_BINDS_FILE));
             let _ = std::fs::write(dir.join(LAST_USED), b"");
+            #[cfg(target_os = "macos")]
+            {
+                let archive_dir = parent.join("pipelines");
+                victory_metal::disk::use_shared_dir(parent.join("metallibs"), old_library_dirs(&parent));
+                seed_archives(&parent, &archive_dir);
+                victory_metal::disk::use_archive_dir(archive_dir);
+            }
             // Deleting a build's ~20,000 entries takes a while: not on the start-up path.
             let (keep, current) = (parent.clone(), dir.clone());
             let _ = std::thread::Builder::new()
                 .name("shader-cache-prune".into())
                 .spawn(move || prune(&keep, &current, KEEP_BUILDS));
-            #[cfg(target_os = "macos")]
-            victory_metal::disk::use_dir(dir.join("metal"));
             Some(dir)
         }
         Err(e) => {
@@ -100,6 +105,65 @@ const KEEP_BUILDS: usize = 3;
 /// shares the cache folder) may still be using it.
 const IN_USE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
+fn is_build_dir(path: &std::path::Path) -> bool {
+    path.is_dir() && path.file_name().and_then(|n| n.to_str())
+        .is_some_and(|n| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+#[cfg(target_os = "macos")]
+fn old_library_dirs(parent: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(parent) else { return Vec::new() };
+    let mut builds: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| is_build_dir(p)).collect();
+    builds.sort_by_cached_key(|p| std::cmp::Reverse(std::fs::metadata(p.join(LAST_USED)).and_then(|m| m.modified()).ok()));
+    builds.into_iter().map(|p| p.join("metal")).filter(|p| p.is_dir()).collect()
+}
+
+/// Copies the newest `pipelines-*.metalarchive` from an older 16-hex build directory into the
+/// shared `archive_dir` once if no archive file of that name exists there yet.
+#[cfg(target_os = "macos")]
+fn seed_archives(parent: &std::path::Path, archive_dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else { return };
+    if std::fs::create_dir_all(archive_dir).is_err() {
+        return;
+    }
+    let mut best: std::collections::HashMap<std::ffi::OsString, (std::time::SystemTime, PathBuf)> =
+        std::collections::HashMap::new();
+    for build in entries.flatten().map(|e| e.path()) {
+        if !is_build_dir(&build) {
+            continue;
+        }
+        let Ok(metal_entries) = std::fs::read_dir(build.join("metal")) else { continue };
+        for file in metal_entries.flatten().map(|e| e.path()) {
+            let Some(name) = file.file_name().map(std::ffi::OsStr::to_os_string) else { continue };
+            let is_archive = name
+                .to_str()
+                .is_some_and(|s| s.starts_with("pipelines-") && s.ends_with(".metalarchive"));
+            if !is_archive || archive_dir.join(&name).exists() {
+                continue;
+            }
+            let modified = file
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            match best.get(&name) {
+                Some((t, _)) if *t >= modified => {}
+                _ => {
+                    best.insert(name, (modified, file));
+                }
+            }
+        }
+    }
+    for (name, (_, src)) in best {
+        let dst = archive_dir.join(&name);
+        let tmp = dst.with_extension(format!("{}.tmp", std::process::id()));
+        if std::fs::copy(&src, &tmp).and_then(|_| std::fs::rename(&tmp, &dst)).is_ok() {
+            tracing::info!(src = %src.display(), dst = %dst.display(), "seeded shared Metal pipeline archive");
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
 /// Deletes the build folders of `parent` (named by 16 hex digits) but the `keep` used last,
 /// `current` always among them, and any stamped within [`IN_USE`]. A folder never stamped counts
 /// by its own time.
@@ -112,10 +176,7 @@ fn prune_at(parent: &std::path::Path, current: &std::path::Path, keep: usize, no
     let mut builds: Vec<(std::time::SystemTime, PathBuf)> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| {
-            p.is_dir()
-                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()))
-        })
+        .filter(|p| is_build_dir(p))
         .map(|p| {
             let used = std::fs::metadata(p.join(LAST_USED)).or_else(|_| std::fs::metadata(&p)).and_then(|m| m.modified());
             (used.unwrap_or(std::time::UNIX_EPOCH), p)
@@ -838,5 +899,29 @@ mod tests {
         let refusal = Err("GFX10 code at 0x10: x is not supported".to_owned());
         assert_eq!(decode(&encode(&refusal)), Some(refusal));
         assert_eq!(decode(&[b"VSHE".as_slice(), &[0xff]].concat()), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn shared_pipeline_archive_survives_prune_and_seeds_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = |s: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000 + s);
+        let old = dir.path().join("0000000000000001");
+        let newer = dir.path().join("0000000000000002");
+        for (b, payload, stamp) in [(&old, b"older", 10), (&newer, b"newer", 20)] {
+            std::fs::create_dir_all(b.join("metal")).unwrap();
+            let arch = b.join("metal").join("pipelines-12345678.metalarchive");
+            std::fs::write(&arch, payload).unwrap();
+            std::fs::File::open(&arch).unwrap().set_modified(t(stamp)).unwrap();
+        }
+        let shared = dir.path().join("pipelines");
+        seed_archives(dir.path(), &shared);
+        assert_eq!(
+            std::fs::read(shared.join("pipelines-12345678.metalarchive")).unwrap(),
+            b"newer"
+        );
+        // Pruning build dirs never removes `pipelines`.
+        prune_at(dir.path(), &newer, 1, t(4 + 2 * 3600));
+        assert!(shared.join("pipelines-12345678.metalarchive").exists());
     }
 }

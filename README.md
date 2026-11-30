@@ -108,6 +108,8 @@ Click the window and the keyboard drives the game's gamepad. The run script also
 
 Add `--headless` to run without a window, `--seconds 240` to stop after a fixed duration, or `--low-memory` (which caps sampled textures at `3072 MiB` up to 24 GB Macs and defers texture uploads until needed). Both use the selected console profile (`--console series-s` is default up to 24 GB). `tools/macos/tester-report.sh` scrubs user/home paths from the newest log so you can share reports safely.
 
+On macOS, the run stops at the first Metal command-buffer error, after four seconds of unreported GPU work, or when an allocation reaches 75% of Metal's recommended working set. The run log reports these stops as `GPU guard`. The memory limit can end a run while the world is loading.
+
 </details>
 
 Then [tell us how it went](https://github.com/starsix55/rustory-vi/issues/new?template=tester-report.yml). A tester report from your Mac, whatever chip and RAM it has, helps more than you'd think.

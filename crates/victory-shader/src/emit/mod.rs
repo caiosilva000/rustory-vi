@@ -606,7 +606,13 @@ fn emit_fast(
         }
     }
     if !pixel && (options.extra_params != 0 || options.extra_halves != 0) {
-        ensure_extra_outputs(&mut outputs, &native.io, options.extra_params, options.extra_halves);
+        ensure_extra_outputs(
+            &mut outputs,
+            &native.io,
+            options.extra_params,
+            options.extra_halves,
+            options.copy_params,
+        );
     }
     // Interpolation as DXC declares it by default; pixel inputs that are
     // read get the mode their barycentrics say.
@@ -740,8 +746,16 @@ fn ensure_extra_outputs(
     io: &crate::native::StageIo,
     extra_params: u32,
     extra_halves: u64,
+    copy_params: [u8; 32],
 ) {
     let max = graphics::max_output_rows(io);
+    let is_mesh = matches!(io, crate::native::StageIo::Ms(_));
+    let mut keep_params = extra_params;
+    for &from in &copy_params {
+        if let Some(src) = from.checked_sub(1).filter(|&i| i < 32) {
+            keep_params |= 1 << src;
+        }
+    }
     let mut next_row = outputs
         .iter()
         .filter_map(|e| e.row)
@@ -755,16 +769,26 @@ fn ensure_extra_outputs(
         {
             return;
         }
-        if outputs.len() >= max
-            && extra_halves != 0
-            && let Some(victim) = outputs.iter_mut().rev().find(|e| {
+        if outputs.len() >= max {
+            if let Some(victim) = outputs.iter_mut().rev().find(|e| {
                 e.name == graphics::HALF
                     && (e.index >= 64 || (extra_halves >> e.index) & 1 == 0)
-            })
-        {
-            victim.index = index;
-            victim.name = name.into();
-            return;
+            }) {
+                victim.index = index;
+                victim.name = name.into();
+                return;
+            }
+            if is_mesh
+                && let Some(victim) = outputs.iter_mut().rev().find(|e| {
+                    e.kind == 0
+                        && e.name == "TEXCOORD"
+                        && (e.index >= 32 || (keep_params >> e.index) & 1 == 0)
+                })
+            {
+                victim.index = index;
+                victim.name = name.into();
+                return;
+            }
         }
         outputs.push(container::SigElement {
             name: name.into(),
@@ -1941,28 +1965,36 @@ mod tests {
     /// half translates, a read of the whole dword does not.
     #[test]
     fn a_half_over_a_first_interpolation_half_reads_as_a_half() {
-        let program = |read: u32| {
-            let words = [
+        let program = |read: &[u32]| {
+            let mut words = vec![
                 0xD742_0002u32,
                 0x0002_0000, // v_interp_p1ll_f16 v2, v0, attr0.x
                 0xD75A_0003,
                 0x040A_0200, // v_interp_p2_f16 v3, v1, attr0.x, v2
                 0xCC21_0002,
                 0x0A01_E503, // v_fma_mixlo_f16 v2, sel_lo(v3), 1.0, 0
-                read,        // v4 from v2
+            ];
+            words.extend_from_slice(read); // v4 from v2
+            words.extend([
                 0xF800_180F,
                 0x0404_0404, // exp mrt0, v4, v4, v4, v4 done vm
                 0xBF81_0000,
-            ];
+            ]);
             let isg1 = rows(&[("TEXCOORD", 0, true)], true);
             let osg1 = rows(&[("SV_Target", 16, false)], false);
             emit_pixel(&words, vec![texcoord(true)], 1 << 1, &isg1, &osg1)
         };
-        program(0x7E08_1702).unwrap(); // v_cvt_f32_f16 v4, v2
-        program(0x3408_0490).unwrap(); // v_lshlrev_b32 v4, 16, v2
-        let whole = program(0x7E08_0302).unwrap_err(); // v_mov_b32 v4, v2
+        program(&[0x7E08_1702]).unwrap(); // v_cvt_f32_f16 v4, v2
+        program(&[0x3408_0490]).unwrap(); // v_lshlrev_b32 v4, 16, v2
+        program(&[0x3608_04FF, 0x0000_FFFF]).unwrap(); // v_and_b32 v4, 0xffff, v2
+        program(&[0xD548_0004, (140 << 18) | (132 << 9) | 258]).unwrap(); // v_bfe_u32 v4, v2, 4, 12
+        let extract = program(&[0xD549_0004, (141 << 18) | (132 << 9) | 258]).unwrap_err();
+        assert!(extract.to_string().contains("first half"), "{extract}");
+        let mask = program(&[0x3608_04FF, 0x0001_FFFF]).unwrap_err();
+        assert!(mask.to_string().contains("first half"), "{mask}");
+        let whole = program(&[0x7E08_0302]).unwrap_err(); // v_mov_b32 v4, v2
         assert!(whole.to_string().contains("first half"), "{whole}");
-        let part = program(0x3408_0488).unwrap_err(); // v_lshlrev_b32 v4, 8, v2
+        let part = program(&[0x3408_0488]).unwrap_err(); // v_lshlrev_b32 v4, 8, v2
         assert!(part.to_string().contains("first half"), "{part}");
     }
 
@@ -2266,5 +2298,87 @@ mod tests {
         let io = crate::io::raise(&p, &native).unwrap();
         // Translated or refused with a reason; it must not panic.
         let _ = super::emit(&c, &native, &p, &st, &io, &res);
+    }
+
+    #[test]
+    fn ensure_extra_outputs_respects_mesh_size_budget_when_adding_texcoords() {
+        let io = crate::native::StageIo::Ms(crate::native::MeshIo {
+            outputs: vec![],
+            clip_cntl: 0,
+            threads: 128,
+            max_vertices: 128,
+            max_primitives: 128,
+            topology: 2,
+            lds_bytes: 0,
+        });
+        assert_eq!(graphics::max_output_rows(&io), 16);
+        let mut outputs = vec![SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        }];
+        for k in 0..15u32 {
+            outputs.push(SigElement {
+                name: graphics::HALF.into(),
+                index: k,
+                kind: 0,
+                comp: 9,
+                interp: 0,
+                row: Some(k + 1),
+                col: 0,
+                cols: 4,
+                usage: 0,
+                half: false,
+            });
+        }
+        assert_eq!(outputs.len(), 16);
+        // Adding missing TEXCOORDs (`extra_halves == 0`) must replace speculative `HALF`s in place
+        // instead of exceeding the 16-row (32 KiB) mesh limit.
+        ensure_extra_outputs(&mut outputs, &io, 0b11, 0, [0; 32]);
+        assert_eq!(outputs.len(), 16);
+        assert!(outputs.iter().any(|e| e.name == "TEXCOORD" && e.index == 0));
+        assert!(outputs.iter().any(|e| e.name == "TEXCOORD" && e.index == 1));
+    }
+
+    #[test]
+    fn ensure_extra_outputs_preserves_copy_params_sources_under_mesh_cap() {
+        let io = crate::native::StageIo::Ms(crate::native::MeshIo {
+            outputs: vec![],
+            clip_cntl: 0,
+            threads: 128,
+            max_vertices: 128,
+            max_primitives: 128,
+            topology: 2,
+            lds_bytes: 0,
+        });
+        let el = |name: &str, index: u32, kind: u8, row: u32| SigElement {
+            name: name.into(),
+            index,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(row),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        let mut outputs: Vec<SigElement> = (0..15).map(|i| el("TEXCOORD", i, 0, i)).collect();
+        outputs.push(el("SV_Position", 0, 3, 15));
+        let mut copy = [0u8; 32];
+        // Split input copies TEXCOORD14 into TEXCOORD15 (`14 + 1` in slot 15).
+        copy[15] = 15;
+        ensure_extra_outputs(&mut outputs, &io, 1 << 15, 1 << 0, copy);
+        assert_eq!(outputs.len(), 16);
+        assert!(outputs.iter().any(|e| e.name == "TEXCOORD" && e.index == 14), "must keep copy source");
+        assert!(outputs.iter().any(|e| e.name == "TEXCOORD" && e.index == 15), "must add split target");
+        assert!(outputs.iter().any(|e| e.name == graphics::HALF && e.index == 0));
     }
 }

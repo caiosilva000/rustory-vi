@@ -475,7 +475,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -507,17 +507,19 @@ pub(crate) enum View {
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    index: std::collections::HashMap<View, u32>,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
-    list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
-    free: Vec::new(),
+static VIEWS: std::sync::LazyLock<std::sync::Mutex<Views>> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(Views {
+        list: Vec::new(),
+        index: std::collections::HashMap::new(),
+        by_resource: std::collections::BTreeMap::new(),
+        free: Vec::new(),
+    })
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -553,18 +555,22 @@ pub(crate) fn record(handle: u64, view: View) {
             for r in view.resources().into_iter().filter(|&r| r != 0) {
                 views.by_resource.entry(r).or_default().push(i);
             }
-            views.index.insert(view, i);
+            views.index.insert(view.clone(), i);
             i
         }
     };
     let generation = views.list[i as usize].1;
+    let words = [VIEW_TAG, i, generation];
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
     drop(views);
     #[cfg(windows)]
-    mirror(handle);
+    {
+        let _ = view;
+        mirror(handle);
+    }
     #[cfg(target_os = "macos")]
-    crate::native::glue::mirror(handle);
+    crate::native::glue::mirror_recorded(handle, words, view);
 }
 
 /// A shader-visible heap's descriptor memory: its start, whether it holds samplers, and its
@@ -623,9 +629,27 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
     let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    if tag != VIEW_TAG {
+        return None;
+    }
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let (view, current) = views.list.get(i as usize)?;
-    (tag == VIEW_TAG && *current == generation).then(|| view.clone())
+    (*current == generation).then(|| view.clone())
+}
+
+/// Visits the current views in a snapshot of descriptor slots under one registry lock.
+pub(crate) fn visit_views(records: &[u8], stride: usize, mut visit: impl FnMut(&View)) {
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    for record in records.chunks_exact(stride) {
+        let (words, _) = record[..12].as_chunks::<4>();
+        let [tag, i, generation] = [words[0], words[1], words[2]].map(u32::from_ne_bytes);
+        if tag == VIEW_TAG
+            && let Some((view, current)) = views.list.get(i as usize)
+            && *current == generation
+        {
+            visit(view);
+        }
+    }
 }
 
 /// A description of `N` words, if the title passes one.

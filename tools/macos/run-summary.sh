@@ -67,7 +67,7 @@ function tomsec(v,   n) {
     refl = curframe
     nref++
   }
-  if (line ~ /command buffer failed/ || line ~ /out of memory/ || line ~ /OutOfMemory/) {
+  if (line !~ /^GPU guard:/ && (line ~ /command buffer failed/ || line ~ /ErrorOutOfMemory/)) {
     kind = "Other"
     if (line ~ /ErrorHang/) kind = "Hang"
     else if (line ~ /ErrorInnocentVictim/) kind = "InnocentVictim"
@@ -106,6 +106,7 @@ function tomsec(v,   n) {
   if (line ~ /^# exit code /) exitcode = $4
   if (line ~ /^# stopped by --seconds/) timedout = 1
   if (line ~ /^swap (growth )?guard:/) swapguard = line
+  if (line ~ /^GPU guard:/) gpuguard = line
   if (line ~ /the world.s first frame/ && world == "" && match(line, /frame=[0-9]+/)) world = substr(line, RSTART + 6, RLENGTH - 6)
   if (line ~ /profile at [0-9.]+s:/) { np = 0; prof = line }
   else if (line ~ /[ ]profile .* calls [0-9]+ total/) { np++; pl[np] = line }
@@ -144,7 +145,8 @@ function metrics(   i, k, w, nw, v, r, u, kd, d, end) { # the --compare rows, on
   emit("gpu", "Timeout", gk["Timeout"] + 0); emit("gpu", "OutOfMemory", gk["OutOfMemory"] + 0)
   for (kd in gk) if (kd != "Timeout" && kd != "OutOfMemory") emit("gpu", kd, gk[kd])
   for (d in drop) emit("drop", d, drop[d])
-  if (exc != "") { end = exc; sub(/.* at /, "", end); sub(/ .*/, "", end); end = "fault at " end }
+  if (gpuguard != "") end = "GPU guard"
+  else if (exc != "") { end = exc; sub(/.* at /, "", end); sub(/ .*/, "", end); end = "fault at " end }
   else if (exitcode == 139) end = "SIGSEGV"
   else if (swapguard != "") end = "swap guard"
   else if (timedout) end = "time limit"
@@ -224,8 +226,9 @@ END {
   print "-- how it ended"
   if (exc != "") printf "  %s\n  (at +%.1fs, frame~%d)\n", substr(exc, 1, 120), exct, excf
   if (swapguard != "") print "  " swapguard
+  if (gpuguard != "") print "  " gpuguard
   for (i = 1; i <= nend && i <= 3; i++) print "  " endl[i]
-  if (exc == "" && !nend && swapguard == "") {
+  if (exc == "" && !nend && swapguard == "" && gpuguard == "") {
     if (timedout) print "  stopped by --seconds"
     else if (exitcode != "") print "  exit code " exitcode
     else print "  no exit line recorded"
@@ -315,6 +318,7 @@ self_test() {
 @ESC@[2m2026-01-01T00:00:03.200000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_gpu::list: indirect execution dropped (first time) stride=12 address=Some("0xdead")
 @ESC@[2m2026-01-01T00:00:03.300000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_gpu::list: indirect execution dropped (first time) stride=16 address=Some("0xbeef")
 metal: command buffer failed: NSError { code: 2, "Caused GPU Hang Error (00000003:kIOGPUCommandBufferCallbackErrorHang)" }
+metal: recovered a command buffer. This is what running out of memory looks like.
 @ESC@[2m2026-01-01T00:00:03.500000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_hle::host_posix::coreaudio: no audio device: sound is mixed and dropped error=AudioQueueStart failed with OSStatus 2003329396
 @ESC@[2m2026-01-01T00:00:04.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_hle::host_posix::wasapi::spatial: WASAPI: spatial audio stream activated static_mask=6
 @ESC@[2m2026-01-01T00:00:04.500000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_hle::host_posix::wasapi: WASAPI: render client released frames in the last second frames=48000
@@ -331,11 +335,18 @@ LOG
   chk 'at frame~128..128 (first t=+3.1s)'
   chk 'output fell back to silence t=+3.5s frame~128 (AudioQueueStart failed with OSStatus N)'
   chk 'mixer seconds: 1, spatial stream activations: 1, DSP connects: 0, DSP streams: 0'
+  out=$(summarise "$f" kv)
+  chk $'gpu\tOutOfMemory\t0'
   printf '%s\n' 'swap growth guard: system swap grew 4346 MiB; stopping the run' '# exit code 143' > "$f"
   out=$(summarise "$f")
   chk 'swap growth guard: system swap grew 4346 MiB; stopping the run'
   out=$(summarise "$f" kv)
   chk $'row\tended\tswap guard'
+  printf '%s\n' 'GPU guard: oldest command buffer still pending after 4.0s' '# stopped by --seconds' '# exit code 3' > "$f"
+  out=$(summarise "$f")
+  chk 'GPU guard: oldest command buffer still pending after 4.0s'
+  out=$(summarise "$f" kv)
+  chk $'row\tended\tGPU guard'
   rm -f "$f"
   [ "$ok" = 1 ] && echo "self-test ok" || { printf '%s\n' "$out"; exit 1; }
 }

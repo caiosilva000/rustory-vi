@@ -11182,8 +11182,19 @@ impl<'a> Lower<'a> {
     }
 
     fn integer(&mut self, inst: &Inst, name: &'static str) -> Result<V, Why> {
+        let Fields::Valu(fields) = &inst.fields else { unreachable!() };
         let c = self.cur;
         let s = |l: &mut Self, k| l.src(inst, k);
+        let imm = |i: usize| fields.src.get(i).copied().and_then(crate::resource::lane_of);
+        let low_or_full = |l: &mut Self, i, only_low| {
+            s(l, i).or_else(|why| {
+                if only_low && fields.sdwa.is_none() && (fields.abs | fields.neg) >> i & 1 == 0 {
+                    l.low16_src(inst, i).ok_or(why)
+                } else {
+                    Err(why)
+                }
+            })
+        };
         let k = |l: &mut Self, x: u32| l.s.m.i32(x);
         let m31 = |l: &mut Self, x: V| {
             let k31 = l.s.m.i32(31);
@@ -11192,7 +11203,8 @@ impl<'a> Lower<'a> {
         Ok(match name {
             "v_and_b32" | "v_or_b32" | "v_xor_b32" | "v_add_nc_u32" | "v_sub_nc_u32"
             | "v_subrev_nc_u32" | "v_mul_lo_u32" => {
-                let (a, b) = (s(self, 0)?, s(self, 1)?);
+                let low = |other| name == "v_and_b32" && imm(other).is_some_and(|mask| mask <= 0xFFFF);
+                let (a, b) = (low_or_full(self, 0, low(1))?, low_or_full(self, 1, low(0))?);
                 let (op, a, b) = match name {
                     "v_and_b32" => (Bin::And, a, b),
                     "v_or_b32" => (Bin::Or, a, b),
@@ -11312,7 +11324,9 @@ impl<'a> Lower<'a> {
                 self.mul_hi(a, b, signed)
             }
             "v_bfe_u32" | "v_bfe_i32" => {
-                let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
+                // A constant bit field inside the known low half never reads the high half.
+                let only_low = imm(1).zip(imm(2)).is_some_and(|(off, width)| (off & 31) + (width & 31) <= 16);
+                let (a, off, w) = (low_or_full(self, 0, only_low)?, s(self, 1)?, s(self, 2)?);
                 let w = m31(self, w);
                 self.bfe(a, off, w, name == "v_bfe_i32")
             }
@@ -14799,9 +14813,12 @@ impl<'a> Lower<'a> {
                     outputs
                         .iter()
                         .position(|o| {
-                            row.is_some_and(|r| o.row == Some(u32::from(r)))
-                                && ch >= o.col
-                                && ch < o.col + o.cols
+                            let same = if self.guessed && !primitive {
+                                o.kind == 0 && row.is_some_and(|r| o.name == "TEXCOORD" && o.index == u32::from(r))
+                            } else {
+                                row.is_some_and(|r| o.row == Some(u32::from(r)))
+                            };
+                            same && ch >= o.col && ch < o.col + o.cols
                         })
                         .map(|id| (id, ch - outputs[id].col))
                 }
@@ -14863,7 +14880,7 @@ impl<'a> Lower<'a> {
         {
             let r = u32::from(r);
             for (id, o) in outputs.iter().enumerate() {
-                let ours = (o.name == "TEXCOORD" && o.kind == 0 && o.row == Some(r) && o.index == r)
+                let ours = (o.name == "TEXCOORD" && o.kind == 0 && o.index == r)
                     || (o.name == super::graphics::HALF && o.index / 2 == r);
                 let half = (o.name == super::graphics::HALF).then_some(o.index % 2 == 1);
                 for col in (0..o.cols).filter(|_| ours) {
