@@ -120,7 +120,43 @@ impl TitleLockCall {
         let op = match self { Self::Submit => "execute_x", Self::PlacedSrv => "create_placed_srv" };
         tracing::info!(op, acquires = s.acquires, wait_us = s.wait, hold_us = s.hold,
             max_wait_us = s.max_wait, max_hold_us = s.max_hold, "native title lock");
+        if matches!(self, Self::Submit) {
+            let (seg_us, named_us, collect_us, apply_us, finish_us) = take_submit_phases();
+            let (follow_us, remirror_us, prep_us, resident_us, backend_us, exec_calls, passes) =
+                super::host::take_execute_phases();
+            tracing::info!(
+                seg_us,
+                named_us,
+                collect_us,
+                apply_us,
+                finish_us,
+                follow_us,
+                remirror_us,
+                prep_us,
+                resident_us,
+                backend_us,
+                exec_calls,
+                passes,
+                "native execute_x phases"
+            );
+        }
     }
+}
+
+static GLUE_PHASE_SEG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GLUE_PHASE_NAMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GLUE_PHASE_COLLECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GLUE_PHASE_APPLY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GLUE_PHASE_FINISH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn take_submit_phases() -> (u64, u64, u64, u64, u64) {
+    (
+        GLUE_PHASE_SEG.swap(0, Ordering::Relaxed),
+        GLUE_PHASE_NAMED.swap(0, Ordering::Relaxed),
+        GLUE_PHASE_COLLECT.swap(0, Ordering::Relaxed),
+        GLUE_PHASE_APPLY.swap(0, Ordering::Relaxed),
+        GLUE_PHASE_FINISH.swap(0, Ordering::Relaxed),
+    )
 }
 
 fn with_timed_title<R>(call: Option<TitleLockCall>, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
@@ -377,10 +413,20 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         }
     };
     if unlocked {
+        let trace_locks = env_set!("VICTORY_TRACE_TITLE_LOCKS");
         let collected = with_timed_title(call, |t| {
+            let t0 = trace_locks.then(std::time::Instant::now);
             let segments = segments(t);
+            let t1 = trace_locks.then(std::time::Instant::now);
             let named = t.keep_named(segments.iter().map(|(l, _)| l));
+            let t2 = trace_locks.then(std::time::Instant::now);
             let collected = t.sync_collect(Some(super::textures::PROBE_BUDGET));
+            let t3 = trace_locks.then(std::time::Instant::now);
+            if let (Some(a), Some(b), Some(c), Some(d)) = (t0, t1, t2, t3) {
+                GLUE_PHASE_SEG.fetch_add(b.duration_since(a).as_micros() as u64, Ordering::Relaxed);
+                GLUE_PHASE_NAMED.fetch_add(c.duration_since(b).as_micros() as u64, Ordering::Relaxed);
+                GLUE_PHASE_COLLECT.fetch_add(d.duration_since(c).as_micros() as u64, Ordering::Relaxed);
+            }
             (collected, SubmissionSnapshot(Some(segments)), named)
         });
         if let Some((collected, mut snapshot, named)) = collected {
@@ -388,8 +434,15 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             let batches = super::textures::batches(jobs);
             if batches.is_empty() {
                 with_timed_title(call, |t| {
+                    let t0 = trace_locks.then(std::time::Instant::now);
                     t.apply_probes(probe_done);
+                    let t1 = trace_locks.then(std::time::Instant::now);
                     finish_submit(t, snapshot.0.take().expect("one submission"), named);
+                    let t2 = trace_locks.then(std::time::Instant::now);
+                    if let (Some(a), Some(b), Some(c)) = (t0, t1, t2) {
+                        GLUE_PHASE_APPLY.fetch_add(b.duration_since(a).as_micros() as u64, Ordering::Relaxed);
+                        GLUE_PHASE_FINISH.fetch_add(c.duration_since(b).as_micros() as u64, Ordering::Relaxed);
+                    }
                 });
             } else {
                 let last_idx = batches.len() - 1;
@@ -400,19 +453,30 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                     let prepared = super::textures::prepare(batch);
                     if i < last_idx {
                         with_timed_title(call, |t| {
+                            let t0 = trace_locks.then(std::time::Instant::now);
                             if let Some(done) = probe_done.take() {
                                 t.apply_probes(done);
                             }
                             t.sync_apply(prepared);
+                            if let Some(a) = t0 {
+                                GLUE_PHASE_APPLY.fetch_add(a.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            }
                         });
                     } else {
                         with_timed_title(call, |t| {
+                            let t0 = trace_locks.then(std::time::Instant::now);
                             if let Some(done) = probe_done.take() {
                                 t.apply_probes(done);
                             }
                             t.sync_apply(prepared);
+                            let t1 = trace_locks.then(std::time::Instant::now);
                             finish_submit(t, snapshot.0.take().expect("one submission"),
                                 pending_named.take().expect("one submission"));
+                            let t2 = trace_locks.then(std::time::Instant::now);
+                            if let (Some(a), Some(b), Some(c)) = (t0, t1, t2) {
+                                GLUE_PHASE_APPLY.fetch_add(b.duration_since(a).as_micros() as u64, Ordering::Relaxed);
+                                GLUE_PHASE_FINISH.fetch_add(c.duration_since(b).as_micros() as u64, Ordering::Relaxed);
+                            }
                         });
                     }
                 }

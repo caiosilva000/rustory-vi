@@ -135,7 +135,7 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// current by every mirrored write after that.
     pub addresses: std::cell::RefCell<Option<Rc<super::addr::Pages<B>>>>,
     /// The title record (tag, view index, generation) each entry was last mirrored from.
-    pub mirrored: std::cell::RefCell<std::collections::HashMap<usize, [u8; 12]>>,
+    pub mirrored: std::cell::RefCell<MirroredSlots>,
     /// Entries whose last mirror attempt could not complete yet, keyed by `(record, pool_gen, res_gen)`
     /// so unchanged entries are retried only once the pool table or registered resources change.
     pub pending_mirror: std::cell::RefCell<std::collections::HashMap<usize, PendingMirror>>,
@@ -149,9 +149,92 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// null view a gap left. The host mirrors such an entry again when that changes
     /// (`NativeHost::follow_title_pages`).
     pub title_views: std::cell::RefCell<std::collections::HashMap<usize, TitleView>>,
+    /// Heap entries whose active buffer wraps a subrange of a title pool (`pool_ranges`), tracked
+    /// so coalescing or whole-pool wrapping can migrate them and release old allocations right away.
+    pub pool_slots: std::cell::RefCell<std::collections::HashMap<usize, PoolSlot>>,
+    /// Per-pool list of heap indices currently present in `pool_slots` (stale entries checked against
+    /// `pool_slots` when draining).
+    pub pool_slot_indices: std::cell::RefCell<std::collections::HashMap<usize, Vec<usize>>>,
     /// Unmaterialized `texture_buffer` entry bits set by `NativeHost::mirror` and promoted lazily
     /// at draw or dispatch when a bound shader uses DXIL `TypedBuffer` operations.
     pub typed_pending: std::cell::RefCell<PendingTyped>,
+}
+
+/// Dense record table for `0..DENSE_LIMIT` heap slots with sparse `HashMap` fallback above it,
+/// keeping `NativeHost::remirror_tables` inner loops free of per-slot `HashMap` lookups.
+#[derive(Default)]
+pub struct MirroredSlots {
+    dense: Vec<[u8; 12]>,
+    present: Vec<u64>,
+    overflow: std::collections::HashMap<usize, [u8; 12]>,
+}
+
+impl MirroredSlots {
+    const DENSE_LIMIT: usize = 262_144;
+
+    #[inline]
+    pub fn contains_key(&self, index: &usize) -> bool {
+        let idx = *index;
+        if idx < Self::DENSE_LIMIT {
+            self.present
+                .get(idx >> 6)
+                .is_some_and(|w| (w >> (idx & 63)) & 1 != 0)
+        } else {
+            self.overflow.contains_key(index)
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, index: &usize) -> Option<&[u8; 12]> {
+        let idx = *index;
+        if idx < Self::DENSE_LIMIT {
+            self.contains_key(index).then(|| &self.dense[idx])
+        } else {
+            self.overflow.get(index)
+        }
+    }
+
+    pub fn insert(&mut self, index: usize, record: [u8; 12]) {
+        if index < Self::DENSE_LIMIT {
+            if index >= self.dense.len() {
+                let want = (index + 1).next_power_of_two().min(Self::DENSE_LIMIT);
+                self.dense.resize(want, [0; 12]);
+                self.present.resize(want.div_ceil(64), 0);
+            }
+            self.dense[index] = record;
+            self.present[index >> 6] |= 1u64 << (index & 63);
+        } else {
+            self.overflow.insert(index, record);
+        }
+    }
+
+    pub fn remove(&mut self, index: &usize) {
+        let idx = *index;
+        if idx < Self::DENSE_LIMIT {
+            if let Some(w) = self.present.get_mut(idx >> 6) {
+                *w &= !(1u64 << (idx & 63));
+            }
+        } else {
+            self.overflow.remove(index);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.present.fill(0);
+        self.overflow.clear();
+    }
+}
+
+/// Active descriptor or page-table entry backed by a `pool_ranges` subrange wrap.
+#[derive(Clone, Copy)]
+pub struct PoolSlot {
+    pub pool: usize,
+    pub base: usize,
+    pub range_start: usize,
+    pub range_end: usize,
+    pub ptr: usize,
+    pub size: u32,
+    pub typed: Option<(victory_backend::resources::Format, bool)>,
 }
 
 /// A heap buffer view over title memory that the host follows on remaps.
@@ -174,9 +257,56 @@ pub struct Shown {
     gone: std::collections::HashMap<usize, Vec<usize>>,
     /// Entries cleared while waiting for an evicted or deferred texture (`index -> resource`).
     waiting: std::collections::HashMap<usize, usize>,
+    /// Secondary index (`resource -> [index]`) so `take_awaiting` runs in O(awaiting) instead of
+    /// scanning the whole map on every bulk realization.
+    waiting_entries: std::collections::HashMap<usize, Vec<usize>>,
 }
 
 impl<B: GraphicsBackend> NativeHeap<B> {
+    /// Records that entry `index` references a `pool_ranges` wrap.
+    pub fn set_pool_slot(&self, index: usize, slot: PoolSlot) {
+        let old_pool = self.pool_slots.borrow_mut().insert(index, slot).map(|s| s.pool);
+        if old_pool != Some(slot.pool) {
+            self.pool_slot_indices.borrow_mut().entry(slot.pool).or_default().push(index);
+        }
+    }
+
+    /// Clears pool-range tracking for entry `index`.
+    pub fn clear_pool_slot(&self, index: usize) {
+        if self.pool_slots.borrow().contains_key(&index) {
+            self.pool_slots.borrow_mut().remove(&index);
+        }
+    }
+
+    /// Total bytes of distinct `pool_ranges` subrange wraps currently referenced by this heap for `pool`.
+    pub fn take_pool_slots_in(&self, pool: usize, from: usize, end: usize) -> Vec<(usize, PoolSlot)> {
+        let Some(indices) = self.pool_slot_indices.borrow_mut().remove(&pool) else {
+            return Vec::new();
+        };
+        let mut slots = self.pool_slots.borrow_mut();
+        let mut taken = Vec::new();
+        let mut kept = Vec::new();
+        for index in indices {
+            let Some(&slot) = slots.get(&index) else { continue };
+            if slot.pool != pool {
+                continue;
+            }
+            if slot.range_start >= from && slot.range_end <= end {
+                slots.remove(&index);
+                taken.push((index, slot));
+            } else {
+                kept.push(index);
+            }
+        }
+        drop(slots);
+        if !kept.is_empty() {
+            kept.sort_unstable();
+            kept.dedup();
+            self.pool_slot_indices.borrow_mut().insert(pool, kept);
+        }
+        taken
+    }
+
     /// Entry `index` now shows title texture `resource` (`None`: a buffer or a sampler).
     pub fn shows(&self, index: usize, resource: Option<usize>) {
         let Shown { of, entries, waiting, .. } = &mut *self.images.borrow_mut();
@@ -195,9 +325,11 @@ impl<B: GraphicsBackend> NativeHeap<B> {
 
     /// Entry `index` was cleared while waiting for unrealized (evicted or deferred) texture `resource`.
     pub fn awaits(&self, index: usize, resource: usize) {
-        let Shown { of, waiting, .. } = &mut *self.images.borrow_mut();
+        let Shown { of, waiting, waiting_entries, .. } = &mut *self.images.borrow_mut();
         of.remove(&index);
-        waiting.insert(index, resource);
+        if waiting.insert(index, resource) != Some(resource) {
+            waiting_entries.entry(resource).or_default().push(index);
+        }
     }
 
     /// Whether an entry shows title texture `resource`.
@@ -214,6 +346,12 @@ impl<B: GraphicsBackend> NativeHeap<B> {
     /// Whether `index` is already cleared and awaiting unrealized texture `resource`.
     pub fn is_awaiting(&self, index: usize, resource: usize) -> bool {
         self.images.borrow().waiting.get(&index) == Some(&resource)
+    }
+
+    /// Whether any entry in this heap was cleared for or is awaiting `resource`.
+    pub fn has_gone_or_awaiting(&self, resource: usize) -> bool {
+        let s = self.images.borrow();
+        s.gone.contains_key(&resource) || s.waiting_entries.contains_key(&resource)
     }
 
     /// The entries that show title texture `resource`, which they stop showing.
@@ -234,15 +372,14 @@ impl<B: GraphicsBackend> NativeHeap<B> {
 
     /// The entries [`Self::awaits`] cleared while waiting for texture `resource`.
     pub fn take_awaiting(&self, resource: usize) -> Vec<usize> {
-        let waiting = &mut self.images.borrow_mut().waiting;
-        let mut listed: Vec<usize> = waiting
-            .iter()
-            .filter_map(|(&index, &r)| (r == resource).then_some(index))
-            .collect();
-        for &index in &listed {
-            waiting.remove(&index);
-        }
+        let Shown { waiting, waiting_entries, .. } = &mut *self.images.borrow_mut();
+        let mut listed = waiting_entries.remove(&resource).unwrap_or_default();
+        listed.retain(|i| waiting.get(i) == Some(&resource));
         listed.sort_unstable();
+        listed.dedup();
+        for i in &listed {
+            waiting.remove(i);
+        }
         listed
     }
 
@@ -1685,5 +1822,26 @@ mod limit_tests {
         list.set_compute_root_table(0, &heap, 1);
         assert!(list.root_slot_is_table(true, 0));
         assert!(!list.root_slot_is_table(false, 0));
+    }
+
+    #[test]
+    fn mirrored_slots_cover_dense_and_sparse_overflow_indices() {
+        let mut slots = MirroredSlots::default();
+        let rec_a = [1u8; 12];
+        let rec_b = [2u8; 12];
+        let far = MirroredSlots::DENSE_LIMIT + 7;
+
+        assert!(!slots.contains_key(&3));
+        slots.insert(3, rec_a);
+        slots.insert(far, rec_b);
+        assert_eq!(slots.get(&3), Some(&rec_a));
+        assert_eq!(slots.get(&far), Some(&rec_b));
+
+        slots.remove(&3);
+        assert!(!slots.contains_key(&3));
+        assert_eq!(slots.get(&far), Some(&rec_b));
+
+        slots.clear();
+        assert!(!slots.contains_key(&far));
     }
 }

@@ -9,7 +9,7 @@
 //! observer's shape, so the host implements `PoolObserver` for [`PoolTable`] with a one-line
 //! forward per method; this crate does not depend on `victory-hle`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 
 /// `xmem_physical::PoolInfo`.
@@ -37,6 +37,9 @@ struct Map {
     offset: usize,
 }
 
+/// Maximum dirty VA intervals kept in `Inner::dirty` before falling back to a full scan.
+const MAX_DIRTY_SPANS: usize = 4096;
+
 #[derive(Default)]
 struct Inner {
     pools: BTreeMap<usize, PoolInfo>,
@@ -46,13 +49,42 @@ struct Inner {
     released: Vec<usize>,
     /// Counts every change to pools and mappings ([`PoolTable::generation`]).
     generation: u64,
+    /// `(generation, start, end)` VA spans whose mappings were added, removed, or cut.
+    dirty: VecDeque<(u64, u64, u64)>,
+    /// Highest generation evicted from the front of `dirty`.
+    dirty_overflow_gen: u64,
 }
 
 impl Inner {
+    fn record_dirty(&mut self, start: usize, end: usize) {
+        let s = start as u64;
+        let e = end.max(start.saturating_add(1)) as u64;
+        let gen_now = self.generation;
+        if let Some((lg, ls, le)) = self.dirty.back_mut()
+            && *lg == gen_now
+            && *ls <= e
+            && s <= *le
+        {
+            *ls = (*ls).min(s);
+            *le = (*le).max(e);
+            return;
+        }
+        self.dirty.push_back((gen_now, s, e));
+        while self.dirty.len() > MAX_DIRTY_SPANS {
+            if let Some((old_gen, _, _)) = self.dirty.pop_front() {
+                self.dirty_overflow_gen = self.dirty_overflow_gen.max(old_gen);
+            }
+        }
+    }
+
     /// Removes `[at, at + len)` from the mappings, keeping what is left of any it cuts.
     fn cut(&mut self, at: usize, len: usize) {
         self.generation += 1;
-        let end = at + len;
+        if len == 0 {
+            return;
+        }
+        let end = at.saturating_add(len);
+        let (mut lo, mut hi) = (at, end);
         // Only the immediate predecessor can overlap the start of the cut.
         let mut preceding = self
             .maps
@@ -65,6 +97,9 @@ impl Inner {
             .or_else(|| self.maps.range(at..end).next().map(|(&a, _)| a))
         {
             let m = self.maps.remove(&a).expect("overlapping mapping");
+            // Cover any clipped left/right pieces too because `signature_in` hashes `(at, m.len, m.offset)`.
+            lo = lo.min(a);
+            hi = hi.max(a + m.len);
             if a < at {
                 self.maps.insert(a, Map { len: at - a, ..m });
             }
@@ -81,6 +116,7 @@ impl Inner {
                 break;
             }
         }
+        self.record_dirty(lo, hi);
     }
 }
 
@@ -173,18 +209,66 @@ impl PoolTable {
     /// have unmapped holes as long as every overlapping mapped pool exposes a `memory_entry`.
     pub(super) fn view_signature(&self, addr: u64, len: u64) -> Option<u64> {
         let g = self.lock();
-        if let Some(sig) = Self::signature_in(&g, addr, len) {
+        Self::view_signature_in(&g, addr, len)
+    }
+
+    fn view_signature_in(g: &Inner, addr: u64, len: u64) -> Option<u64> {
+        if let Some(sig) = Self::signature_in(g, addr, len) {
             return Some(sig);
         }
         #[cfg(target_os = "macos")]
         {
-            Self::sparse_in(&g, addr, len, None)
+            Self::sparse_in(g, addr, len, None)
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = &g;
             None
         }
+    }
+
+    /// Evaluates [`Self::view_signature`] across all `ranges` under a single table lock.
+    pub(super) fn view_signatures(&self, ranges: &[(u64, u64)]) -> Vec<Option<u64>> {
+        if ranges.is_empty() {
+            return Vec::new();
+        }
+        let g = self.lock();
+        ranges
+            .iter()
+            .map(|&(addr, len)| Self::view_signature_in(&g, addr, len))
+            .collect()
+    }
+
+    /// Returns `(current_generation, dirty_spans)` since `since_gen`. `dirty_spans` is `None` when
+    /// the ring buffer overflowed since `since_gen` and callers should re-check all tracked views;
+    /// otherwise it returns sorted, disjoint `[start, end)` intervals whose mappings changed.
+    pub(super) fn dirty_ranges_since(&self, since_gen: u64) -> (u64, Option<Vec<(u64, u64)>>) {
+        let g = self.lock();
+        if g.generation == since_gen {
+            return (since_gen, Some(Vec::new()));
+        }
+        if since_gen < g.dirty_overflow_gen {
+            return (g.generation, None);
+        }
+        let mut raw: Vec<(u64, u64)> = g
+            .dirty
+            .iter()
+            .filter_map(|&(ev_gen, s, e)| (ev_gen > since_gen).then_some((s, e)))
+            .collect();
+        if raw.is_empty() {
+            return (g.generation, Some(Vec::new()));
+        }
+        raw.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(raw.len());
+        for (s, e) in raw {
+            if let Some(last) = merged.last_mut()
+                && s <= last.1
+            {
+                last.1 = last.1.max(e);
+            } else {
+                merged.push((s, e));
+            }
+        }
+        (g.generation, Some(merged))
     }
 
     /// Resolves how a `16 KiB`-aligned title alias range `[base, base + len)` can be backed on the
@@ -528,7 +612,18 @@ impl PoolObserver for PoolTable {
         let mut g = self.lock();
         g.generation += 1;
         g.pools.remove(&pool.id);
-        g.maps.retain(|_, m| m.pool != pool.id);
+        let mut released_ranges = Vec::new();
+        g.maps.retain(|&at, m| {
+            if m.pool == pool.id {
+                released_ranges.push((at, at.saturating_add(m.len)));
+                false
+            } else {
+                true
+            }
+        });
+        for (a, b) in released_ranges {
+            g.record_dirty(a, b);
+        }
         g.released.push(pool.id);
     }
 
@@ -820,6 +915,42 @@ mod tests {
         t.mapped(0xC000_8000, 0x4000, &plain_pool, 0);
         assert_eq!(t.view_signature(0xC000_0000, 0xC000), None);
         assert_eq!(t.alias_backing(0xC000_0000, 0xC000), None);
+    }
+
+    #[test]
+    fn dirty_ranges_track_splits_pool_releases_and_ring_overflow() {
+        let t = PoolTable::default();
+        let p = pool(1);
+        t.pool_created(&p);
+        let g0 = t.generation();
+        assert_eq!(t.dirty_ranges_since(g0), (g0, Some(Vec::new())));
+
+        // Pure pool_created bumps generation without changing VA mappings.
+        t.pool_created(&pool(2));
+        let (g1, spans1) = t.dirty_ranges_since(g0);
+        assert_ne!(g1, g0);
+        assert_eq!(spans1, Some(Vec::new()));
+
+        // Mapping `[0x1000..0x5000)` records `[0x1000, 0x5000)`, and unmapping a middle hole
+        // `[0x2000..0x3000)` widens dirty to cover the clipped left/right remainders `[0x1000..0x5000)`.
+        t.mapped(0x1000, 0x4000, &p, 0);
+        let g2 = t.generation();
+        t.unmapped(0x2000, 0x1000);
+        let (g3, spans3) = t.dirty_ranges_since(g2);
+        assert_eq!(spans3, Some(vec![(0x1000, 0x5000)]));
+
+        // pool_released records remaining mapped spans of that pool.
+        t.pool_released(&p);
+        let (g4, spans4) = t.dirty_ranges_since(g3);
+        assert_eq!(spans4, Some(vec![(0x1000, 0x2000), (0x3000, 0x5000)]));
+
+        // Ring overflow past MAX_DIRTY_SPANS triggers `None` fallback for stale `since_gen`.
+        let q = pool(2);
+        for i in 0..=MAX_DIRTY_SPANS {
+            t.mapped(0x1000_0000 + i * 0x2000, 0x1000, &q, 0);
+        }
+        let (_, overflow) = t.dirty_ranges_since(g4);
+        assert_eq!(overflow, None);
     }
 }
 

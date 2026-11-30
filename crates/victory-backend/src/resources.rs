@@ -304,6 +304,9 @@ pub trait ResourceBackend: ComputeBackend {
     /// Entry `index` names nothing any more: it reads as one never written, and what it kept
     /// alive and resident is let go.
     fn clear_entry(&self, heap: &Self::Heap, index: usize);
+    /// Flushes any retired allocations on `heaps` once runnable GPU work finishes, so superseded
+    /// buffer wraps can drop their GPU memory immediately.
+    fn release_retired_heap_allocations(&self, _heaps: &[&Self::Heap]) {}
     /// Entries in `heap` that currently hold a live `texture_buffer` view.
     fn heap_typed_views(&self, _heap: &Self::Heap) -> usize {
         0

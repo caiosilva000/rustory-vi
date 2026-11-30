@@ -450,14 +450,20 @@ fn copies_of_a_wrapped_view_are_followed_with_one_walk() {
     (uav[4], uav[6]) = (64, 0);
     crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &uav, start + 96);
     assert!(h.mirror(start + 96).unwrap());
+    // Sync `followed` past the initial test mappings before testing incremental dirty filtering.
+    run(&h, &[]);
     let walks = || super::host::SIGNATURES.with(|n| n.replace(0));
-    // A pool-table change elsewhere: one walk for the three copies and one for the output's view
-    // (one pool run holds it, and it is followed too), none moved.
+    // A pool-table change elsewhere: zero signature walks across untouched VA ranges.
     h.memory().pool_created(&PoolInfo { id: 2, base: 0x1000, len: 0x1000, memory_entry: None });
     walks();
     run(&h, &[]);
-    assert_eq!(walks(), 2);
-    // Remapped under them: still one walk a range, and the copy the program reads follows.
+    assert_eq!(walks(), 0);
+    // Mapping an unrelated VA range also leaves both views unwalked.
+    h.memory().mapped(0x9000_0000, page, &PoolInfo { id: 2, base: 0x1000, len: 0x1000, memory_entry: None }, 0);
+    walks();
+    run(&h, &[]);
+    assert_eq!(walks(), 0);
+    // Remapped under `src`: only `src`'s unique range overlaps the dirty VA span, and the copies follow.
     let pso = h.compute_pipeline(&fixture("heap_rw"), [64, 1, 1]).unwrap();
     title.remap(&h, &info, &pool, 1, 4 * page, page);
     title.write(dst, &[0xCAFE_CAFEu32; 64]);
@@ -469,7 +475,7 @@ fn copies_of_a_wrapped_view_are_followed_with_one_walk() {
     l.dispatch(1, 1, 1).unwrap();
     walks();
     run(&h, &[&l]);
-    assert_eq!(walks(), 2);
+    assert_eq!(walks(), 1);
     let expect: Vec<u32> = (0..64u32).map(|i| if i < 32 { i * 3 + 1 } else { (i + 68) * 3 + 1 }).collect();
     assert_eq!(title.read::<u32>(dst, 64), expect);
     drop(slots);
@@ -1918,4 +1924,114 @@ fn console_mip_rows_fit_host_format_rows() {
             }
         }
     }
+}
+
+#[test]
+fn overlapping_and_superseded_pool_range_buffers_migrate_heap_descriptors_and_drop() {
+    if host().is_none() {
+        return;
+    }
+    const MIB: usize = 1 << 20;
+    let metal = Metal::new().unwrap().with_heap_sets().with_bounded_title_buffers(true);
+    let h = Host::new(metal);
+    let pool = Pool::new(&h, (96 * MIB) / page_size().max(16384));
+    let mut slots = vec![0u32; 8 * 4];
+    let start = slots.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+    let srv = |at: usize, elems: u32| {
+        let mut d = [0u32; 16];
+        (d[1], d[6], d[8]) = (1, elems, 1);
+        let addr = pool.va(at);
+        (d[10], d[11]) = (addr as u32, (addr >> 32) as u32);
+        d
+    };
+    let mut uav = srv(64 * MIB, 64);
+    (uav[4], uav[6]) = (64, 0);
+
+    // Slot 0 crosses the 16 MiB boundary (`15..17 MiB` -> wraps `[0..32 MiB]`).
+    let a = 15 * MIB;
+    pool.write(a, &(0..64u32).collect::<Vec<_>>());
+    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &resource, &srv(a, 524_288), start);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &uav, start + 32);
+    assert!(h.mirror(start).unwrap() && h.mirror(start + 32).unwrap());
+    // `[0..32 MiB]` + `[64..80 MiB]` = 48 MiB.
+    assert_eq!(h.backend.memory_usage().title_buffers, (48 * MIB) as u64);
+
+    // Dispatch once so `heap`'s residency set has committed the `[0..32 MiB]` buffer on the GPU.
+    let pso = h.compute_pipeline(&fixture("heap_rw"), [64, 1, 1]).unwrap();
+    let mut l = NativeList::default();
+    l.set_heaps(Some(&heap), None);
+    l.set_compute_pipeline(&pso);
+    l.set_compute_root_constants(0, &[2, 3]);
+    l.set_compute_root_table(1, &heap, 0);
+    l.dispatch(1, 1, 1).unwrap();
+    run(&h, &[&l]);
+    assert_eq!(pool.read::<u32>(64 * MIB, 64), (0..64u32).map(|i| i * 2 + 3).collect::<Vec<_>>());
+
+    // Slot 1 crosses `[31..33 MiB]` (`[16..48 MiB]`): overlaps `[0..32 MiB]` by 16 MiB, so it
+    // coalesces to `[0..48 MiB]`, migrates slot 0 onto the coalesced wrap, and drops `[0..32 MiB]`.
+    let b = 31 * MIB;
+    pool.write(b, &(100..164u32).collect::<Vec<_>>());
+    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &resource, &srv(b, 524_288), start + 64);
+    assert!(h.mirror(start + 64).unwrap());
+    // `[0..48 MiB]` + `[64..80 MiB]` = 64 MiB (NOT `32 + 32 + 16 = 80 MiB`!).
+    assert_eq!(h.backend.memory_usage().title_buffers, (64 * MIB) as u64);
+
+    // Both the migrated slot 0 and new slot 1 read live pool bytes cleanly through the coalesced wrap.
+    let mut l2 = NativeList::default();
+    l2.set_heaps(Some(&heap), None);
+    l2.set_compute_pipeline(&pso);
+    l2.set_compute_root_constants(0, &[5, 1]);
+    l2.set_compute_root_table(1, &heap, 0);
+    l2.dispatch(1, 1, 1).unwrap();
+    run(&h, &[&l2]);
+    assert_eq!(pool.read::<u32>(64 * MIB, 64), (0..64u32).map(|i| i * 5 + 1).collect::<Vec<_>>());
+
+    // Read slot 1 via slot 0's record swap (`copy` + mirror) against a fresh output target.
+    slots.copy_within(16..24, 0);
+    let mut l3 = NativeList::default();
+    l3.set_heaps(Some(&heap), None);
+    l3.set_compute_pipeline(&pso);
+    l3.set_compute_root_constants(0, &[1, 7]);
+    l3.set_compute_root_table(1, &heap, 0);
+    l3.dispatch(1, 1, 1).unwrap();
+    run(&h, &[&l3]);
+    assert_eq!(pool.read::<u32>(64 * MIB, 64), (100..164u32).map(|i| i + 7).collect::<Vec<_>>());
+
+    // Wrapping the whole 96 MiB pool migrates every range-backed descriptor and drops all subranges.
+    drop(h.resolve(pool.va(0x1000), 1).unwrap());
+    assert_eq!(h.backend.memory_usage().title_buffers, (96 * MIB) as u64);
+    pool.write(b, &(200..264u32).collect::<Vec<_>>());
+    let mut l4 = NativeList::default();
+    l4.set_heaps(Some(&heap), None);
+    l4.set_compute_pipeline(&pso);
+    l4.set_compute_root_constants(0, &[1, 1]);
+    l4.set_compute_root_table(1, &heap, 0);
+    l4.dispatch(1, 1, 1).unwrap();
+    run(&h, &[&l4]);
+    assert_eq!(pool.read::<u32>(64 * MIB, 64), (200..264u32).map(|i| i + 1).collect::<Vec<_>>());
+}
+
+#[test]
+fn shown_waiting_entries_index_awaiting_textures_and_clear_on_show() {
+    let Some(h) = host() else { return };
+    let heap = h.heap(HeapKind::Resource, 0x1000, 16).unwrap();
+    heap.awaits(1, 100);
+    heap.awaits(3, 100);
+    heap.awaits(3, 100); // duplicate awaits stay deduplicated
+    heap.awaits(5, 200);
+    assert!(heap.has_gone_or_awaiting(100));
+    assert!(heap.has_gone_or_awaiting(200));
+    assert!(!heap.has_gone_or_awaiting(300));
+
+    // Overwriting slot 3 with a concrete resource cancels its awaiting state.
+    heap.shows(3, Some(999));
+    assert!(!heap.is_awaiting(3, 100));
+    assert_eq!(heap.take_awaiting(100), vec![1]);
+    assert!(!heap.has_gone_or_awaiting(100));
+    assert_eq!(heap.take_awaiting(200), vec![5]);
+    assert!(!heap.has_gone_or_awaiting(200));
 }

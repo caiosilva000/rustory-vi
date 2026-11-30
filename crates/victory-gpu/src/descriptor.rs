@@ -637,14 +637,26 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     (*current == generation).then(|| view.clone())
 }
 
-/// Visits the current views in a snapshot of descriptor slots under one registry lock.
-pub(crate) fn visit_views(records: &[u8], stride: usize, mut visit: impl FnMut(&View)) {
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+/// Collects `(view_index, generation)` tokens from descriptor slots matching `VIEW_TAG` without locking `VIEWS`.
+pub(crate) fn collect_view_refs(records: &[u8], stride: usize, out: &mut Vec<(u32, u32)>) {
+    let tag_bytes = VIEW_TAG.to_ne_bytes();
     for record in records.chunks_exact(stride) {
+        if record[..4] != tag_bytes {
+            continue;
+        }
         let (words, _) = record[..12].as_chunks::<4>();
-        let [tag, i, generation] = [words[0], words[1], words[2]].map(u32::from_ne_bytes);
-        if tag == VIEW_TAG
-            && let Some((view, current)) = views.list.get(i as usize)
+        out.push((u32::from_ne_bytes(words[1]), u32::from_ne_bytes(words[2])));
+    }
+}
+
+/// Visits current views for a slice of `(view_index, generation)` pairs under a single `VIEWS` lock.
+pub(crate) fn visit_view_refs(refs: &[(u32, u32)], mut visit: impl FnMut(&View)) {
+    if refs.is_empty() {
+        return;
+    }
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    for &(i, generation) in refs {
+        if let Some((view, current)) = views.list.get(i as usize)
             && *current == generation
         {
             visit(view);

@@ -10,55 +10,415 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSString, NSURL};
 use objc2_metal::*;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 const SAVE_EVERY: Duration = Duration::from_secs(10);
+/// Maximum time dirty pipelines wait for an idle compiler window before checkpointing anyway so a
+/// continuous world-entry compile burst never loses minutes of compiled binaries.
+const MAX_SAVE_DEFER: Duration = Duration::from_secs(20);
 
 static ARCHIVES: Mutex<Vec<Weak<Archive>>> = Mutex::new(Vec::new());
 /// Archiving and pipeline compilation call the same Metal compiler service. Keep compilation
 /// parallel, and use an idle window to serialize so the archiver sees a stable set of stages.
 static COMPILER: RwLock<()> = RwLock::new(());
 
-/// Flushes any dirty live pipeline archives to disk (for shutdown before process exit skips `Drop`).
+/// Maximum existing on-disk archive size flushed synchronously during process shutdown. Larger
+/// archives (e.g. `100–275 MiB` compute archives) take `16–30+ s` in `serializeToURL` and can trip
+/// the title's 30 s watchdog if awaited at exit; runtime `MAX_SAVE_DEFER` checkpoints keep them warm.
+const MAX_SHUTDOWN_SAVE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn live_archives() -> Vec<Arc<Archive>> {
+    let mut list = ARCHIVES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    list.retain(|w| match w.upgrade() {
+        Some(a) => {
+            out.push(a);
+            true
+        }
+        None => false,
+    });
+    out
+}
+
+/// Flushes any dirty live pipeline archives to disk (for explicit flushes in tests).
+#[cfg(test)]
 pub fn flush_all() {
-    let live: Vec<Arc<Archive>> = {
-        let mut list = ARCHIVES.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
-        list.retain(|w| match w.upgrade() {
-            Some(a) => {
-                out.push(a);
-                true
-            }
-            None => false,
-        });
-        out
-    };
-    for a in live {
-        a.save_if_idle();
+    for a in live_archives() {
+        a.save_now();
     }
 }
 
-pub(crate) struct Archive {
-    archive: Retained<ProtocolObject<dyn MTLBinaryArchive>>,
-    list: Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>>,
-    path: std::path::PathBuf,
-    added: AtomicU32,
-    /// Additions already serialized to the temporary file but still waiting for the rename.
-    serialized: AtomicU32,
-    /// Held for writing to change or serialize the archive, for reading to look up a pipeline.
-    changing: RwLock<()>,
+/// Flushes small dirty pipeline archives at shutdown without blocking behind an active background
+/// write or a multi-hundred-MB `serializeToURL` that would trip the title's 30 s watchdog.
+pub fn flush_for_shutdown() {
+    for a in live_archives() {
+        a.save_for_shutdown(MAX_SHUTDOWN_SAVE_BYTES);
+    }
 }
 
-// SAFETY: Metal's devices and archives may be used from any thread; `changing` orders the adds.
-unsafe impl Send for Archive {}
-// SAFETY: as above.
-unsafe impl Sync for Archive {}
+#[derive(Clone)]
+enum StagedPipeline {
+    Render(Retained<MTLRenderPipelineDescriptor>),
+    Mesh(Retained<MTLMeshRenderPipelineDescriptor>),
+    Compute(Retained<MTLComputePipelineDescriptor>),
+}
+
+// SAFETY: staged descriptors are deep copies (`NSCopying::copy`) touched only under the slot's write lock.
+unsafe impl Send for StagedPipeline {}
+// SAFETY: same as above.
+unsafe impl Sync for StagedPipeline {}
+
+impl StagedPipeline {
+    fn add_to(&self, archive: &ProtocolObject<dyn MTLBinaryArchive>) -> bool {
+        match self {
+            StagedPipeline::Render(d) => archive.addRenderPipelineFunctionsWithDescriptor_error(d).is_ok(),
+            StagedPipeline::Mesh(d) => archive.addMeshRenderPipelineFunctionsWithDescriptor_error(d).is_ok(),
+            StagedPipeline::Compute(d) => archive.addComputePipelineFunctionsWithDescriptor_error(d).is_ok(),
+        }
+    }
+}
+
+struct SlotInner {
+    archive: Retained<ProtocolObject<dyn MTLBinaryArchive>>,
+    list: Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>>,
+    staged: Vec<StagedPipeline>,
+}
+
+struct ArchiveSlot {
+    dev: Dev,
+    inner: RwLock<SlotInner>,
+    path: std::path::PathBuf,
+    added: AtomicU32,
+    /// Additions already serialized to the temporary file (`tmp`) awaiting rename (`(added, staged_len)`).
+    serialized: AtomicU32,
+    serialized_staged: AtomicUsize,
+    /// Dedicated writer lock so each archive file serializes independently under `archive.save`.
+    writing: Mutex<()>,
+}
+
+// SAFETY: Metal's devices, descriptors, and binary archives are thread-safe under our slot lock.
+unsafe impl Send for ArchiveSlot {}
+// SAFETY: same as above.
+unsafe impl Sync for ArchiveSlot {}
+
+impl ArchiveSlot {
+    fn open(dev: &Dev, path: std::path::PathBuf) -> Option<ArchiveSlot> {
+        let archive = open_archive_file(dev, &path)?;
+        let list = NSArray::from_retained_slice(&[archive.clone()]);
+        Some(ArchiveSlot {
+            dev: dev.clone(),
+            inner: RwLock::new(SlotInner { archive, list, staged: Vec::new() }),
+            path,
+            added: AtomicU32::new(0),
+            serialized: AtomicU32::new(0),
+            serialized_staged: AtomicUsize::new(0),
+            writing: Mutex::new(()),
+        })
+    }
+
+    fn lookup<T>(&self, lookup: impl FnOnce(&NSArray<ProtocolObject<dyn MTLBinaryArchive>>) -> T) -> T {
+        let _compiler = COMPILER.read().unwrap_or_else(|e| e.into_inner());
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        lookup(&inner.list)
+    }
+
+    fn add(
+        &self,
+        what: &str,
+        stage: impl FnOnce() -> StagedPipeline,
+        add: impl FnOnce(&ProtocolObject<dyn MTLBinaryArchive>) -> bool,
+    ) {
+        let started = Instant::now();
+        let _compiler = COMPILER.read().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if add(&inner.archive) {
+            inner.staged.push(stage());
+            self.added.fetch_add(1, Ordering::Relaxed);
+        }
+        note(started, what);
+    }
+
+    fn save(&self) {
+        self.save_with(|archive, tmp| {
+            archive
+                .serializeToURL_error(&url(tmp))
+                .map_err(|e| e.localizedDescription().to_string())
+        });
+    }
+
+    fn save_for_shutdown(&self, max_bytes: u64) {
+        if self.added.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        // Non-blocking check: if `pipeline-archive` is already writing or the backing archive on
+        // disk exceeds `max_bytes`, return so shutdown stays clear of the title's 30 s watchdog.
+        let Ok(guard) = self.writing.try_lock() else {
+            return;
+        };
+        let disk_bytes = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        if disk_bytes > max_bytes {
+            return;
+        }
+        drop(guard);
+        self.save();
+    }
+
+    /// Writes this slot's archive back (to a temporary file, then renamed) without holding
+    /// `self.inner` across disk serialization so concurrent `lookup`/`add` never stall behind a
+    /// multi-second archive write. If Metal's archiver rejects an added descriptor during
+    /// serialization (e.g. `expecting 'fragment' stage`), isolates and drops the offending staged
+    /// descriptor instead of failing every future save.
+    fn save_with<F>(&self, serialize: F)
+    where
+        F: Fn(&ProtocolObject<dyn MTLBinaryArchive>, &std::path::Path) -> Result<(), String>,
+    {
+        let _writing = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        if self.added.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let started = Instant::now();
+        let tmp = self.path.with_extension(format!("{}.tmp", std::process::id()));
+        loop {
+            let added = self.added.load(Ordering::Relaxed);
+            let mut serialized = self.serialized.load(Ordering::Relaxed);
+            let mut staged_count = self.serialized_staged.load(Ordering::Relaxed);
+            if serialized == 0 {
+                let staged_snap = {
+                    let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+                    inner.staged.clone()
+                };
+                staged_count = staged_snap.len();
+                let Some(writer) = open_archive_file(&self.dev, &self.path) else {
+                    return;
+                };
+                for p in &staged_snap {
+                    let _ = p.add_to(&writer);
+                }
+                if let Err(error) = serialize(&writer, &tmp) {
+                    let _ = std::fs::remove_file(&tmp);
+                    tracing::warn!(
+                        %error,
+                        path = %self.path.display(),
+                        staged = staged_snap.len(),
+                        "metal: pipeline archive could not be serialized; recovering valid pipelines"
+                    );
+                    if self.recover_staged(&staged_snap, &serialize) {
+                        note(started, "pipeline archive recovered and written");
+                    }
+                    return;
+                }
+                serialized = added;
+                self.serialized.store(serialized, Ordering::Relaxed);
+                self.serialized_staged.store(staged_count, Ordering::Relaxed);
+            }
+            if let Err(error) = std::fs::rename(&tmp, &self.path) {
+                // Metal can use this file as its serialized backing. Keep it to publish on retry.
+                tracing::warn!(%error, path = %self.path.display(), "metal: pipeline archive could not be saved");
+                return;
+            }
+            let remaining_added = {
+                let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+                let drain = staged_count.min(inner.staged.len());
+                inner.staged.drain(..drain);
+                let cur_added = self.added.load(Ordering::Relaxed);
+                cur_added.saturating_sub(serialized)
+            };
+            self.serialized.store(0, Ordering::Relaxed);
+            self.serialized_staged.store(0, Ordering::Relaxed);
+            self.added.store(remaining_added, Ordering::Relaxed);
+            if remaining_added == 0 || crate::run_guard::stopping() {
+                break;
+            }
+        }
+        note(started, "pipeline archive written");
+    }
+
+    fn recover_staged<F>(&self, staged: &[StagedPipeline], serialize: &F) -> bool
+    where
+        F: Fn(&ProtocolObject<dyn MTLBinaryArchive>, &std::path::Path) -> Result<(), String>,
+    {
+        let base_tmp = self.path.with_extension(format!("{}.base.tmp", std::process::id()));
+        let trial_tmp = self.path.with_extension(format!("{}.trial.tmp", std::process::id()));
+        let _ = std::fs::remove_file(&base_tmp);
+        let _ = std::fs::remove_file(&trial_tmp);
+
+        let initial_from_disk = self.path.exists()
+            && std::fs::copy(&self.path, &base_tmp).is_ok()
+            && load_archive_checked(&self.dev, &base_tmp, &trial_tmp, serialize).is_some();
+        let mut good = if initial_from_disk {
+            load_raw_archive(&self.dev, &base_tmp)
+        } else {
+            let _ = std::fs::remove_file(&base_tmp);
+            let Some(empty) = new_empty_archive(&self.dev) else {
+                let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+                let drain = staged.len().min(inner.staged.len());
+                inner.staged.drain(..drain);
+                self.serialized.store(0, Ordering::Relaxed);
+                self.serialized_staged.store(0, Ordering::Relaxed);
+                self.added.store(inner.staged.len() as u32, Ordering::Relaxed);
+                return false;
+            };
+            Some(empty)
+        };
+
+        let mut skipped = 0usize;
+        if !staged.is_empty() {
+            recover_chunk(
+                &self.dev,
+                &mut good,
+                staged,
+                &base_tmp,
+                &trial_tmp,
+                serialize,
+                &mut skipped,
+            );
+        }
+        let _ = std::fs::remove_file(&trial_tmp);
+
+        let Some(good) = good else {
+            let _ = std::fs::remove_file(&base_tmp);
+            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let drain = staged.len().min(inner.staged.len());
+            inner.staged.drain(..drain);
+            self.serialized.store(0, Ordering::Relaxed);
+            self.serialized_staged.store(0, Ordering::Relaxed);
+            self.added.store(inner.staged.len() as u32, Ordering::Relaxed);
+            return false;
+        };
+        let saved = if base_tmp.exists() || serialize(&good, &base_tmp).is_ok() {
+            std::fs::rename(&base_tmp, &self.path).is_ok()
+        } else {
+            false
+        };
+        if !saved {
+            let _ = std::fs::remove_file(&base_tmp);
+        }
+
+        {
+            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let drain = staged.len().min(inner.staged.len());
+            let rest = inner.staged.split_off(drain);
+            for p in &rest {
+                let _ = p.add_to(&good);
+            }
+            inner.staged = rest;
+            inner.list = NSArray::from_retained_slice(&[good.clone()]);
+            inner.archive = good;
+            self.serialized.store(0, Ordering::Relaxed);
+            self.serialized_staged.store(0, Ordering::Relaxed);
+            self.added.store(inner.staged.len() as u32, Ordering::Relaxed);
+        }
+        if skipped > 0 {
+            tracing::warn!(
+                skipped,
+                path = %self.path.display(),
+                "metal: skipped broken pipeline descriptor(s) so remaining pipelines persist"
+            );
+        }
+        saved
+    }
+}
+
+fn new_empty_archive(dev: &Dev) -> Option<Retained<ProtocolObject<dyn MTLBinaryArchive>>> {
+    let d = MTLBinaryArchiveDescriptor::new();
+    dev.newBinaryArchiveWithDescriptor_error(&d).ok()
+}
+
+fn load_raw_archive(dev: &Dev, path: &std::path::Path) -> Option<Retained<ProtocolObject<dyn MTLBinaryArchive>>> {
+    let d = MTLBinaryArchiveDescriptor::new();
+    d.setUrl(Some(&url(path)));
+    dev.newBinaryArchiveWithDescriptor_error(&d).ok()
+}
+
+fn load_archive_checked<F>(
+    dev: &Dev,
+    path: &std::path::Path,
+    trial_tmp: &std::path::Path,
+    serialize: &F,
+) -> Option<Retained<ProtocolObject<dyn MTLBinaryArchive>>>
+where
+    F: Fn(&ProtocolObject<dyn MTLBinaryArchive>, &std::path::Path) -> Result<(), String>,
+{
+    let a = load_raw_archive(dev, path)?;
+    if serialize(&a, trial_tmp).is_ok() {
+        let _ = std::fs::remove_file(trial_tmp);
+        Some(a)
+    } else {
+        let _ = std::fs::remove_file(trial_tmp);
+        None
+    }
+}
+
+fn open_archive_file(dev: &Dev, path: &std::path::Path) -> Option<Retained<ProtocolObject<dyn MTLBinaryArchive>>> {
+    match path.exists().then(|| load_raw_archive(dev, path)) {
+        Some(Some(a)) => Some(a),
+        _ => {
+            let _ = std::fs::remove_file(path);
+            new_empty_archive(dev)
+        }
+    }
+}
+
+fn recover_chunk<F>(
+    dev: &Dev,
+    good: &mut Option<Retained<ProtocolObject<dyn MTLBinaryArchive>>>,
+    chunk: &[StagedPipeline],
+    base_tmp: &std::path::Path,
+    trial_tmp: &std::path::Path,
+    serialize: &F,
+    skipped: &mut usize,
+) where
+    F: Fn(&ProtocolObject<dyn MTLBinaryArchive>, &std::path::Path) -> Result<(), String>,
+{
+    if chunk.is_empty() {
+        return;
+    }
+    let trial = if base_tmp.exists() {
+        load_raw_archive(dev, base_tmp)
+    } else {
+        new_empty_archive(dev)
+    };
+    let Some(trial) = trial else {
+        *skipped += chunk.len();
+        return;
+    };
+    for p in chunk {
+        let _ = p.add_to(&trial);
+    }
+    if serialize(&trial, trial_tmp).is_ok() && std::fs::rename(trial_tmp, base_tmp).is_ok() {
+        *good = Some(trial);
+        return;
+    }
+    let _ = std::fs::remove_file(trial_tmp);
+    if chunk.len() == 1 {
+        *skipped += 1;
+        return;
+    }
+    let mid = chunk.len() / 2;
+    recover_chunk(dev, good, &chunk[..mid], base_tmp, trial_tmp, serialize, skipped);
+    recover_chunk(dev, good, &chunk[mid..], base_tmp, trial_tmp, serialize, skipped);
+}
+
+pub(crate) struct Archive {
+    render: ArchiveSlot,
+    mesh: ArchiveSlot,
+    compute: ArchiveSlot,
+    dirty_since: Mutex<Option<Instant>>,
+}
 
 type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
 
 impl Archive {
+    fn slots(&self) -> [&ArchiveSlot; 3] {
+        [&self.compute, &self.mesh, &self.render]
+    }
+
+    fn any_dirty(&self) -> bool {
+        self.slots().iter().any(|s| s.added.load(Ordering::Relaxed) != 0)
+    }
+
     /// The archive for this GPU, if libraries are kept on disk.
     pub(crate) fn open(dev: &Dev) -> Option<Arc<Archive>> {
         Self::open_in(dev, crate::disk::archive_dir().or_else(crate::disk::dir)?)
@@ -66,30 +426,10 @@ impl Archive {
 
     fn open_in(dev: &Dev, dir: &std::path::Path) -> Option<Arc<Archive>> {
         let gpu = blake3::hash(dev.name().to_string().as_bytes()).to_hex();
-        let path = dir.join(format!("pipelines-{}.metalarchive", &gpu[..8]));
-        let make = |load: bool| {
-            let d = MTLBinaryArchiveDescriptor::new();
-            if load {
-                d.setUrl(Some(&url(&path)));
-            }
-            dev.newBinaryArchiveWithDescriptor_error(&d)
-        };
-        let archive = match path.exists().then(|| make(true)) {
-            Some(Ok(a)) => a,
-            _ => {
-                let _ = std::fs::remove_file(&path);
-                make(false).ok()?
-            }
-        };
-        let list = NSArray::from_retained_slice(&[archive.clone()]);
-        let archive = Arc::new(Archive {
-            archive,
-            list,
-            path,
-            added: AtomicU32::new(0),
-            serialized: AtomicU32::new(0),
-            changing: RwLock::new(()),
-        });
+        let render = ArchiveSlot::open(dev, dir.join(format!("pipelines-{}.metalarchive", &gpu[..8])))?;
+        let mesh = ArchiveSlot::open(dev, dir.join(format!("mesh-{}.metalarchive", &gpu[..8])))?;
+        let compute = ArchiveSlot::open(dev, dir.join(format!("compute-{}.metalarchive", &gpu[..8])))?;
+        let archive = Arc::new(Archive { render, mesh, compute, dirty_since: Mutex::new(None) });
         {
             let mut all = ARCHIVES.lock().unwrap_or_else(|e| e.into_inner());
             all.retain(|w| w.strong_count() > 0);
@@ -107,23 +447,6 @@ impl Archive {
         Some(archive)
     }
 
-    fn lookup<T>(&self, lookup: impl FnOnce() -> T) -> T {
-        let _compiler = COMPILER.read().unwrap_or_else(|e| e.into_inner());
-        let _reading = self.changing.read().unwrap_or_else(|e| e.into_inner());
-        lookup()
-    }
-
-    /// Counts a pipeline `add` put in the archive.
-    fn add(&self, what: &str, add: impl FnOnce() -> bool) {
-        let started = Instant::now();
-        let _compiler = COMPILER.read().unwrap_or_else(|e| e.into_inner());
-        let _changing = self.changing.write().unwrap_or_else(|e| e.into_inner());
-        if add() {
-            self.added.fetch_add(1, Ordering::Relaxed);
-        }
-        note(started, what);
-    }
-
     /// The pipeline of `d`: from the archive, else compiled and added.
     pub(crate) fn render(
         &self,
@@ -131,29 +454,43 @@ impl Archive {
         d: &MTLRenderPipelineDescriptor,
         crash_key: &str,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, String> {
+        use objc2_foundation::NSCopying;
         let started = Instant::now();
-        d.setBinaryArchives(Some(&self.list));
-        if let Ok(p) = self.lookup(|| dev.newRenderPipelineStateWithDescriptor_options_reflection_error(
-            d,
-            MTLPipelineOption::FailOnBinaryArchiveMiss,
-            None,
-        )) {
+        let hit = self.render.lookup(|list| {
+            d.setBinaryArchives(Some(list));
+            dev.newRenderPipelineStateWithDescriptor_options_reflection_error(
+                d,
+                MTLPipelineOption::FailOnBinaryArchiveMiss,
+                None,
+            )
+            .ok()
+        });
+        if let Some(p) = hit {
             note(started, "render pipeline from the archive");
             return Ok(p);
         }
         // No archive to look in this time: the miss is known, and the compile would read the
-        // archive without holding `changing`.
+        // archive without holding the slot lock.
         d.setBinaryArchives(None);
         let p = compile_render(dev, d, crash_key)?;
-        self.add("render pipeline added to the archive", || {
-            self.archive.addRenderPipelineFunctionsWithDescriptor_error(d).is_ok()
-        });
+        // Depth-only or non-rasterized render descriptors have no active fragment stage and are
+        // rejected by Metal's archiver during `serializeToURL`, so skip staging them.
+        if d.isRasterizationEnabled() && d.fragmentFunction().is_some() {
+            let staged = d.copy();
+            self.render.add(
+                "render pipeline added to the archive",
+                move || StagedPipeline::Render(staged),
+                |a| a.addRenderPipelineFunctionsWithDescriptor_error(d).is_ok(),
+            );
+        }
         Ok(p)
     }
 
-    /// As [`Self::render`], for a mesh pipeline. Without this each run compiled every mesh pipeline
-    /// again on the frame that first draws with it: seconds each at the first frame of the world.
+    /// As [`Self::render`], for a mesh pipeline. Stored in a dedicated mesh archive because Metal's
+    /// archiver rejects archives that mix vertex-render and mesh descriptors (`expecting 'mesh'`),
+    /// while falling back to the legacy shared archive on read.
     pub(crate) fn mesh(&self, dev: &Dev, d: &MTLMeshRenderPipelineDescriptor, crash_key: &str) -> Result<RenderPso, String> {
+        use objc2_foundation::NSCopying;
         let started = Instant::now();
         if let Some(p) = self.archived_mesh(dev, d) {
             note(started, "mesh pipeline from the archive");
@@ -161,98 +498,157 @@ impl Archive {
         }
         d.setBinaryArchives(None);
         let p = compile_mesh(dev, d, crash_key)?;
-        self.add("mesh pipeline added to the archive", || {
-            self.archive.addMeshRenderPipelineFunctionsWithDescriptor_error(d).is_ok()
-        });
+        if d.fragmentFunction().is_some() {
+            let staged = d.copy();
+            self.mesh.add(
+                "mesh pipeline added to the archive",
+                move || StagedPipeline::Mesh(staged),
+                |a| a.addMeshRenderPipelineFunctionsWithDescriptor_error(d).is_ok(),
+            );
+        }
         Ok(p)
     }
 
     fn archived_mesh(&self, dev: &Dev, d: &MTLMeshRenderPipelineDescriptor) -> Option<RenderPso> {
-        d.setBinaryArchives(Some(&self.list));
-        self.lookup(|| dev.newRenderPipelineStateWithMeshDescriptor_options_reflection_error(
-            d,
-            MTLPipelineOption::FailOnBinaryArchiveMiss,
-            None,
-        ))
-        .ok()
+        let lookup_in = |slot: &ArchiveSlot| {
+            slot.lookup(|list| {
+                d.setBinaryArchives(Some(list));
+                dev.newRenderPipelineStateWithMeshDescriptor_options_reflection_error(
+                    d,
+                    MTLPipelineOption::FailOnBinaryArchiveMiss,
+                    None,
+                )
+                .ok()
+            })
+        };
+        lookup_in(&self.mesh).or_else(|| lookup_in(&self.render))
     }
 
-    /// As [`Self::render`], for a compute function.
+    /// As [`Self::render`], for a compute function. Stored in a dedicated compute archive so any
+    /// render/mesh serializer issue never blocks multi-second compute pipelines from persisting,
+    /// while falling back to the legacy shared archive on read.
     pub(crate) fn compute(
         &self,
         dev: &Dev,
         d: &MTLComputePipelineDescriptor,
         crash_key: &str,
     ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String> {
+        use objc2_foundation::NSCopying;
         let started = Instant::now();
-        d.setBinaryArchives(Some(&self.list));
-        if let Ok(p) = self.lookup(|| dev.newComputePipelineStateWithDescriptor_options_reflection_error(
-            d,
-            MTLPipelineOption::FailOnBinaryArchiveMiss,
-            None,
-        )) {
+        let hit = self.compute.lookup(|list| {
+            d.setBinaryArchives(Some(list));
+            dev.newComputePipelineStateWithDescriptor_options_reflection_error(
+                d,
+                MTLPipelineOption::FailOnBinaryArchiveMiss,
+                None,
+            )
+            .ok()
+        });
+        if let Some(p) = hit {
+            note(started, "compute pipeline from the archive");
+            return Ok(p);
+        }
+        let legacy_hit = self.render.lookup(|list| {
+            d.setBinaryArchives(Some(list));
+            dev.newComputePipelineStateWithDescriptor_options_reflection_error(
+                d,
+                MTLPipelineOption::FailOnBinaryArchiveMiss,
+                None,
+            )
+            .ok()
+        });
+        if let Some(p) = legacy_hit {
             note(started, "compute pipeline from the archive");
             return Ok(p);
         }
         d.setBinaryArchives(None);
         let p = compile_compute(dev, d, crash_key)?;
-        self.add("compute pipeline added to the archive", || {
-            self.archive.addComputePipelineFunctionsWithDescriptor_error(d).is_ok()
-        });
+        let staged = d.copy();
+        self.compute.add(
+            "compute pipeline added to the archive",
+            move || StagedPipeline::Compute(staged),
+            |a| a.addComputePipelineFunctionsWithDescriptor_error(d).is_ok(),
+        );
         Ok(p)
     }
 
-    /// Returns false when there's a pending save but the compiler is still in use.
+    /// Returns false when there's a pending save that has not waited past `MAX_SAVE_DEFER` and the
+    /// compiler is still busy.
     fn save_if_idle(&self) -> bool {
-        if crate::run_guard::tripped() || self.added.load(Ordering::Relaxed) == 0 {
+        self.save_if_idle_at(Instant::now())
+    }
+
+    fn save_if_idle_at(&self, now: Instant) -> bool {
+        if crate::run_guard::stopping() || !self.any_dirty() {
+            *self.dirty_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return true;
         }
-        let Ok(_idle) = COMPILER.try_write() else { return false };
-        self.save();
+        if let Ok(_idle) = COMPILER.try_write() {
+            for slot in self.slots() {
+                slot.save();
+            }
+        } else {
+            let expired = {
+                let mut since = self.dirty_since.lock().unwrap_or_else(|e| e.into_inner());
+                let start = *since.get_or_insert(now);
+                now.duration_since(start) >= MAX_SAVE_DEFER
+            };
+            if !expired {
+                return false;
+            }
+            // Sustained compile bursts (e.g. world entry) keep `COMPILER.read()` busy continuously.
+            // Checkpoint under each slot's lock anyway so compiled binaries still hit disk; each
+            // `compile_*` clears `setBinaryArchives(None)` so slot serialization stays safe.
+            for slot in self.slots() {
+                slot.save();
+            }
+        }
+        *self.dirty_since.lock().unwrap_or_else(|e| e.into_inner()) =
+            self.any_dirty().then_some(now);
         true
     }
 
-    /// Writes the archive back (to a temporary name, then renamed) with the compiler idle.
-    fn save(&self) {
-        // One writer at a time: the temporary name is the process's.
-        static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-        if self.added.load(Ordering::Relaxed) == 0 {
+    /// Writes dirty slots immediately without waiting for `COMPILER.try_write()`.
+    #[cfg(test)]
+    fn save_now(&self) {
+        if crate::run_guard::tripped() || !self.any_dirty() {
+            *self.dirty_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return;
         }
-        let started = Instant::now();
-        let _changing = self.changing.write().unwrap_or_else(|e| e.into_inner());
-        let tmp = self.path.with_extension(format!("{}.tmp", std::process::id()));
-        loop {
-            let added = self.added.load(Ordering::Relaxed);
-            let mut serialized = self.serialized.load(Ordering::Relaxed);
-            if serialized == 0 {
-                if let Err(error) = self.archive.serializeToURL_error(&url(&tmp)) {
-                    let _ = std::fs::remove_file(&tmp);
-                    tracing::warn!(error = %error.localizedDescription(), path = %self.path.display(), "metal: pipeline archive could not be serialized");
-                    return;
-                }
-                serialized = added;
-                self.serialized.store(serialized, Ordering::Relaxed);
-            }
-            if let Err(error) = std::fs::rename(&tmp, &self.path) {
-                // Metal can use this file as its serialized backing. Keep it to publish on retry.
-                tracing::warn!(%error, path = %self.path.display(), "metal: pipeline archive could not be saved");
-                return;
-            }
-            self.serialized.store(0, Ordering::Relaxed);
-            self.added.store(added - serialized, Ordering::Relaxed);
-            if added == serialized {
-                break;
-            }
+        for slot in self.slots() {
+            slot.save();
         }
-        note(started, "pipeline archive written");
+        if !self.any_dirty() {
+            *self.dirty_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// Writes dirty slots without waiting on active writes or oversized archives during shutdown.
+    fn save_for_shutdown(&self, max_bytes: u64) {
+        if crate::run_guard::tripped() {
+            *self.dirty_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return;
+        }
+        for slot in self.slots() {
+            slot.save_for_shutdown(max_bytes);
+        }
+        if !self.any_dirty() {
+            *self.dirty_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// Writes all archives back with the compiler idle.
+    #[cfg(test)]
+    fn save(&self) {
+        for slot in self.slots() {
+            slot.save();
+        }
     }
 }
 
 impl Drop for Archive {
     fn drop(&mut self) {
-        self.save_if_idle();
+        self.save_for_shutdown(MAX_SHUTDOWN_SAVE_BYTES);
     }
 }
 
@@ -399,6 +795,7 @@ fn url(p: &std::path::Path) -> Retained<NSURL> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use objc2::Message;
     use std::sync::mpsc;
 
     #[test]
@@ -467,14 +864,14 @@ mod tests {
         first.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
         let busy = COMPILER.read().unwrap();
         assert!(!first.save_if_idle());
-        assert!(!first.path.exists());
+        assert!(!first.mesh.path.exists());
         drop(busy);
         // A directory at the destination makes the atomic rename fail. The next save must retry
         // even if no more pipelines are added.
-        std::fs::create_dir(&first.path).unwrap();
+        std::fs::create_dir(&first.mesh.path).unwrap();
         first.save();
-        assert_ne!(first.added.load(Ordering::Relaxed), 0);
-        std::fs::remove_dir(&first.path).unwrap();
+        assert_ne!(first.mesh.added.load(Ordering::Relaxed), 0);
+        std::fs::remove_dir(&first.mesh.path).unwrap();
         // Written here, not left to the drop: the writing thread may hold the archive just then.
         first.save();
         drop(first);
@@ -500,24 +897,246 @@ mod tests {
         a1.compute(&m.dev, &d1, "affine").unwrap();
         // What the `pipeline-archive` thread does every `SAVE_EVERY`, with no drop (`Title` is in a static).
         a1.save();
-        assert_eq!(a1.added.load(Ordering::Relaxed), 0);
-        assert!(a1.path.exists());
+        assert_eq!(a1.compute.added.load(Ordering::Relaxed), 0);
+        assert!(a1.compute.path.exists());
 
         // Reload the converted metallib from a fresh temporary URL (as a second run does)
-        // and verify FailOnBinaryArchiveMiss hits on the reopened archive.
+        // and verify FailOnBinaryArchiveMiss hits on the reopened compute archive.
         let l2 = crate::metal::load_library(&m.dev, &lib).unwrap();
         let name2 = l2.functionNames().iter().next().unwrap();
         let f2 = l2.newFunctionWithName(&name2).unwrap();
         let d2 = MTLComputePipelineDescriptor::new();
         d2.setComputeFunction(Some(&f2));
         let a2 = Archive::open_in(&m.dev, dir.path()).unwrap();
-        d2.setBinaryArchives(Some(&a2.list));
-        m.dev
-            .newComputePipelineStateWithDescriptor_options_reflection_error(
-                &d2,
-                MTLPipelineOption::FailOnBinaryArchiveMiss,
-                None,
-            )
-            .expect("reopened archive should hit FailOnBinaryArchiveMiss");
+        a2.compute
+            .lookup(|list| {
+                d2.setBinaryArchives(Some(list));
+                m.dev.newComputePipelineStateWithDescriptor_options_reflection_error(
+                    &d2,
+                    MTLPipelineOption::FailOnBinaryArchiveMiss,
+                    None,
+                )
+            })
+            .expect("reopened compute archive should hit FailOnBinaryArchiveMiss");
+    }
+
+    #[test]
+    fn fragmentless_render_and_mesh_pipelines_do_not_poison_archive_serialization() {
+        let Some(m) = crate::metal::Metal::new().ok() else { return };
+        let Some(msc) = m.msc().ok() else { return };
+        let affine = include_bytes!("../tests/affine.dxil");
+        let (_, lib) = msc.convert(affine, None).unwrap();
+        let l1 = crate::metal::load_library(&m.dev, &lib).unwrap();
+        let cname = l1.functionNames().iter().next().unwrap();
+        let cf = l1.newFunctionWithName(&cname).unwrap();
+        let cd = MTLComputePipelineDescriptor::new();
+        cd.setComputeFunction(Some(&cf));
+
+        let src = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            struct VOut { float4 pos [[position]]; };
+            vertex VOut depth_vs(uint vid [[vertex_id]]) {
+                VOut o;
+                o.pos = float4(vid == 1 ? 3.0 : -1.0, vid == 2 ? 3.0 : -1.0, 0.5, 1.0);
+                return o;
+            }
+            using Triangle = metal::mesh<VOut, void, 3, 1, metal::topology::triangle>;
+            [[mesh]] void depth_mesh(Triangle out) {
+                out.set_primitive_count(1);
+                for (uint i = 0; i < 3; i++) {
+                    VOut v;
+                    v.pos = float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0.5, 1.0);
+                    out.set_vertex(i, v);
+                    out.set_index(i, i);
+                }
+            }
+        "#;
+        let rl = m.dev.newLibraryWithSource_options_error(&NSString::from_str(src), None).unwrap();
+        let rd = MTLRenderPipelineDescriptor::new();
+        rd.setVertexFunction(rl.newFunctionWithName(&NSString::from_str("depth_vs")).as_deref());
+        rd.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
+
+        let md = MTLMeshRenderPipelineDescriptor::new();
+        // SAFETY: `depth_mesh` is a mesh shader and the descriptor sets a depth attachment format.
+        unsafe {
+            md.setMeshFunction(rl.newFunctionWithName(&NSString::from_str("depth_mesh")).as_deref());
+            md.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let a1 = Archive::open_in(&m.dev, dir.path()).unwrap();
+        a1.render(&m.dev, &rd, "depth_vs").unwrap();
+        a1.mesh(&m.dev, &md, "depth_mesh").unwrap();
+        a1.compute(&m.dev, &cd, "affine").unwrap();
+        a1.save();
+        assert_eq!(a1.compute.added.load(Ordering::Relaxed), 0);
+        assert_eq!(a1.render.added.load(Ordering::Relaxed), 0);
+        assert!(a1.compute.path.exists());
+
+        let l2 = crate::metal::load_library(&m.dev, &lib).unwrap();
+        let cname2 = l2.functionNames().iter().next().unwrap();
+        let cf2 = l2.newFunctionWithName(&cname2).unwrap();
+        let cd2 = MTLComputePipelineDescriptor::new();
+        cd2.setComputeFunction(Some(&cf2));
+        let a2 = Archive::open_in(&m.dev, dir.path()).unwrap();
+        a2.compute
+            .lookup(|list| {
+                cd2.setBinaryArchives(Some(list));
+                m.dev.newComputePipelineStateWithDescriptor_options_reflection_error(
+                    &cd2,
+                    MTLPipelineOption::FailOnBinaryArchiveMiss,
+                    None,
+                )
+            })
+            .expect("compute pipeline must persist independently of render/mesh archives");
+    }
+
+    #[test]
+    fn poison_descriptor_is_isolated_during_archive_save_preserving_other_pipelines() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let src = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            struct VOut { float4 pos [[position]]; };
+            vertex VOut good_vs(uint vid [[vertex_id]]) {
+                VOut o;
+                o.pos = float4(0.0, 0.0, 0.0, 1.0);
+                return o;
+            }
+            fragment float4 good_fs() { return float4(1.0); }
+            fragment float4 bad_fs() { return float4(0.0); }
+        "#;
+        let lib = dev.newLibraryWithSource_options_error(&NSString::from_str(src), None).unwrap();
+        let make_rd = |fs: &str| {
+            let rd = MTLRenderPipelineDescriptor::new();
+            rd.setVertexFunction(lib.newFunctionWithName(&NSString::from_str("good_vs")).as_deref());
+            rd.setFragmentFunction(lib.newFunctionWithName(&NSString::from_str(fs)).as_deref());
+            // SAFETY: valid color attachment 0 pixel format.
+            unsafe {
+                rd.colorAttachments().objectAtIndexedSubscript(0).setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+            }
+            rd
+        };
+        let good_rd = make_rd("good_fs");
+        let bad_rd = make_rd("bad_fs");
+
+        let dir = tempfile::tempdir().unwrap();
+        let arch = Archive::open_in(&dev, dir.path()).unwrap();
+        arch.render(&dev, &good_rd, "good").unwrap();
+        arch.render(&dev, &bad_rd, "bad").unwrap();
+        arch.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
+        assert_eq!(arch.render.added.load(Ordering::Relaxed), 2);
+        assert_eq!(arch.mesh.added.load(Ordering::Relaxed), 1);
+
+        // Simulate Metal's archiver rejecting an archive that contains `bad_rd` (`bad_fs`), while
+        // every other descriptor serializes normally and mesh persists in its separate slot.
+        arch.mesh.save();
+        arch.render.save_with(|archive, tmp| {
+            let probes = NSArray::from_retained_slice(&[ProtocolObject::from_ref(archive).retain()]);
+            bad_rd.setBinaryArchives(Some(&probes));
+            let has_poison = dev
+                .newRenderPipelineStateWithDescriptor_options_reflection_error(
+                    &bad_rd,
+                    MTLPipelineOption::FailOnBinaryArchiveMiss,
+                    None,
+                )
+                .is_ok();
+            bad_rd.setBinaryArchives(None);
+            if has_poison {
+                return Err("expecting 'fragment' stage in pipeline no. '1'".into());
+            }
+            archive
+                .serializeToURL_error(&url(tmp))
+                .map_err(|e| e.localizedDescription().to_string())
+        });
+        assert_eq!(arch.render.added.load(Ordering::Relaxed), 0);
+        assert!(arch.render.path.exists());
+
+        let reopened = Archive::open_in(&dev, dir.path()).unwrap();
+        assert!(reopened.archived_mesh(&dev, &mesh_descriptor(&dev)).is_some());
+        reopened
+            .render
+            .lookup(|list| {
+                good_rd.setBinaryArchives(Some(list));
+                dev.newRenderPipelineStateWithDescriptor_options_reflection_error(
+                    &good_rd,
+                    MTLPipelineOption::FailOnBinaryArchiveMiss,
+                    None,
+                )
+            })
+            .expect("good render pipeline must persist after isolating poisoned sibling");
+        assert!(
+            reopened
+                .render
+                .lookup(|list| {
+                    bad_rd.setBinaryArchives(Some(list));
+                    dev.newRenderPipelineStateWithDescriptor_options_reflection_error(
+                        &bad_rd,
+                        MTLPipelineOption::FailOnBinaryArchiveMiss,
+                        None,
+                    )
+                })
+                .is_err(),
+            "poisoned pipeline must not remain in recovered archive"
+        );
+    }
+
+    #[test]
+    fn continuous_compile_burst_and_shutdown_flush_do_not_starve_archive_save() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let arch = Archive::open_in(&dev, dir.path()).unwrap();
+        arch.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
+
+        let t0 = Instant::now();
+        let _busy = COMPILER.read().unwrap();
+        assert!(!arch.save_if_idle_at(t0), "first busy poll defers cleanly");
+        assert!(
+            !arch.save_if_idle_at(t0 + MAX_SAVE_DEFER - Duration::from_secs(1)),
+            "still defers before MAX_SAVE_DEFER"
+        );
+        assert!(!arch.mesh.path.exists());
+
+        assert!(
+            arch.save_if_idle_at(t0 + MAX_SAVE_DEFER),
+            "sustained compile burst past MAX_SAVE_DEFER must still persist archive"
+        );
+        assert!(arch.mesh.path.exists());
+        assert_eq!(arch.mesh.added.load(Ordering::Relaxed), 0);
+
+        // Also verify `flush_all` (`save_now`) persists a dirty archive while compilers hold `COMPILER`.
+        let dir2 = tempfile::tempdir().unwrap();
+        let arch2 = Archive::open_in(&dev, dir2.path()).unwrap();
+        arch2.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
+        flush_all();
+        assert!(arch2.mesh.path.exists(), "flush_all must persist even while COMPILER.read is held");
+        assert_eq!(arch2.mesh.added.load(Ordering::Relaxed), 0);
+
+        // Verify `save_for_shutdown` skips an archive whose on-disk size exceeds `max_bytes`
+        // or whose writer mutex is already held by a background checkpoint.
+        let dir3 = tempfile::tempdir().unwrap();
+        let arch3 = Archive::open_in(&dev, dir3.path()).unwrap();
+        arch3.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
+        arch3.save();
+        let disk_len = std::fs::metadata(&arch3.mesh.path).unwrap().len();
+        assert!(disk_len > 0);
+        arch3.mesh.added.fetch_add(1, Ordering::Relaxed);
+        {
+            let _writing = arch3.mesh.writing.lock().unwrap();
+            arch3.save_for_shutdown(u64::MAX);
+            assert_eq!(
+                arch3.mesh.added.load(Ordering::Relaxed),
+                1,
+                "active background write must skip shutdown flush"
+            );
+        }
+        arch3.save_for_shutdown(disk_len.saturating_sub(1));
+        assert_eq!(
+            arch3.mesh.added.load(Ordering::Relaxed),
+            1,
+            "oversized archive on disk must be skipped at shutdown"
+        );
+        arch3.mesh.added.store(0, Ordering::Relaxed);
     }
 }

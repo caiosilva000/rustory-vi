@@ -1160,6 +1160,24 @@ impl ResourceBackend for Metal {
         self.heap_entry(heap, index, [0; 3], None);
     }
 
+    fn release_retired_heap_allocations(&self, heaps: &[&Heap]) {
+        if !heaps.iter().any(|h| !h.retired.borrow().0.is_empty() || !h.retired.borrow().1.is_empty()) {
+            return;
+        }
+        wait_runnable_flights(std::time::Duration::from_millis(100));
+        for heap in heaps {
+            if let Some(set) = &heap.set {
+                if !heap.retired.borrow().0.is_empty() || !heap.retired.borrow().1.is_empty() || heap.dirty.get() {
+                    Self::commit_heap_set(heap, set, "retire_commit");
+                }
+            } else {
+                let mut retired = heap.retired.borrow_mut();
+                retired.0.clear();
+                retired.1.clear();
+            }
+        }
+    }
+
     fn heap_typed_views(&self, heap: &Heap) -> usize {
         heap.typed_views.get()
     }
@@ -1577,7 +1595,8 @@ impl GraphicsBackend for Metal {
                     let enc = std::mem::take(&mut *self.trace_enc.borrow_mut()).join(" | ");
                     (format!("{label} piece {piece} | {enc}"), std::mem::take(&mut *self.trace_args.borrow_mut()))
                 });
-                self.commit_piece(queue, &cb, owed, piece, tinfo);
+                let flight_waits: Vec<_> = work.waits.iter().map(|(f, v)| (f.0.clone(), *v)).collect();
+                self.commit_piece(queue, &cb, owed, piece, flight_waits, tinfo);
                 first = n + 1;
                 cb = match self.next_piece(queue, work.waits, &mut attached_heaps, Some((&**event, piece))) {
                     Ok(cb) => cb,
@@ -1627,8 +1646,15 @@ impl GraphicsBackend for Metal {
             events.push((queue.2.clone(), queue.3.get()));
         }
         events.extend(work.signals.iter().map(|(f, v)| (f.0.clone(), *v)));
+        let flight_waits: Vec<_> = work.waits.iter().map(|(f, v)| (f.0.clone(), *v)).collect();
         let owed = std::sync::Arc::new(Owed::of(events, &work.passes[first..], work.signals.len()));
-        flights().push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
+        flights().push_back(Flight {
+            serial,
+            queue: queue_id,
+            since: std::time::Instant::now(),
+            waits: flight_waits,
+            owed: owed.clone(),
+        });
         // A command buffer the GPU fails is logged (the first few), not silently dropped.
         let trace = self.trace_fails;
         let tinfo = trace.then(|| (serial, label.clone(), self.trace_enc.borrow().join(" | ")));
@@ -1752,6 +1778,7 @@ impl Metal {
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         owed: Owed,
         piece: u64,
+        waits: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
         tinfo: Option<(String, Vec<(String, usize, usize)>)>,
     ) {
         let owed = std::sync::Arc::new(owed);
@@ -1772,7 +1799,13 @@ impl Metal {
         } else {
             cb
         };
-        flights().push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
+        flights().push_back(Flight {
+            serial,
+            queue: queue_id,
+            since: std::time::Instant::now(),
+            waits,
+            owed: owed.clone(),
+        });
         self.trace_commit(serial, queue_id, &format!("piece {piece}"));
         let trace = self.trace_fails;
         let tinfo = tinfo.map(|(d, args)| {
@@ -2122,7 +2155,28 @@ struct Flight {
     serial: u64,
     queue: usize,
     since: std::time::Instant,
+    /// Wait events encoded at the head of the CB before any encoder runs; when any wait is still
+    /// below its value, the CB has not started executing passes and cannot hold `TITLE` wait-free.
+    waits: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
     owed: std::sync::Arc<Owed>,
+}
+
+// SAFETY: `waits` contains Metal shared events usable from any thread; `Owed` is `Send + Sync`.
+unsafe impl Send for Flight {}
+
+/// Waits up to `max_wait` for committed command buffers whose head waits are already satisfied
+/// so retired descriptor-heap buffers can drop safely without deadlocking on CPU-signaled fences.
+fn wait_runnable_flights(max_wait: std::time::Duration) {
+    let start = std::time::Instant::now();
+    loop {
+        let runnable = flights().iter().any(|f| {
+            f.waits.iter().all(|(e, v)| e.signaledValue() >= *v)
+        });
+        if !runnable || start.elapsed() >= max_wait {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(500));
+    }
 }
 
 /// Tests only. The list below is the process's, and a recovery with no age pays every command
@@ -2155,7 +2209,13 @@ pub(crate) fn observe_present(queue: &Queue, cb: &ProtocolObject<dyn MTLCommandB
     let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let queue = Retained::as_ptr(&queue.0) as *const u8 as usize;
     let owed = std::sync::Arc::new(Owed::of(Vec::new(), &[], 0));
-    flights().push_back(Flight { serial, queue, since: std::time::Instant::now(), owed });
+    flights().push_back(Flight {
+        serial,
+        queue,
+        since: std::time::Instant::now(),
+        waits: Vec::new(),
+        owed,
+    });
     let completed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
         // SAFETY: Metal passes the command buffer that completed.
         let error = unsafe { done.as_ref() }.error();
@@ -2319,7 +2379,7 @@ pub fn stop_gpu(wait: std::time::Duration) -> (usize, usize) {
     let bytes = release_sets(&sets);
     tracing::warn!(sets = sets.len(), mb = bytes >> 20, "stop: residency sets emptied");
     if !crate::run_guard::tripped() {
-        crate::archive::flush_all();
+        crate::archive::flush_for_shutdown();
     }
     drained
 }

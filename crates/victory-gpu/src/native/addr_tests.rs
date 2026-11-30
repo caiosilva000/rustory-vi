@@ -344,6 +344,81 @@ fn computed_addresses_wrap_only_the_mapped_window_of_a_large_pool() {
     assert_eq!(t.host.backend.memory_usage().title_buffers, wrapped);
 }
 
+#[test]
+fn computed_addresses_migrate_live_heap_descriptors_without_duplicating_window_memory() {
+    if title().is_none() {
+        return;
+    }
+    let metal = Metal::new().unwrap().with_heap_sets().with_bounded_title_buffers(true);
+    let mut t = Title::new(metal, Arc::new(PoolTable::default()));
+    let window = addr::WINDOW as usize;
+    let window_start = 2 * window;
+    let len = 4 * window;
+    let mem = Alias::new(len).unwrap();
+    let info = PoolInfo { id: 1, base: mem.primary as usize, len, memory_entry: None };
+    let f = Fixture { mem, info };
+    let m = t.host.memory();
+    m.pool_created(&f.info);
+    m.mapped(VA_A as usize, 0x8_0000, &f.info, window_start + 0x2_0000);
+    m.mapped(VA_B as usize, 0x2_0000, &f.info, window_start);
+
+    // Mirror a descriptor heap buffer entry inside window 2 (`[window_start..window_start+16 MiB]`),
+    // keeping that 16 MiB wrap referenced inside the descriptor heap across a GPU submission.
+    let mut slots = vec![0u32; 8 * 2];
+    let hstart = slots.as_mut_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, hstart, 2).unwrap();
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+    let mut d = [0u32; 16];
+    (d[1], d[6], d[8]) = (1, 64, 1);
+    let src_va = VA_A;
+    (d[10], d[11]) = (src_va as u32, (src_va >> 32) as u32);
+    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &resource, &d, hstart);
+    let mut uav = d;
+    (uav[4], uav[6]) = (64, 0);
+    let out_va = VA_A + 0x4_0000;
+    (uav[10], uav[11]) = (out_va as u32, (out_va >> 32) as u32);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &uav, hstart + 32);
+    assert!(t.host.mirror(hstart).unwrap() && t.host.mirror(hstart + 32).unwrap());
+    assert_eq!(t.host.backend.memory_usage().title_buffers, 16 << 20);
+
+    // Run a descriptor-heap dispatch so `heap.set` holds the 16 MiB buffer on the GPU.
+    let (src_at, dst_at) = (window_start + 0x2_0000, window_start + 0x6_0000);
+    f.put(src_at, &(0..64u32).collect::<Vec<_>>());
+    let heap_pso = t.host.compute_pipeline(&super::fixture("heap_rw"), [64, 1, 1]).unwrap();
+    let mut hl = NativeList::default();
+    hl.set_heaps(Some(&heap), None);
+    hl.set_compute_pipeline(&heap_pso);
+    hl.set_compute_root_constants(0, &[2, 1]);
+    hl.set_compute_root_table(1, &heap, 0);
+    hl.dispatch(1, 1, 1).unwrap();
+    super::run(&t.host, &[&hl]);
+    assert_eq!(f.get(dst_at, 64), (0..64u32).map(|i| i * 2 + 1).collect::<Vec<_>>());
+
+    // Now trigger the page-table (`WINDOW + PAGE`): the superseded 16 MiB heap wrap must be
+    // migrated onto the new 64 MiB + 64 KiB window and released immediately.
+    f.put(dst_at, &[CANARY; 512]);
+    prepare_computed(&f, src_at, dst_at);
+    f.put(window_start + 0x100, &[0xBEEFu32]);
+    let [a, b] = halves(VA_A);
+    let [c, d_half] = halves(VA_A + 0x4_0000);
+    dispatch(&mut t, &shader(COMPUTED, 4), &[a, b, c, d_half], false);
+    check_computed(&f, src_at, dst_at);
+    let wrapped = addr::WINDOW + addr::PAGE;
+    assert_eq!(t.host.backend.memory_usage().title_buffers, wrapped);
+
+    // And the migrated descriptor heap entry still works after the 16 MiB wrap was dropped.
+    f.put(src_at, &(10..74u32).collect::<Vec<_>>());
+    let mut hl2 = NativeList::default();
+    hl2.set_heaps(Some(&heap), None);
+    hl2.set_compute_pipeline(&heap_pso);
+    hl2.set_compute_root_constants(0, &[3, 0]);
+    hl2.set_compute_root_table(1, &heap, 0);
+    hl2.dispatch(1, 1, 1).unwrap();
+    super::run(&t.host, &[&hl2]);
+    assert_eq!(f.get(dst_at, 64), (10..74u32).map(|i| i * 3).collect::<Vec<_>>());
+}
+
 /// `s_absdiff_i32` on the GPU: |S0 - S1| of the 32-bit (wrapping) difference read as signed,
 /// SCC whether it is not 0 (RDNA2 ISA, SOP2).
 #[test]
