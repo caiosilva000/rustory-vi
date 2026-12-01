@@ -274,6 +274,10 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(key, m)| Job {
+                    #[cfg(target_os = "macos")]
+                    snapshot: None,
+                    #[cfg(target_os = "macos")]
+                    rows: false,
                     key, serial: 1, pools: Arc::new(PoolTable::default()), memory: m.as_ptr() as usize,
                     size: m.len(), format: 28, dimension: Dimension::Tex2d, layout: layout(), last: None,
                     uploaded_mips: 0, partial: false, skip: 0,

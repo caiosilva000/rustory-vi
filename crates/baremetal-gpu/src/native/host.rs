@@ -3042,8 +3042,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return false;
         }
         let views = crate::descriptor::view_records();
-        let (Ok(View::Placed(false, old_res, old_desc)), Ok(View::Placed(false, res, desc))) =
-            (views.get(stamp.record), views.get(record))
+        let (Ok(old_view), Ok(new_view)) = (views.get(stamp.record), views.get(record)) else {
+            return false;
+        };
+        let (View::Placed(false, old_res, old_desc), View::Placed(false, res, desc)) =
+            (old_view.as_ref(), new_view.as_ref())
         else { return false };
         // The placed key also ignores resource-description padding.
         if res[0] <= 1 || res[0] != old_res[0] || res[2..13] != old_res[2..13] || desc[..10] != old_desc[..10] {
