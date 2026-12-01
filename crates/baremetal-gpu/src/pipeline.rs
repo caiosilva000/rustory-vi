@@ -115,14 +115,7 @@ pub(crate) fn read_backs() -> [usize; 3] {
     std::array::from_fn(|i| READ_BACK[i].load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// How many containers the shaders hold in memory, and their bytes.
-#[cfg(target_os = "macos")]
-pub(crate) fn containers_held() -> (usize, usize) {
-    let [gc, gb, cc, cb] = held_by_kind();
-    (gc + cc, gb + cb)
-}
-
-/// The same, as `[graphics count, graphics bytes, compute count, compute bytes]`.
+/// How many containers the shaders hold in memory, and their bytes, as `[graphics count, graphics bytes, compute count, compute bytes]`.
 #[cfg(target_os = "macos")]
 pub(crate) fn held_by_kind() -> [usize; 4] {
     std::array::from_fn(|i| HELD[i].load(std::sync::atomic::Ordering::Relaxed))
