@@ -1075,6 +1075,7 @@ fn submit_now(queue: This, lists: &Lists) {
         let finished = worker.and_then(ProbeWorker::take_finished);
         let hand_over = worker.is_some_and(ProbeWorker::idle);
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
+            let _t = Timer::new(Metric::SyncJobs);
             if super::textures::barrier_ownership() {
                 drain_barrier_owned(t);
                 for key in t.host.take_gpu_written() {
@@ -1116,7 +1117,11 @@ fn submit_now(queue: This, lists: &Lists) {
             let timer = Timer::new(Metric::SyncProbe);
             let results = super::textures::read_probes(probes);
             drop(timer);
-            let extra = with_title_kind(Metric::HoldSync, |t| t.apply_probes(results)).unwrap_or_default();
+            let extra = with_title_kind(Metric::HoldSync, |t| {
+                let _t = Timer::new(Metric::SyncApplyProbes);
+                t.apply_probes(results)
+            })
+            .unwrap_or_default();
             let mut keys: std::collections::HashSet<_> = jobs.iter().map(|j| j.key).collect();
             jobs.extend(extra.into_iter().filter(|j| keys.insert(j.key)));
         }
@@ -1125,7 +1130,10 @@ fn submit_now(queue: This, lists: &Lists) {
             let prepare = Timer::new(Metric::SyncPrepare);
             let prepared = super::textures::prepare(&batch);
             drop(prepare);
-            with_title_kind(Metric::HoldSync, |t| t.sync_apply(prepared));
+            with_title_kind(Metric::HoldSync, |t| {
+                let _t = Timer::new(Metric::SyncUpload);
+                t.sync_apply(prepared)
+            });
         }
     }
     with_title_kind(Metric::HoldSubmit, |t| {
@@ -1147,7 +1155,10 @@ fn submit_now(queue: This, lists: &Lists) {
             t.let_named_go(named);
             return;
         }
-        let segments = segments(t);
+        let segments = {
+            let _t = Timer::new(Metric::SubmitPrepTitle);
+            segments(t)
+        };
         if unlocked {
             t.submit_synced(queue as usize, segments);
         } else {
