@@ -1301,6 +1301,22 @@ impl ResourceBackend for Metal {
                 v.mips, v.slices
             ));
         };
+        if format == source
+            && title_format == t.format
+            && matches!(
+                ty,
+                MTLTextureType::Type1D
+                    | MTLTextureType::Type2D
+                    | MTLTextureType::Type2DArray
+                    | MTLTextureType::Type3D
+            )
+            && levels.location == 0
+            && levels.length == t.tex.mipmapLevelCount()
+            && layers.location == 0
+            && layers.length == slices
+        {
+            return Ok(Texture { tex: t.tex.clone(), format: title_format });
+        }
         // SAFETY: the ranges are inside the texture.
         let tex = unsafe {
             t.tex

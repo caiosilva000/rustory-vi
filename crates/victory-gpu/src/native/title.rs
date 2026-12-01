@@ -240,6 +240,10 @@ pub struct Title<B: PresentBackend> {
     pub(super) blank_cursor: usize,
     /// Reusable scratch buffer for hot-texture probes (avoids per-submission allocations).
     pub(super) probe_buf: Vec<u8>,
+    /// Reusable scratch buffers for `give_up_covered` and `keep_to_budget`.
+    pub(super) covered_scratch: Vec<usize>,
+    pub(super) budget_keys_scratch: Vec<usize>,
+    pub(super) budget_cand_scratch: Vec<(usize, u64, u64)>,
     /// Where `Present` shows frames, if the app gave a layer.
     pub(super) surface: Option<Rc<B::Surface>>,
     /// Title textures no view has named yet.
@@ -304,6 +308,9 @@ impl<B: PresentBackend> Title<B> {
             blank_keys: Vec::new(),
             blank_cursor: 0,
             probe_buf: Vec::new(),
+            covered_scratch: Vec::new(),
+            budget_keys_scratch: Vec::new(),
+            budget_cand_scratch: Vec::new(),
             surface: None,
             pending: HashMap::new(),
             placed: Default::default(),

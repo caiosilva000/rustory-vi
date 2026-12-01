@@ -252,6 +252,8 @@ pub struct TitleView {
 #[derive(Default)]
 pub struct Shown {
     of: std::collections::HashMap<usize, usize>,
+    /// Live entry counts per resource so `shows_texture` is O(1) and stale `entries` are pruned.
+    of_counts: std::collections::HashMap<usize, usize>,
     entries: std::collections::HashMap<usize, Vec<usize>>,
     /// The entries cleared when a texture was released, by its object's address.
     gone: std::collections::HashMap<usize, Vec<usize>>,
@@ -260,6 +262,22 @@ pub struct Shown {
     /// Secondary index (`resource -> [index]`) so `take_awaiting` runs in O(awaiting) instead of
     /// scanning the whole map on every bulk realization.
     waiting_entries: std::collections::HashMap<usize, Vec<usize>>,
+}
+
+impl Shown {
+    fn decrement_of_count(
+        of_counts: &mut std::collections::HashMap<usize, usize>,
+        entries: &mut std::collections::HashMap<usize, Vec<usize>>,
+        resource: usize,
+    ) {
+        if let Some(count) = of_counts.get_mut(&resource) {
+            *count -= 1;
+            if *count == 0 {
+                of_counts.remove(&resource);
+                entries.remove(&resource);
+            }
+        }
+    }
 }
 
 impl<B: GraphicsBackend> NativeHeap<B> {
@@ -309,24 +327,33 @@ impl<B: GraphicsBackend> NativeHeap<B> {
 
     /// Entry `index` now shows title texture `resource` (`None`: a buffer or a sampler).
     pub fn shows(&self, index: usize, resource: Option<usize>) {
-        let Shown { of, entries, waiting, .. } = &mut *self.images.borrow_mut();
+        let Shown { of, of_counts, entries, waiting, .. } = &mut *self.images.borrow_mut();
         waiting.remove(&index);
         match resource {
             Some(r) => {
-                if of.insert(index, r) != Some(r) {
+                let prev = of.insert(index, r);
+                if prev != Some(r) {
+                    if let Some(old) = prev {
+                        Shown::decrement_of_count(of_counts, entries, old);
+                    }
+                    *of_counts.entry(r).or_default() += 1;
                     entries.entry(r).or_default().push(index);
                 }
             }
             None => {
-                of.remove(&index);
+                if let Some(old) = of.remove(&index) {
+                    Shown::decrement_of_count(of_counts, entries, old);
+                }
             }
         }
     }
 
     /// Entry `index` was cleared while waiting for unrealized (evicted or deferred) texture `resource`.
     pub fn awaits(&self, index: usize, resource: usize) {
-        let Shown { of, waiting, waiting_entries, .. } = &mut *self.images.borrow_mut();
-        of.remove(&index);
+        let Shown { of, of_counts, entries, waiting, waiting_entries, .. } = &mut *self.images.borrow_mut();
+        if let Some(old) = of.remove(&index) {
+            Shown::decrement_of_count(of_counts, entries, old);
+        }
         if waiting.insert(index, resource) != Some(resource) {
             waiting_entries.entry(resource).or_default().push(index);
         }
@@ -334,8 +361,7 @@ impl<B: GraphicsBackend> NativeHeap<B> {
 
     /// Whether an entry shows title texture `resource`.
     pub fn shows_texture(&self, resource: usize) -> bool {
-        let Shown { of, entries, .. } = &*self.images.borrow();
-        entries.get(&resource).is_some_and(|e| e.iter().any(|i| of.get(i) == Some(&resource)))
+        self.images.borrow().of_counts.contains_key(&resource)
     }
 
     /// Whether `index` currently shows title texture `resource`.
@@ -356,7 +382,8 @@ impl<B: GraphicsBackend> NativeHeap<B> {
 
     /// The entries that show title texture `resource`, which they stop showing.
     pub fn take_entries(&self, resource: usize) -> Vec<usize> {
-        let Shown { of, entries, gone, .. } = &mut *self.images.borrow_mut();
+        let Shown { of, of_counts, entries, gone, .. } = &mut *self.images.borrow_mut();
+        of_counts.remove(&resource);
         let mut listed = entries.remove(&resource).unwrap_or_default();
         listed.retain(|i| of.get(i) == Some(&resource));
         listed.sort_unstable();
@@ -1078,11 +1105,22 @@ struct State<B: GraphicsBackend> {
     draw: DrawState,
 }
 
+/// Descriptor-table spans grouped by `(heap_ptr, heap, intervals)` for a [`ListTableSummary`].
+pub type HeapIntervals<B> = Vec<(usize, Rc<NativeHeap<B>>, Vec<(usize, usize)>)>;
+
+/// Memoized descriptor-table spans and heap-indexing shader info for a sealed or held [`NativeList`].
+pub struct ListTableSummary<B: GraphicsBackend> {
+    pub cmd_len: usize,
+    pub heaps: HeapIntervals<B>,
+    pub heap_indexing: Option<Rc<str>>,
+}
+
 pub struct NativeList<B: GraphicsBackend> {
     pub(super) cmds: Vec<Cmd<B>>,
     /// Pass-trace lines (`VICTORY_TRACE_PASSES`), each with the command count when it was recorded;
     /// empty unless the trace's window is open.
     pub(super) notes: Vec<(usize, String)>,
+    pub(super) summary: std::cell::RefCell<Option<Rc<ListTableSummary<B>>>>,
     state: State<B>,
 }
 
@@ -1122,6 +1160,7 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
         NativeList {
             cmds: Vec::new(),
             notes: Vec::new(),
+            summary: std::cell::RefCell::new(None),
             state: State {
                 compute: None,
                 graphics: None,
@@ -1169,6 +1208,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         NativeList {
             cmds: std::mem::take(&mut self.cmds),
             notes: std::mem::take(&mut self.notes),
+            summary: std::cell::RefCell::new(self.summary.borrow_mut().take()),
             ..NativeList::default()
         }
     }
@@ -1178,6 +1218,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         NativeList {
             cmds: self.cmds.clone(),
             notes: self.notes.clone(),
+            summary: std::cell::RefCell::new(self.summary.borrow().clone()),
             ..NativeList::default()
         }
     }
@@ -1345,6 +1386,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         if indirect.is_none() && groups.contains(&0) {
             return Ok(());
         }
+        *self.summary.borrow_mut() = None;
         self.cmds.push(Cmd::Dispatch {
             pso,
             root: self.state.compute_root.clone(),
@@ -1679,6 +1721,7 @@ impl<B: GraphicsBackend> NativeList<B> {
             .graphics
             .clone()
             .ok_or("draw without a graphics pipeline")?;
+        *self.summary.borrow_mut() = None;
         self.cmds.push(Cmd::Draw {
             pso,
             binding: self.state.graphics_binding.clone(),

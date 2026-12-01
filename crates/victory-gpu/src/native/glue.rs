@@ -1207,7 +1207,7 @@ fn words_to_record(words: [u32; 3]) -> [u8; 12] {
 
 fn mirror_entry(t: &mut MetalTitle, handle: u64) {
     let view = crate::descriptor::view(handle);
-    mirror_entry_with(t, handle, None, view);
+    mirror_entry_with(t, handle, None, view, None);
 }
 
 fn mirror_entry_with(
@@ -1215,16 +1215,20 @@ fn mirror_entry_with(
     handle: u64,
     record: Option<[u8; 12]>,
     view: Option<crate::descriptor::View>,
+    mut precomputed_key: Option<usize>,
 ) {
-    let mut precomputed_key = None;
     match &view {
         // A texture the title placed in its own memory has no resource object: the host
         // makes one the first time a view names it.
         Some(crate::descriptor::View::Placed(unordered, res, d)) if res[0] > 1 => {
             let address = u64::from(d[10]) | u64::from(d[11]) << 32;
-            let key = super::textures::placed_key(address, &res);
+            let key = match precomputed_key {
+                Some(k) => k,
+                None => super::textures::placed_key(address, &res),
+            };
             precomputed_key = Some(key);
             if !t.host.knows(key)
+                && !t.has_pending(key)
                 && let Some(info) = crate::resource::placed_info(address, &res)
                 && let Some((pool, _)) = t.host.memory().resolve(address, 1)
             {
@@ -1238,6 +1242,8 @@ fn mirror_entry_with(
                         t.name_for_view(key);
                     }
                 }
+            } else if *unordered && !t.host.knows(key) {
+                t.realize(key);
             }
         }
         // A view of a texture object that no list has used yet.
@@ -1258,7 +1264,12 @@ fn mirror_entry_with(
 }
 
 /// Fast path from [`crate::descriptor::record`]: avoids re-locking `VIEWS` and re-cloning `View`.
-pub(crate) fn mirror_recorded(handle: u64, words: [u32; 3], view: crate::descriptor::View) {
+pub(crate) fn mirror_recorded(
+    handle: u64,
+    words: [u32; 3],
+    view: crate::descriptor::View,
+    placed_key: Option<usize>,
+) {
     let shader_visible = HEAPS
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -1269,7 +1280,7 @@ pub(crate) fn mirror_recorded(handle: u64, words: [u32; 3], view: crate::descrip
     }
     let record = words_to_record(words);
     let call = matches!(view, crate::descriptor::View::Placed(false, ..)).then_some(TitleLockCall::PlacedSrv);
-    with_timed_title(call, |t| mirror_entry_with(t, handle, Some(record), Some(view)));
+    with_timed_title(call, |t| mirror_entry_with(t, handle, Some(record), Some(view), placed_key));
 }
 
 /// The title wrote a view at `handle` (the call `descriptor::mirror` is on Windows).

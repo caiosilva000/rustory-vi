@@ -3816,3 +3816,113 @@ fn short_image_get_dimensions_recognizes_height_and_zero_test() {
         "without mip BFE, 4-dword load must not classify as short_image"
     );
 }
+
+/// Compressed pixel exports can drop an overwritten register's dead half when that half only
+/// holds an unused first half of an f16 interpolation (e.g. `v_interp_p1ll_f16` followed by
+/// `v_fma_mixlo_f16`), while uncompressed exports reading the missing half stay refused.
+#[test]
+fn compressed_color_export_drops_unwritten_first_interpolation_half() {
+    let inputs = vec![PsInput {
+        usage: Usage::Generic,
+        row: 0,
+        mask: 1,
+        attr: 0,
+        flat: false,
+        fp16: true,
+        pack2: false,
+        row2: 0,
+    }];
+    let sig_in = vec![SigElement {
+        half: true,
+        ..sig_el("TEXCOORD", 0, 0, 9, 0, Some(0), 4)
+    }];
+    let code = |compr: bool| {
+        vec![
+            0xD742_0002u32,
+            0x0002_0000, // v_interp_p1ll_f16 v2, v0, attr0.x
+            0xD75A_0003,
+            0x040A_0200, // v_interp_p2_f16 v3, v1, attr0.x, v2
+            0xCC21_0002,
+            0x0A01_E503, // v_fma_mixlo_f16 v2, sel_lo(v3), 1.0, 0 (high half keeps first interp)
+            0xF800_180F | (u32::from(compr) << 10),
+            0x0302_0302, // exp mrt0, v2, v3, v2, v3 [compr] done vm
+            0xBF81_0000, // s_endpgm
+        ]
+    };
+    for wave32_host in [false, true] {
+        lower_ps(
+            &code(true),
+            true,
+            vec![],
+            inputs.clone(),
+            1 << 1,
+            0,
+            sig_in.clone(),
+            wave32_host,
+        )
+        .unwrap_or_else(|e| panic!("compressed wave32_host={wave32_host}: {e}"));
+    }
+    let err = lower_ps(&code(false), true, vec![], inputs, 1 << 1, 0, sig_in, false)
+        .err()
+        .expect("uncompressed export reading first interpolation half must stay refused")
+        .to_string();
+    assert!(err.contains("the first half of an interpolation"), "{err}");
+}
+
+/// Inside an enclosing outer loop (`on_cycle(b) == true`), `unneeded_edges` still drops an
+/// inactive `EXEC == 0` skip edge across a forward dominated block (`same_visit(b, bb)`),
+/// while an active skip or unresolved cross-edge mask stays handled soundly.
+#[test]
+fn loop_enclosed_dominated_join_unneeded_edges_drop_inactive_smem_arm() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let program = |empty_skip: bool| {
+        let mut code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xBE87_0380, // s_mov_b32 s7, 0 (outer loop counter)
+            // LOOP (idx 5):
+            0xBE8E_0380, // s_mov_b32 s14, 0
+            0xD4C4_006A,
+            0x0002_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+            0xBE8D_3C6A, // s_and_saveexec_b32 s13, vcc_lo
+            0xBF06_807E, // s_cmp_eq_u32 exec_lo, 0
+        ];
+        if empty_skip {
+            code.push(0xBF85_0003); // s_cbranch_scc1 SKIP
+        } else {
+            code.push(0xBF84_0003); // s_cbranch_scc0 SKIP (live Smem!)
+        }
+        code.extend([
+            0xD4C4_000E,
+            0x0002_0088, // v_cmp_gt_u32 s14, 8, v0
+            0xBF82_0002, // s_branch JOIN
+            // SKIP: assign s14 = s8 (Smem buffer dword 0) on empty_skip edge:
+            0xBE8E_0308, // s_mov_b32 s14, s8
+            0xBF82_0000, // s_branch JOIN
+            // JOIN (no direct reads here; forward branch into dominated BB):
+            0xBF06_8007, // s_cmp_eq_u32 s7, 0
+            0xBF84_0001, // s_cbranch_scc0 NEXT (skips BB uniformly when s7 != 0)
+            0xBF80_0000, // s_nop 0
+            // NEXT (dominated by JOIN inside LOOP, bb != b):
+            0x877E_7E0E, // s_and_b32 exec_lo, s14, exec_lo
+            0x7E00_0281, // v_mov_b32 v0, 1
+            0x887E_0D7E, // s_or_b32 exec_lo, exec_lo, s13
+            0xE070_0000,
+            0x8002_0100, // buffer_store_dword v0, off, s[8:11], 0
+            0x8007_8107, // s_add_u32 s7, s7, 1
+            0xBF0A_8207, // s_cmp_lt_u32 s7, 2
+            0xBF85_FFEA, // s_cbranch_scc1 LOOP (-22 dwords from next PC 0x70 -> 0x14)
+            0xBF81_0000, // s_endpgm
+        ]);
+        let table = [fspx_resource(3, 3, 0, 0, 4, 0)];
+        let part = fspx(&bytes_of(&code), 5 << 1, [1, 1, 1], true, &table);
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    };
+    translate_with(&program(true), Options::default())
+        .expect("loop-enclosed dominated unneeded edge drops dead Smem skip cleanly");
+    assert!(
+        translate_with(&program(false), Options::default()).is_err(),
+        "live Smem edge inside loop-enclosed join must stay refused"
+    );
+}

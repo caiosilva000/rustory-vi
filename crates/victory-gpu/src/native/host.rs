@@ -98,6 +98,13 @@ pub struct NativeHost<B: GraphicsBackend> {
     pending_textures: RefCell<std::collections::HashSet<usize>>,
     /// Scratch buffer reused across `remirror_tables` calls to avoid per-draw heap allocations.
     remirror_scratch: RefCell<Vec<u8>>,
+    remirror_uncovered: RefCell<Vec<(usize, usize)>>,
+    remirror_changed: RefCell<Vec<(u64, usize, [u8; 12])>>,
+    remirror_records: RefCell<Vec<[u8; 12]>>,
+    remirror_resolved: RefCell<Vec<(Option<crate::descriptor::View>, Option<usize>)>>,
+    named_refs_scratch: RefCell<Vec<(u32, u32)>>,
+    /// Cached backend texture views per resource (`(is_depth_twin, ViewDesc, Rc<Texture>)`).
+    srv_views: SrvViewCache<B::Texture>,
     /// Textures a heap entry showed through an unordered access view: what a shader may write,
     /// so the host texture may hold what title memory does not and is never given up.
     unordered: RefCell<std::collections::HashSet<usize>>,
@@ -164,7 +171,32 @@ impl<B: GraphicsBackend> Default for Contract<B> {
     }
 }
 
-/// What one command resolved to: title addresses are made into buffers here, kept alive until the
+/// Per-submission deduplicated `(heap_ptr, sorted disjoint [start, end))` spans for
+/// `remirror_tables` (small linear vec avoids `HashMap` hashing for 1–4 active heaps).
+#[derive(Default)]
+struct CheckedTables(Vec<(usize, Vec<(usize, usize)>)>);
+
+impl CheckedTables {
+    fn intervals_mut(&mut self, heap_ptr: usize) -> &mut Vec<(usize, usize)> {
+        if let Some(idx) = self.0.iter().position(|&(k, _)| k == heap_ptr) {
+            return &mut self.0[idx].1;
+        }
+        self.0.push((heap_ptr, Vec::new()));
+        let last = self.0.len() - 1;
+        &mut self.0[last].1
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    fn get(&self, heap_ptr: &usize) -> Option<&Vec<(usize, usize)>> {
+        self.0
+            .iter()
+            .find(|(k, _)| k == heap_ptr)
+            .map(|(_, intervals)| intervals)
+    }
+}
+
+/// Scratch buffer reused across `remirror_tables` calls to avoid per-draw heap allocations.
+type SrvViewCache<Tex> = RefCell<HashMap<usize, Vec<(bool, ViewDesc, Rc<Tex>)>>>;
 /// submission has been handed over.
 struct Prep<B: GraphicsBackend> {
     root: RootArgs,
@@ -279,6 +311,12 @@ impl<B: GraphicsBackend> NativeHost<B> {
             deferred: Default::default(),
             pending_textures: Default::default(),
             remirror_scratch: Default::default(),
+            remirror_uncovered: Default::default(),
+            remirror_changed: Default::default(),
+            remirror_records: Default::default(),
+            remirror_resolved: Default::default(),
+            named_refs_scratch: Default::default(),
+            srv_views: Default::default(),
             unordered: Default::default(),
         }
     }
@@ -1425,6 +1463,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
     /// name the next object at this address, of a format the view cannot be made over.
     pub fn release_resource(&self, key: usize) {
         self.forget_marks(key);
+        self.srv_views.borrow_mut().remove(&key);
         let removed = self.resources.borrow_mut().remove(&key);
         if removed.is_some() {
             self.resources_epoch.set(self.resources_epoch.get() + 1);
@@ -1518,22 +1557,66 @@ impl<B: GraphicsBackend> NativeHost<B> {
         }
     }
 
+    fn table_summary_of(&self, list: &NativeList<B>) -> Rc<super::list::ListTableSummary<B>> {
+        if let Some(summary) = &*list.summary.borrow()
+            && summary.cmd_len == list.cmds.len()
+        {
+            return summary.clone();
+        }
+        let mut heaps: super::list::HeapIntervals<B> = Vec::new();
+        let mut unused = Vec::new();
+        let mut heap_indexing: Option<Rc<str>> = None;
+        for cmd in &list.cmds {
+            let (root, binding) = match cmd {
+                Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
+                Cmd::Draw { root, binding, .. } => (root, binding.as_deref()),
+                _ => continue,
+            };
+            if heap_indexing.is_none()
+                && let Some(b) = binding
+                && (b.heap_textures || b.ps.as_ref().is_some_and(|ps| ps.heap_textures))
+            {
+                heap_indexing = Some(b.name.clone());
+            }
+            for (slot, r) in root.iter().enumerate() {
+                let Some(Root::Table(h, at)) = r else { continue };
+                if h.kind != HeapKind::Resource {
+                    continue;
+                }
+                let span = Self::table_span(h, slot, *at, binding);
+                if span.is_empty() {
+                    continue;
+                }
+                let ptr = Rc::as_ptr(h) as usize;
+                let intervals = match heaps.iter().position(|(p, _, _)| *p == ptr) {
+                    Some(i) => &mut heaps[i].2,
+                    None => {
+                        heaps.push((ptr, h.clone(), Vec::new()));
+                        let last = heaps.len() - 1;
+                        &mut heaps[last].2
+                    }
+                };
+                Self::take_uncovered_table_spans(intervals, span.start, span.end, &mut unused);
+            }
+        }
+        let summary = Rc::new(super::list::ListTableSummary {
+            cmd_len: list.cmds.len(),
+            heaps,
+            heap_indexing,
+        });
+        *list.summary.borrow_mut() = Some(summary.clone());
+        summary
+    }
+
     /// The name of the first pipeline among `lists`' draws and dispatches whose shader indexes the
     /// resource heap directly to access textures: its tables do not enumerate those views.
     pub(crate) fn heap_indexing_shader<'a>(&self, lists: impl Iterator<Item = &'a NativeList<B>>) -> Option<Rc<str>>
     where
         B: 'a,
     {
-        for cmd in lists.flat_map(|l| &l.cmds) {
-            let binding = match cmd {
-                Cmd::Dispatch { pso, .. } => pso.binding.as_ref(),
-                Cmd::Draw { binding, .. } => binding.as_deref(),
-                _ => continue,
-            };
-            if let Some(b) = binding
-                && (b.heap_textures || b.ps.as_ref().is_some_and(|ps| ps.heap_textures))
-            {
-                return Some(b.name.clone());
+        for list in lists {
+            if let Some(name) = &self.table_summary_of(list).heap_indexing {
+                return Some(name.clone());
             }
         }
         None
@@ -1646,15 +1729,16 @@ impl<B: GraphicsBackend> NativeHost<B> {
         let Some((heap, index)) = found else {
             return Ok(false);
         };
+        let resources = self.resources.borrow();
         if heap.kind == HeapKind::Resource
             && let Some(strides) = &*heap.strides.borrow()
         {
-            strides.write_at(index, &[self.stride_word(view.as_ref())]);
+            strides.write_at(index, &[Self::stride_word_in(view.as_ref(), &resources)]);
         }
         if heap.kind == HeapKind::Resource
             && let Some(addresses) = &*heap.addresses.borrow()
         {
-            addresses.write_at(4 * index, &self.address_words(view.as_ref()));
+            addresses.write_at(4 * index, &Self::address_words_in(view.as_ref(), &resources));
         }
         let Some(view) = view else {
             // Emptied (by the title's stores): not mirrored any more, so a submission does not
@@ -1663,7 +1747,6 @@ impl<B: GraphicsBackend> NativeHost<B> {
             return Ok(false);
         };
         let record_bytes = passed_record.unwrap_or_else(|| record_at(handle));
-        let resources = self.resources.borrow();
         let Some(decoded) = super::descriptors::decode_with_key(&view, &resources, precomputed_key) else {
             return Ok(false);
         };
@@ -1811,16 +1894,32 @@ impl<B: GraphicsBackend> NativeHost<B> {
                     (Some((first, count)), Some(format)) if count > 0 => {
                         let (dropped, host_mips) = self.dropped.borrow().get(&resource).copied().unwrap_or((0, 0));
                         let mips = super::textures::host_mip_range(first as usize, count as usize, dropped, host_mips);
-                        let v = self.backend.create_texture_view(
-                            tex,
-                            &ViewDesc {
-                                format,
-                                mips,
-                                slices: slices.map_or((0, usize::MAX), |(first, count)| {
-                                    (first as usize, count as usize)
-                                }),
-                            },
-                        )?;
+                        let view_desc = ViewDesc {
+                            format,
+                            mips,
+                            slices: slices.map_or((0, usize::MAX), |(first, count)| {
+                                (first as usize, count as usize)
+                            }),
+                        };
+                        let is_twin = twin.is_some();
+                        let cached = self.srv_views.borrow().get(&resource).and_then(|entries| {
+                            entries
+                                .iter()
+                                .find(|(t, d, _)| *t == is_twin && *d == view_desc)
+                                .map(|(_, _, cached_tex)| cached_tex.clone())
+                        });
+                        let v = match cached {
+                            Some(v) => v,
+                            None => {
+                                let created = Rc::new(self.backend.create_texture_view(tex, &view_desc)?);
+                                self.srv_views
+                                    .borrow_mut()
+                                    .entry(resource)
+                                    .or_default()
+                                    .push((is_twin, view_desc, created.clone()));
+                                created
+                            }
+                        };
                         heap.clear_pool_slot(index);
                         self.backend.write_texture(&heap.heap, index, &v, 0.0);
                     }
@@ -1875,7 +1974,8 @@ impl<B: GraphicsBackend> NativeHost<B> {
     /// shortcut: a shader that indexes the descriptor heap itself, and pixel shader writes, are
     /// not seen; add them when a title texture needs it.
     fn note_written(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
-        let mut refs = Vec::new();
+        let mut refs = std::mem::take(&mut *self.named_refs_scratch.borrow_mut());
+        refs.clear();
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             if h.kind != HeapKind::Resource {
@@ -1884,21 +1984,27 @@ impl<B: GraphicsBackend> NativeHost<B> {
             self.collect_table_view_refs(h, Self::table_span(h, slot, *at, binding), &mut refs);
         }
         if refs.is_empty() {
+            *self.named_refs_scratch.borrow_mut() = refs;
             return;
         }
         refs.sort_unstable();
         refs.dedup();
         let mut written = Vec::new();
-        crate::descriptor::visit_view_refs(&refs, |view| {
+        crate::descriptor::visit_view_refs_with_key(&refs, |view, placed_key| {
             match view {
                 crate::descriptor::View::Unordered(r, ..) => written.push(*r),
                 crate::descriptor::View::Placed(true, res, d) if res[0] > 1 => {
-                    let address = u64::from(d[10]) | u64::from(d[11]) << 32;
-                    written.push(super::textures::placed_key(address, res));
+                    let key = placed_key.unwrap_or_else(|| {
+                        let address = u64::from(d[10]) | u64::from(d[11]) << 32;
+                        super::textures::placed_key(address, res)
+                    });
+                    written.push(key);
                 }
                 _ => {}
             }
         });
+        refs.clear();
+        *self.named_refs_scratch.borrow_mut() = refs;
         if written.is_empty() {
             return;
         }
@@ -1953,53 +2059,57 @@ impl<B: GraphicsBackend> NativeHost<B> {
         B: 'a,
     {
         use crate::descriptor::View;
-        struct HeapSpans<'h, B: GraphicsBackend> {
-            heap: &'h NativeHeap<B>,
-            intervals: Vec<(usize, usize)>,
-        }
-        let mut by_heap: HashMap<usize, HeapSpans<'_, B>> = HashMap::new();
+        let mut by_heap: super::list::HeapIntervals<B> = Vec::new();
         let mut unused = Vec::new();
-        for cmd in lists.flat_map(|l| &l.cmds) {
-            let (root, binding) = match cmd {
-                Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
-                Cmd::Draw { root, binding, .. } => (root, binding.as_deref()),
-                _ => continue,
-            };
-            for (slot, r) in root.iter().enumerate() {
-                let Some(Root::Table(h, at)) = r else { continue };
-                if h.kind != HeapKind::Resource {
-                    continue;
+        for list in lists {
+            let summary = self.table_summary_of(list);
+            for (ptr, heap, list_intervals) in &summary.heaps {
+                let target = match by_heap.iter().position(|(p, _, _)| p == ptr) {
+                    Some(i) => &mut by_heap[i].2,
+                    None => {
+                        if list_intervals.len() == 1 {
+                            by_heap.push((*ptr, heap.clone(), list_intervals.clone()));
+                            continue;
+                        }
+                        by_heap.push((*ptr, heap.clone(), Vec::new()));
+                        let last = by_heap.len() - 1;
+                        &mut by_heap[last].2
+                    }
+                };
+                for &(start, end) in list_intervals {
+                    Self::take_uncovered_table_spans(target, start, end, &mut unused);
                 }
-                let span = Self::table_span(h, slot, *at, binding);
-                let entry = by_heap
-                    .entry(Rc::as_ptr(h) as usize)
-                    .or_insert_with(|| HeapSpans { heap: h, intervals: Vec::new() });
-                Self::take_uncovered_table_spans(&mut entry.intervals, span.start, span.end, &mut unused);
             }
         }
         if by_heap.is_empty() {
             return std::collections::HashSet::new();
         }
-        let mut refs = Vec::new();
-        for (_, span_group) in by_heap {
-            for (start, end) in span_group.intervals {
-                self.collect_table_view_refs(span_group.heap, start..end, &mut refs);
+        let mut refs = std::mem::take(&mut *self.named_refs_scratch.borrow_mut());
+        refs.clear();
+        for (_, heap, intervals) in by_heap {
+            for (start, end) in intervals {
+                self.collect_table_view_refs(&heap, start..end, &mut refs);
             }
         }
         refs.sort_unstable();
         refs.dedup();
         let mut named = std::collections::HashSet::new();
-        crate::descriptor::visit_view_refs(&refs, |view| {
+        crate::descriptor::visit_view_refs_with_key(&refs, |view, placed_key| {
             match view {
                 View::Shader(r, _) | View::Unordered(r, ..) => {
                     named.insert(*r);
                 }
                 View::Placed(_, res, d) => {
-                    named.insert(super::textures::placed_key(u64::from(d[10]) | u64::from(d[11]) << 32, res));
+                    let key = placed_key.unwrap_or_else(|| {
+                        super::textures::placed_key(u64::from(d[10]) | u64::from(d[11]) << 32, res)
+                    });
+                    named.insert(key);
                 }
                 _ => {}
             }
         });
+        refs.clear();
+        *self.named_refs_scratch.borrow_mut() = refs;
         named
     }
 
@@ -2060,7 +2170,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
         &self,
         root: &[Option<Root<B>>],
         binding: Option<&Binding>,
-        mut checked_tables: Option<&mut HashMap<usize, Vec<(usize, usize)>>>,
+        mut checked_tables: Option<&mut CheckedTables>,
     ) {
         #[cfg(target_os = "macos")]
         let t_remirror = env_set!("VICTORY_TRACE_TITLE_LOCKS").then(std::time::Instant::now);
@@ -2068,7 +2178,10 @@ impl<B: GraphicsBackend> NativeHost<B> {
         let res_gen = self.resources_epoch.get();
         let trace_heap = heap_set_trace().is_some();
         let trace_desc = super::descriptor_trace::on();
-        let mut uncovered_spans = Vec::new();
+        let mut uncovered_spans = std::mem::take(&mut *self.remirror_uncovered.borrow_mut());
+        let mut changed_handles = std::mem::take(&mut *self.remirror_changed.borrow_mut());
+        let mut changed_records = std::mem::take(&mut *self.remirror_records.borrow_mut());
+        let mut resolved_views = std::mem::take(&mut *self.remirror_resolved.borrow_mut());
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             let step = Self::step(h.kind) as usize;
@@ -2083,7 +2196,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
             }
             match checked_tables.as_deref_mut() {
                 Some(seen_spans) if !trace_desc => {
-                    let intervals = seen_spans.entry(Rc::as_ptr(h) as usize).or_default();
+                    let intervals = seen_spans.intervals_mut(Rc::as_ptr(h) as usize);
                     Self::take_uncovered_table_spans(intervals, *at, end, &mut uncovered_spans);
                     if uncovered_spans.is_empty() {
                         continue;
@@ -2099,7 +2212,8 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 }
             }
             for &(scan_start, scan_end) in &uncovered_spans {
-                let mut changed_handles = Vec::new();
+                changed_handles.clear();
+                changed_records.clear();
                 let checked = (scan_end - scan_start) as u64;
                 let byte_len = (scan_end - scan_start) * step;
                 let whole = {
@@ -2136,17 +2250,21 @@ impl<B: GraphicsBackend> NativeHost<B> {
                             continue;
                         }
                         changed_handles.push((handle, index, record));
+                        changed_records.push(record);
                     }
                 }
                 let changed = changed_handles.len() as u64;
-                for (handle, index, record) in changed_handles {
+                crate::descriptor::views_for_records(&changed_records, &mut resolved_views);
+                for (&(handle, index, record), (view, placed_key)) in
+                    changed_handles.iter().zip(resolved_views.drain(..))
+                {
                     // shortcut: views of resources the host has not realized yet are not made here
                     // (`glue::mirror` does that for device writes); such an entry stays as it was.
                     match self.mirror_with_input(
                         handle,
-                        crate::descriptor::view(handle),
+                        view,
                         Some(record),
-                        None,
+                        placed_key,
                     ) {
                         Ok(true) => {}
                         Ok(false) => {
@@ -2167,6 +2285,14 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 }
             }
         }
+        uncovered_spans.clear();
+        changed_handles.clear();
+        changed_records.clear();
+        resolved_views.clear();
+        *self.remirror_uncovered.borrow_mut() = uncovered_spans;
+        *self.remirror_changed.borrow_mut() = changed_handles;
+        *self.remirror_records.borrow_mut() = changed_records;
+        *self.remirror_resolved.borrow_mut() = resolved_views;
         #[cfg(target_os = "macos")]
         record_phase(&EXEC_PHASE_REMIRROR, t_remirror);
     }
@@ -2355,7 +2481,14 @@ impl<B: GraphicsBackend> NativeHost<B> {
 
     /// A heap entry's dword of the view-stride table ([`super::descriptors::stride_word`]).
     fn stride_word(&self, view: Option<&crate::descriptor::View>) -> u32 {
-        view.map_or(0, |v| super::descriptors::stride_word(v, &self.resources.borrow()))
+        Self::stride_word_in(view, &self.resources.borrow())
+    }
+
+    fn stride_word_in(
+        view: Option<&crate::descriptor::View>,
+        resources: &HashMap<usize, Res<Rc<B::Texture>>>,
+    ) -> u32 {
+        view.map_or(0, |v| super::descriptors::stride_word(v, resources))
     }
 
     /// The view-stride table of `heap` (the translator's root SRV `t255`, which a shader that
@@ -2560,11 +2693,18 @@ impl<B: GraphicsBackend> NativeHost<B> {
     /// (dword 0, and dword 1 bits 0-15), a texture view's size fields
     /// ([`crate::descriptor::texture_words`]), zeros for anything else.
     fn address_words(&self, view: Option<&crate::descriptor::View>) -> [u32; 4] {
+        Self::address_words_in(view, &self.resources.borrow())
+    }
+
+    fn address_words_in(
+        view: Option<&crate::descriptor::View>,
+        resources: &HashMap<usize, Res<Rc<B::Texture>>>,
+    ) -> [u32; 4] {
         let Some(view) = view else { return [0; 4] };
         if let Some(words) = crate::descriptor::texture_words(view) {
             return words;
         }
-        match decode(view, &self.resources.borrow()) {
+        match decode(view, resources) {
             Some(Decoded::Buffer { addr, .. }) => [addr as u32, (addr >> 32) as u32 & 0xFFFF, 0, 0],
             _ => [0; 4],
         }
@@ -3080,7 +3220,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
     fn prep(
         &self,
         cmd: &Cmd<B>,
-        checked_tables: Option<&mut HashMap<usize, Vec<(usize, usize)>>>,
+        checked_tables: Option<&mut CheckedTables>,
     ) -> Result<Prep<B>, String> {
         let mut p = Prep {
             root: RootArgs::default(),
@@ -3291,7 +3431,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
         }
         #[cfg(target_os = "macos")]
         let t_prep = phase_trace.then(std::time::Instant::now);
-        let mut checked_tables = HashMap::new();
+        let mut checked_tables = CheckedTables::default();
         let track_spans = !super::descriptor_trace::on();
         for (li, ci, c) in lists
             .iter()
@@ -3877,7 +4017,7 @@ mod tests {
         let mut sw = [0u32; 27];
         (sw[1], sw[2], sw[6], sw[7], sw[8]) = (1, 1, 3, 3, 3);
         let root = vec![Some(Root::Table(Rc::clone(&heap), 0))];
-        let mut checked = HashMap::new();
+        let mut checked = CheckedTables::default();
 
         // First draw checks [0..16): mirrors slot 0 and records interval (0, 16).
         crate::descriptor::create_sampler_x(std::ptr::null(), &sw, heap.start);

@@ -10,14 +10,21 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSString, NSURL};
 use objc2_metal::*;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 const SAVE_EVERY: Duration = Duration::from_secs(10);
+/// Minimum quiet period after the last archive lookup or compile before background checkpointing
+/// runs `serializeToURL`, preventing `serializeToURL` from stalling active draw/compute PSO lookups.
+const IDLE_QUIET: Duration = Duration::from_secs(4);
 /// Maximum time dirty pipelines wait for an idle compiler window before checkpointing anyway so a
 /// continuous world-entry compile burst never loses minutes of compiled binaries.
 const MAX_SAVE_DEFER: Duration = Duration::from_secs(20);
+/// Multi-hundred-MB slots (`> MAX_SHUTDOWN_SAVE_BYTES`, e.g. compute archives) take `4–5+ s` in
+/// `serializeToURL` and freeze concurrent `FailOnBinaryArchiveMiss` calls, so defer them longer
+/// during active frame bursts before forcing a checkpoint.
+const MAX_LARGE_SAVE_DEFER: Duration = Duration::from_secs(120);
 
 static ARCHIVES: Mutex<Vec<Weak<Archive>>> = Mutex::new(Vec::new());
 /// Archiving and pipeline compilation call the same Metal compiler service. Keep compilation
@@ -96,6 +103,7 @@ struct ArchiveSlot {
     serialized_staged: AtomicUsize,
     /// Dedicated writer lock so each archive file serializes independently under `archive.save`.
     writing: Mutex<()>,
+    dirty_since: Mutex<Option<Instant>>,
 }
 
 // SAFETY: Metal's devices, descriptors, and binary archives are thread-safe under our slot lock.
@@ -115,7 +123,21 @@ impl ArchiveSlot {
             serialized: AtomicU32::new(0),
             serialized_staged: AtomicUsize::new(0),
             writing: Mutex::new(()),
+            dirty_since: Mutex::new(None),
         })
+    }
+
+    fn save_defer(&self) -> Duration {
+        let disk_bytes = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        Self::save_defer_for_bytes(disk_bytes)
+    }
+
+    fn save_defer_for_bytes(disk_bytes: u64) -> Duration {
+        if disk_bytes > MAX_SHUTDOWN_SAVE_BYTES {
+            MAX_LARGE_SAVE_DEFER
+        } else {
+            MAX_SAVE_DEFER
+        }
     }
 
     fn lookup<T>(&self, lookup: impl FnOnce(&NSArray<ProtocolObject<dyn MTLBinaryArchive>>) -> T) -> T {
@@ -247,6 +269,12 @@ impl ArchiveSlot {
         let initial_from_disk = self.path.exists()
             && std::fs::copy(&self.path, &base_tmp).is_ok()
             && load_archive_checked(&self.dev, &base_tmp, &trial_tmp, serialize).is_some();
+        if self.path.exists() && !initial_from_disk {
+            tracing::warn!(
+                path = %self.path.display(),
+                "metal: existing pipeline archive failed serialize validation during recovery; rebuilding from staged pipelines"
+            );
+        }
         let mut good = if initial_from_disk {
             load_raw_archive(&self.dev, &base_tmp)
         } else {
@@ -405,14 +433,25 @@ pub(crate) struct Archive {
     render: ArchiveSlot,
     mesh: ArchiveSlot,
     compute: ArchiveSlot,
-    dirty_since: Mutex<Option<Instant>>,
+    epoch: Instant,
+    last_active_ms: AtomicU64,
 }
 
 type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
 
 impl Archive {
     fn slots(&self) -> [&ArchiveSlot; 3] {
-        [&self.compute, &self.mesh, &self.render]
+        [&self.render, &self.mesh, &self.compute]
+    }
+
+    fn note_activity(&self) {
+        self.last_active_ms.store(self.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    fn activity_quiet_at(&self, now: Instant) -> bool {
+        let now_ms = now.saturating_duration_since(self.epoch).as_millis() as u64;
+        let last_ms = self.last_active_ms.load(Ordering::Relaxed);
+        now_ms.saturating_sub(last_ms) >= IDLE_QUIET.as_millis() as u64
     }
 
     fn any_dirty(&self) -> bool {
@@ -429,7 +468,13 @@ impl Archive {
         let render = ArchiveSlot::open(dev, dir.join(format!("pipelines-{}.metalarchive", &gpu[..8])))?;
         let mesh = ArchiveSlot::open(dev, dir.join(format!("mesh-{}.metalarchive", &gpu[..8])))?;
         let compute = ArchiveSlot::open(dev, dir.join(format!("compute-{}.metalarchive", &gpu[..8])))?;
-        let archive = Arc::new(Archive { render, mesh, compute, dirty_since: Mutex::new(None) });
+        let archive = Arc::new(Archive {
+            render,
+            mesh,
+            compute,
+            epoch: Instant::now(),
+            last_active_ms: AtomicU64::new(0),
+        });
         {
             let mut all = ARCHIVES.lock().unwrap_or_else(|e| e.into_inner());
             all.retain(|w| w.strong_count() > 0);
@@ -455,6 +500,7 @@ impl Archive {
         crash_key: &str,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, String> {
         use objc2_foundation::NSCopying;
+        self.note_activity();
         let started = Instant::now();
         let hit = self.render.lookup(|list| {
             d.setBinaryArchives(Some(list));
@@ -491,6 +537,7 @@ impl Archive {
     /// while falling back to the legacy shared archive on read.
     pub(crate) fn mesh(&self, dev: &Dev, d: &MTLMeshRenderPipelineDescriptor, crash_key: &str) -> Result<RenderPso, String> {
         use objc2_foundation::NSCopying;
+        self.note_activity();
         let started = Instant::now();
         if let Some(p) = self.archived_mesh(dev, d) {
             note(started, "mesh pipeline from the archive");
@@ -534,6 +581,7 @@ impl Archive {
         crash_key: &str,
     ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String> {
         use objc2_foundation::NSCopying;
+        self.note_activity();
         let started = Instant::now();
         let hit = self.compute.lookup(|list| {
             d.setBinaryArchives(Some(list));
@@ -580,60 +628,64 @@ impl Archive {
 
     fn save_if_idle_at(&self, now: Instant) -> bool {
         if crate::run_guard::stopping() || !self.any_dirty() {
-            *self.dirty_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            for slot in self.slots() {
+                *slot.dirty_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
             return true;
         }
-        if let Ok(_idle) = COMPILER.try_write() {
-            for slot in self.slots() {
-                slot.save();
+        let idle = COMPILER.try_write().is_ok() && self.activity_quiet_at(now);
+        let mut deferred = false;
+        for slot in self.slots() {
+            if slot.added.load(Ordering::Relaxed) == 0 {
+                *slot.dirty_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                continue;
             }
-        } else {
-            let expired = {
-                let mut since = self.dirty_since.lock().unwrap_or_else(|e| e.into_inner());
+            let due = if idle {
+                true
+            } else {
+                let mut since = slot.dirty_since.lock().unwrap_or_else(|e| e.into_inner());
                 let start = *since.get_or_insert(now);
-                now.duration_since(start) >= MAX_SAVE_DEFER
+                now.duration_since(start) >= slot.save_defer()
             };
-            if !expired {
-                return false;
+            if !due {
+                deferred = true;
+                continue;
             }
-            // Sustained compile bursts (e.g. world entry) keep `COMPILER.read()` busy continuously.
-            // Checkpoint under each slot's lock anyway so compiled binaries still hit disk; each
-            // `compile_*` clears `setBinaryArchives(None)` so slot serialization stays safe.
-            for slot in self.slots() {
-                slot.save();
-            }
+            slot.save();
+            *slot.dirty_since.lock().unwrap_or_else(|e| e.into_inner()) =
+                (slot.added.load(Ordering::Relaxed) != 0).then_some(now);
         }
-        *self.dirty_since.lock().unwrap_or_else(|e| e.into_inner()) =
-            self.any_dirty().then_some(now);
-        true
+        !deferred
     }
 
     /// Writes dirty slots immediately without waiting for `COMPILER.try_write()`.
     #[cfg(test)]
     fn save_now(&self) {
         if crate::run_guard::tripped() || !self.any_dirty() {
-            *self.dirty_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            for slot in self.slots() {
+                *slot.dirty_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
             return;
         }
         for slot in self.slots() {
             slot.save();
-        }
-        if !self.any_dirty() {
-            *self.dirty_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *slot.dirty_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
 
     /// Writes dirty slots without waiting on active writes or oversized archives during shutdown.
     fn save_for_shutdown(&self, max_bytes: u64) {
         if crate::run_guard::tripped() {
-            *self.dirty_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            for slot in self.slots() {
+                *slot.dirty_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
             return;
         }
         for slot in self.slots() {
             slot.save_for_shutdown(max_bytes);
-        }
-        if !self.any_dirty() {
-            *self.dirty_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            if slot.added.load(Ordering::Relaxed) == 0 {
+                *slot.dirty_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
         }
     }
 
@@ -1138,5 +1190,24 @@ mod tests {
             "oversized archive on disk must be skipped at shutdown"
         );
         arch3.mesh.added.store(0, Ordering::Relaxed);
+
+        // Active archive activity (even without COMPILER held) waits for IDLE_QUIET.
+        drop(_busy);
+        let dir4 = tempfile::tempdir().unwrap();
+        let arch4 = Archive::open_in(&dev, dir4.path()).unwrap();
+        arch4.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
+        assert!(
+            !arch4.save_if_idle_at(arch4.epoch + Duration::from_millis(arch4.last_active_ms.load(Ordering::Relaxed))),
+            "recent archive lookup/compile must wait for IDLE_QUIET"
+        );
+        assert!(
+            arch4.save_if_idle_at(
+                arch4.epoch
+                    + Duration::from_millis(arch4.last_active_ms.load(Ordering::Relaxed))
+                    + IDLE_QUIET
+            ),
+            "must save once quiet past IDLE_QUIET"
+        );
+        assert_eq!(ArchiveSlot::save_defer_for_bytes(MAX_SHUTDOWN_SAVE_BYTES + 1), MAX_LARGE_SAVE_DEFER);
     }
 }

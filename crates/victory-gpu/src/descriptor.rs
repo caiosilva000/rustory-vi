@@ -504,9 +504,25 @@ pub(crate) enum View {
 /// shortcut: views without a resource object (constant buffers, memory
 /// views, samplers) are kept for the run; they are bounded by the title's
 /// memory and sampler states.
+struct ViewSlot {
+    view: View,
+    generation: u32,
+    placed_key: Option<usize>,
+}
+
+fn view_placed_key(view: &View) -> Option<usize> {
+    match view {
+        View::Placed(_, res, d) if res[0] > 1 => Some(crate::native::textures::placed_key(
+            u64::from(d[10]) | u64::from(d[11]) << 32,
+            res,
+        )),
+        _ => None,
+    }
+}
+
 struct Views {
-    /// Each entry's view and generation.
-    list: Vec<(View, u32)>,
+    /// Each entry's view, generation, and precomputed placed texture key (when applicable).
+    list: Vec<ViewSlot>,
     index: std::collections::HashMap<View, u32>,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
@@ -542,13 +558,20 @@ pub(crate) fn record(handle: u64, view: View) {
     let i = match views.index.get(&view) {
         Some(&i) => i,
         None => {
+            let placed_key = view_placed_key(&view);
             let i = match views.free.pop() {
                 Some(i) => {
-                    views.list[i as usize].0 = view.clone();
+                    let slot = &mut views.list[i as usize];
+                    slot.view = view.clone();
+                    slot.placed_key = placed_key;
                     i
                 }
                 None => {
-                    views.list.push((view.clone(), 1));
+                    views.list.push(ViewSlot {
+                        view: view.clone(),
+                        generation: 1,
+                        placed_key,
+                    });
                     views.list.len() as u32 - 1
                 }
             };
@@ -559,7 +582,10 @@ pub(crate) fn record(handle: u64, view: View) {
             i
         }
     };
-    let generation = views.list[i as usize].1;
+    let slot = &views.list[i as usize];
+    let generation = slot.generation;
+    #[cfg(target_os = "macos")]
+    let placed_key = slot.placed_key;
     let words = [VIEW_TAG, i, generation];
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
@@ -570,7 +596,7 @@ pub(crate) fn record(handle: u64, view: View) {
         mirror(handle);
     }
     #[cfg(target_os = "macos")]
-    crate::native::glue::mirror_recorded(handle, words, view);
+    crate::native::glue::mirror_recorded(handle, words, view, placed_key);
 }
 
 /// A shader-visible heap's descriptor memory: its start, whether it holds samplers, and its
@@ -588,14 +614,19 @@ pub(crate) fn forget(resource: usize) {
         return;
     };
     for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
+        let (view, generation) = {
+            let slot = &views.list[i as usize];
+            (slot.view.clone(), slot.generation)
+        };
         // Entries freed through a view's other resource may hold another
         // view by now.
         if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
             continue;
         }
         views.index.remove(&view);
-        views.list[i as usize].1 = generation.wrapping_add(1).max(1);
+        let slot = &mut views.list[i as usize];
+        slot.generation = generation.wrapping_add(1).max(1);
+        slot.placed_key = None;
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -606,8 +637,8 @@ pub(crate) fn forget(resource: usize) {
 #[cfg(windows)]
 fn view_at(i: u32, generation: u32) -> Option<View> {
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let (view, current) = views.list.get(i as usize)?;
-    (*current == generation).then(|| view.clone())
+    let slot = views.list.get(i as usize)?;
+    (slot.generation == generation).then(|| slot.view.clone())
 }
 
 /// For each record (tag, index, generation): whether it names a view that
@@ -617,7 +648,7 @@ fn views_current(records: &[[u32; 3]]) -> Vec<bool> {
     records
         .iter()
         .map(|&[tag, i, generation]| {
-            tag == VIEW_TAG && views.list.get(i as usize).is_some_and(|(_, current)| *current == generation)
+            tag == VIEW_TAG && views.list.get(i as usize).is_some_and(|slot| slot.generation == generation)
         })
         .collect()
 }
@@ -633,8 +664,33 @@ pub(crate) fn view(handle: u64) -> Option<View> {
         return None;
     }
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let (view, current) = views.list.get(i as usize)?;
-    (*current == generation).then(|| view.clone())
+    let slot = views.list.get(i as usize)?;
+    (slot.generation == generation).then(|| slot.view.clone())
+}
+
+/// Resolves a batch of raw 12-byte `[tag, index, generation]` descriptor records to their current
+/// `(Option<View>, Option<placed_key>)` under a single `VIEWS` lock.
+pub(crate) fn views_for_records(records: &[[u8; 12]], out: &mut Vec<(Option<View>, Option<usize>)>) {
+    out.clear();
+    if records.is_empty() {
+        return;
+    }
+    out.reserve(records.len());
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    for raw in records {
+        let (chunks, _) = raw.as_chunks::<4>();
+        let tag = u32::from_ne_bytes(chunks[0]);
+        let i = u32::from_ne_bytes(chunks[1]);
+        let generation = u32::from_ne_bytes(chunks[2]);
+        if tag == VIEW_TAG
+            && let Some(slot) = views.list.get(i as usize)
+            && slot.generation == generation
+        {
+            out.push((Some(slot.view.clone()), slot.placed_key));
+        } else {
+            out.push((None, None));
+        }
+    }
 }
 
 /// Collects `(view_index, generation)` tokens from descriptor slots matching `VIEW_TAG` without locking `VIEWS`.
@@ -649,17 +705,20 @@ pub(crate) fn collect_view_refs(records: &[u8], stride: usize, out: &mut Vec<(u3
     }
 }
 
-/// Visits current views for a slice of `(view_index, generation)` pairs under a single `VIEWS` lock.
-pub(crate) fn visit_view_refs(refs: &[(u32, u32)], mut visit: impl FnMut(&View)) {
+/// Visits current views and their cached placed keys for `(view_index, generation)` pairs under a single `VIEWS` lock.
+pub(crate) fn visit_view_refs_with_key(
+    refs: &[(u32, u32)],
+    mut visit: impl FnMut(&View, Option<usize>),
+) {
     if refs.is_empty() {
         return;
     }
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     for &(i, generation) in refs {
-        if let Some((view, current)) = views.list.get(i as usize)
-            && *current == generation
+        if let Some(slot) = views.list.get(i as usize)
+            && slot.generation == generation
         {
-            visit(view);
+            visit(&slot.view, slot.placed_key);
         }
     }
 }

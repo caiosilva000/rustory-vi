@@ -12185,6 +12185,52 @@ impl<'a> Lower<'a> {
             for (&dst, &src) in &st.restored {
                 restored_to.entry(src).or_default().push(dst);
             }
+            let mut same_visit_cache: Map<(usize, usize), bool> = Map::default();
+            let mut same_visit = |b: usize, bb: usize| -> bool {
+                if bb == b || (!on_cycle(b) && !on_cycle(bb)) {
+                    return true;
+                }
+                *same_visit_cache.entry((b, bb)).or_insert_with(|| {
+                    let (rb, rbb) = (self.rpo[b], self.rpo[bb]);
+                    if rb == usize::MAX || rbb == usize::MAX || rb >= rbb {
+                        return false;
+                    }
+                    if p.blocks[b]
+                        .preds
+                        .iter()
+                        .any(|&pred| self.rpo[pred] != usize::MAX && self.rpo[pred] >= rb)
+                    {
+                        return false;
+                    }
+                    if !self.dominates(b, bb) {
+                        return false;
+                    }
+                    let mut seen = Set::default();
+                    let mut stack = vec![bb];
+                    while let Some(cur) = stack.pop() {
+                        if cur == b || !seen.insert(cur) {
+                            continue;
+                        }
+                        if seen.len() > 64 {
+                            return false;
+                        }
+                        let rcur = self.rpo[cur];
+                        for &pred in &p.blocks[cur].preds {
+                            let rp = self.rpo[pred];
+                            if rp == usize::MAX {
+                                continue;
+                            }
+                            if rp >= rcur || rp < rb {
+                                return false;
+                            }
+                            if pred != b {
+                                stack.push(pred);
+                            }
+                        }
+                    }
+                    true
+                })
+            };
             let mut read_execs = Vec::new();
             let mut copy_uses: Map<Value, Vec<(bool, usize, usize, usize)>> = Map::default();
             let mut seen_copies = Set::default();
@@ -12213,7 +12259,7 @@ impl<'a> Lower<'a> {
                         let cur_reads = reads.get(&cur).map_or(&[][..], Vec::as_slice);
                         for &(bb, i) in cur_reads {
                             let inst = &p.blocks[bb].insts[i];
-                            let acyclic_ok = bb == b || !on_cycle(b) && !on_cycle(bb);
+                            let acyclic_ok = same_visit(b, bb);
                             if !acyclic_ok {
                                 eligible = false;
                                 break;
@@ -12305,7 +12351,7 @@ impl<'a> Lower<'a> {
                                         continue;
                                     };
                                     for &(bb2, i2) in tmp_reads {
-                                        if !(bb2 == b || !on_cycle(b) && !on_cycle(bb2)) {
+                                        if !same_visit(b, bb2) {
                                             xor_ok = false;
                                             break 'halves;
                                         }
@@ -14688,7 +14734,10 @@ impl<'a> Lower<'a> {
             return Ok(hi);
         }
         if color
-            && matches!(self.vals.get(&value), Some(Val::Missing("barycentrics read directly")))
+            && matches!(
+                self.vals.get(&value),
+                Some(Val::Missing("barycentrics read directly" | "the first half of an interpolation"))
+            )
             && (high && self.low16.contains_key(&value) || !high && self.high16.contains_key(&value))
         {
             return Ok(self.s.m.i32(0));

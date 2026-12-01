@@ -48,7 +48,7 @@ pub struct TextureInfo {
     /// The title left the layout unspecified. The layout below is inferred from the flags.
     pub automatic_layout: bool,
     /// The layout of plane 0 (depth, for depth and stencil).
-    pub layout: Layout,
+    pub layout: Arc<Layout>,
     pub memory: *const u8,
     pub size: usize,
 }
@@ -918,8 +918,13 @@ pub struct Tracked<B: ResourceBackend> {
     used: u64,
     /// Bytes the backend reported allocated for `texture`.
     allocated: usize,
+    /// Title keys that share this host texture identically (`copies_of`).
+    sharers: Vec<usize>,
     /// Title keys that expose a view of this texture's mip range.
     mip_aliases: Vec<usize>,
+    /// Cached from `info` so hot probe collection avoids recomputing `desc()` and env checks.
+    is_depth: bool,
+    dropped_levels: usize,
 }
 
 pub(super) struct MipView<B: ResourceBackend> {
@@ -1467,6 +1472,12 @@ impl<B: PresentBackend> Title<B> {
         }
     }
 
+    /// Whether `key` is registered as an unrealized pending texture.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn has_pending(&self, key: usize) -> bool {
+        self.pending.contains_key(&key)
+    }
+
     /// A title texture exists. Its host texture is made when a view, a render target or a clear
     /// first names it (most of a title's textures are never used), and filled from title memory
     /// when work next goes to the GPU.
@@ -1509,6 +1520,7 @@ impl<B: PresentBackend> Title<B> {
             let tex = self.textures[&owner].texture.clone();
             self.host.register_texture(key, &tex);
             self.copies_of.insert(key, (owner, info));
+            self.textures.get_mut(&owner).expect("live backing").sharers.push(key);
             SHARED_TRACE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             note_rebuilt();
             return true;
@@ -1588,6 +1600,8 @@ impl<B: PresentBackend> Title<B> {
             .then(|| MipRegions::new(&info.layout)).flatten().map(|regions| MipTracking {
                 regions: Arc::new(regions), hashes: INITIAL_MIPS.get_or_init(Arc::default).clone(),
             });
+        let is_depth = desc.format.is_depth();
+        let dropped = info.dropped_levels();
         self.textures.insert(
             key,
             Tracked {
@@ -1610,7 +1624,10 @@ impl<B: PresentBackend> Title<B> {
                 gpu_written: false,
                 used: self.budget.serial,
                 allocated,
+                sharers: Vec::new(),
                 mip_aliases: Vec::new(),
+                is_depth,
+                dropped_levels: dropped,
             },
         );
         true
@@ -1938,12 +1955,16 @@ impl<B: PresentBackend> Title<B> {
     }
 
     pub fn texture_released(&mut self, key: usize) {
-        self.copies_of.remove(&key);
+        if let Some((owner, _)) = self.copies_of.remove(&key)
+            && let Some(owner_tracked) = self.textures.get_mut(&owner)
+        {
+            owner_tracked.sharers.retain(|&k| k != key);
+        }
         if let Some(view) = self.mip_views.remove(&key) {
             self.textures.get_mut(&view.owner).expect("live backing").mip_aliases.retain(|&k| k != key);
         }
         self.covered.remove(&key);
-        if let Some(t) = self.textures.remove(&key) {
+        if let Some(mut t) = self.textures.remove(&key) {
             self.budget.live -= t.info.size as u64;
             self.budget.allocated -= t.allocated as u64;
             self.budget.min_deferred_room = 0;
@@ -1957,16 +1978,18 @@ impl<B: PresentBackend> Title<B> {
             }
             // The copy stays with those that shared it: the first takes it over (their entries
             // show it, so it is neither made nor uploaded again), the others share its.
-            let mut sharing: Vec<usize> = self.copies_of.iter().filter(|(_, (o, _))| *o == key).map(|(&k, _)| k).collect();
+            let mut sharing = std::mem::take(&mut t.sharers);
             sharing.sort_unstable();
             let keep = sharing.first().copied().or_else(|| t.mip_aliases.iter().copied().min());
             if let Some(first) = keep {
-                let mut t = t;
                 if let Some((_, info)) = self.copies_of.remove(&first) {
                     t.info = info;
+                    t.is_depth = t.info.desc().is_some_and(|d| d.format.is_depth());
+                    t.dropped_levels = t.info.dropped_levels();
                 }
-                for k in sharing.into_iter().filter(|&k| k != first) {
+                for &k in sharing.iter().filter(|&&k| k != first) {
                     self.copies_of.get_mut(&k).expect("listed").0 = first;
+                    t.sharers.push(k);
                 }
                 for alias in &t.mip_aliases {
                     self.mip_views.get_mut(alias).expect("listed").owner = first;
@@ -2079,8 +2102,13 @@ impl<B: PresentBackend> Title<B> {
     /// flight names. One still shown waits until the title writes another record over that entry.
     /// One named again later is made again from title memory.
     fn give_up_covered(&mut self) {
-        let keys: Vec<usize> = self.covered.iter().copied().collect();
-        for k in keys {
+        if self.covered.is_empty() {
+            return;
+        }
+        let mut keys = std::mem::take(&mut self.covered_scratch);
+        keys.clear();
+        keys.extend(self.covered.iter().copied());
+        for &k in &keys {
             let Some(t) = self.textures.get(&k) else {
                 self.covered.remove(&k);
                 continue;
@@ -2090,6 +2118,8 @@ impl<B: PresentBackend> Title<B> {
             }
             self.evict_tracked(k, true);
         }
+        keys.clear();
+        self.covered_scratch = keys;
     }
 
     /// A placed R9G9B9E5 view of an R32_UINT object at the same address names the object's host
@@ -2211,7 +2241,7 @@ pub(super) struct ProbeCandidate {
     pools: Arc<PoolTable>,
     memory: usize,
     size: usize,
-    layout: Layout,
+    layout: Arc<Layout>,
     partial: bool,
     probe: Option<blake3::Hash>,
     uploads: u64,
@@ -2327,15 +2357,13 @@ fn collect_probe_candidates<B: ResourceBackend>(
             remove(keys, idx, &mut start, wrapped);
             continue;
         }
-        let job_meta = (!t.info.desc().is_some_and(|d| d.format.is_depth())
-            && !t.kept_from_memory())
-        .then(|| ProbeJobMeta {
+        let job_meta = (!t.is_depth && !t.kept_from_memory()).then(|| ProbeJobMeta {
             format: t.info.format,
             dimension: t.info.dimension,
             last: t.last,
             mip_tracking: t.mip_tracking.clone(),
             uploaded_mips: t.uploaded_mips,
-            skip: t.info.dropped_levels(),
+            skip: t.dropped_levels,
         });
         out.push(ProbeCandidate {
             key,
@@ -2767,7 +2795,7 @@ pub(super) struct Job {
     size: usize,
     format: u32,
     dimension: Dimension,
-    layout: Layout,
+    layout: Arc<Layout>,
     /// The hash of what the host texture holds: memory that still hashes to it is not detiled.
     last: Option<blake3::Hash>,
     mip_tracking: Option<MipTracking>,
@@ -3141,10 +3169,10 @@ impl<B: PresentBackend> Title<B> {
             return false;
         }
         let mut sharers = 0usize;
-        for (&sharer, (owner, info)) in &self.copies_of {
-            if *owner != key {
+        for &sharer in &t.sharers {
+            let Some((_, info)) = self.copies_of.get(&sharer) else {
                 continue;
-            }
+            };
             if self.budget.named.contains_key(&sharer)
                 || !Self::info_holds_only_memory(info, false, self.host.ever_unordered(sharer))
                 || self.host.texture_in_use(sharer)
@@ -3179,18 +3207,14 @@ impl<B: PresentBackend> Title<B> {
             self.texture_released(alias);
             self.pending.insert(alias, info);
         }
-        if !self.copies_of.is_empty() {
-            let sharing: Vec<(usize, TextureInfo)> = self
-                .copies_of
-                .iter()
-                .filter(|(_, (o, _))| *o == key)
-                .map(|(&k, (_, info))| (k, info.clone()))
-                .collect();
-            for (sharer, s_info) in sharing {
-                self.copies_of.remove(&sharer);
-                self.host.evict_texture(sharer);
-                self.texture_released(sharer);
-                self.pending.insert(sharer, s_info);
+        if !self.textures[&key].sharers.is_empty() {
+            let sharers = std::mem::take(&mut self.textures.get_mut(&key).expect("evict target").sharers);
+            for sharer in sharers {
+                if let Some((_, s_info)) = self.copies_of.remove(&sharer) {
+                    self.host.evict_texture(sharer);
+                    self.texture_released(sharer);
+                    self.pending.insert(sharer, s_info);
+                }
             }
         }
         let t = self.textures.get(&key).expect("evict target");
@@ -3261,7 +3285,11 @@ impl<B: PresentBackend> Title<B> {
         all.extend(held.iter().map(|l| &**l));
         // Direct texture access can read views its tables do not name. Buffer-only heap access
         // leaves the textures deferred.
-        let indexing = if self.budget.lazy && self.host.deferred_count() > 0 {
+        let room = self.budget.limit.saturating_sub(self.budget.live_bytes());
+        let check_deferred = self.budget.lazy
+            && self.host.deferred_count() > 0
+            && (self.budget.limit == 0 || room >= self.budget.min_deferred_room);
+        let indexing = if check_deferred {
             self.host.heap_indexing_shader(all.iter().copied())
         } else {
             None
@@ -3373,9 +3401,13 @@ impl<B: PresentBackend> Title<B> {
         if !check && !trace {
             return;
         }
-        let (mut candidates, mut shown) = (Vec::new(), 0);
-        let keys: Vec<usize> = self.textures.keys().copied().collect();
-        for key in keys {
+        let mut candidates = std::mem::take(&mut self.budget_cand_scratch);
+        candidates.clear();
+        let mut shown = 0u64;
+        let mut keys = std::mem::take(&mut self.budget_keys_scratch);
+        keys.clear();
+        keys.extend(self.textures.keys().copied());
+        for &key in &keys {
             let t = &self.textures[&key];
             let named = self.budget.named.contains_key(&key);
             let bytes = self.budget.tracked_bytes(t);
@@ -3388,15 +3420,19 @@ impl<B: PresentBackend> Title<B> {
                 self.textures.get_mut(&key).expect("listed").used = serial;
             }
         }
+        keys.clear();
+        self.budget_keys_scratch = keys;
         let evictable: u64 = candidates.iter().map(|c| c.1).sum();
         if check {
-            for key in choose_evictions(candidates, over) {
+            for key in choose_evictions(candidates.clone(), over) {
                 self.evict_tracked(key, false);
             }
             if self.budget.live_bytes() > self.budget.limit {
                 self.budget.next_check = serial + RECHECK;
             }
         }
+        candidates.clear();
+        self.budget_cand_scratch = candidates;
         if trace {
             self.budget.logged = Some(std::time::Instant::now());
             let take = |a: &std::sync::atomic::AtomicU64| a.swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -3571,7 +3607,7 @@ mod tests {
         let key = bytes.as_ptr() as usize;
         title.texture_created(key, TextureInfo {
             dimension: Dimension::Tex2d, format: 28, width: 512, height: 512, depth_or_layers: 1,
-            flags: 0, automatic_layout: false, size: bytes.len(), memory: bytes.as_ptr(), layout: layout.clone(),
+            flags: 0, automatic_layout: false, size: bytes.len(), memory: bytes.as_ptr(), layout: Arc::new(layout.clone()),
         });
         assert!(title.realize(key));
         title.sync(title.jobs(vec![key]));
@@ -3715,7 +3751,7 @@ mod tests {
                     flags: UNORDERED_ACCESS,
                     automatic_layout: false,
                     size: want.len(),
-                    layout,
+                    layout: Arc::new(layout),
                     memory: std::ptr::null(),
                 };
                 let tex = metal.create_texture(&info.desc().unwrap()).unwrap();
@@ -3869,7 +3905,7 @@ mod tests {
         let collect = || probe_and_collect_jobs(SyncCollect {
             sync_serial: 10, budget: None, already_queued: HashSet::new(), initial_jobs: vec![],
             hot_candidates: vec![ProbeCandidate {
-                key: 1, serial: 2, pools: Arc::default(), memory, size, layout: layout.clone(),
+                key: 1, serial: 2, pools: Arc::default(), memory, size, layout: Arc::new(layout.clone()),
                 partial: false, probe: Some(old), uploads: 2, sampled_sees_writes: false,
                 unchanged_whole: 0, skipped: 0,
                 job_meta: Some(ProbeJobMeta {
@@ -4126,7 +4162,7 @@ mod tests {
                 depth_or_layers: 1,
                 flags: 0,
                 automatic_layout: false,
-                layout: layout.clone(),
+                layout: Arc::new(layout.clone()),
                 memory: mem.as_ptr(),
                 size: mem.len(),
             },
@@ -4144,6 +4180,9 @@ mod tests {
             blank: false,
             target_views: Vec::new(),
             gpu_written: false,
+            sharers: Vec::new(),
+            is_depth: false,
+            dropped_levels: 0,
         };
 
         // 1. Explicit trace removing entries after wraparound (`cursor = 4` on 6 entries `[0..6]`,
@@ -4238,10 +4277,10 @@ mod tests {
 
         const TEXTURES: usize = 12;
         const SAMPLES: usize = 21;
-        let layout = Layout::new(&Desc {
+        let layout = Arc::new(Layout::new(&Desc {
             dimension: Dimension::Tex2d, width: 512, height: 512, depth: 1, mips: 1,
             element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_D_X,
-        }).unwrap();
+        }).unwrap());
         let size = layout.size as usize;
         let bytes = vec![0x5au8; TEXTURES * size];
         let hash = blake3::hash(&bytes[..size]);
@@ -4311,7 +4350,7 @@ mod tests {
         bytes[mip_span(&layout, 2)].fill(0x98);
         let mut job = Job {
             key: 1, serial: 0, pools: Arc::default(), memory: bytes.as_ptr() as usize,
-            size: bytes.len(), format: 28, dimension: Dimension::Tex2d, layout, last: Some(last_full),
+            size: bytes.len(), format: 28, dimension: Dimension::Tex2d, layout: Arc::new(layout), last: Some(last_full),
             mip_tracking: None, uploaded_mips: u32::MAX, partial: false, skip: 0,
         };
         let mut scratch = Vec::new();
@@ -4390,7 +4429,7 @@ mod tests {
                             depth_or_layers: 1,
                             flags: 0,
                             automatic_layout: false,
-                            layout: layout.clone(),
+                            layout: Arc::new(layout.clone()),
                             memory: ptr,
                             size: SIZE,
                         },
@@ -4408,6 +4447,9 @@ mod tests {
                         blank: false,
                         target_views: Vec::new(),
                         gpu_written: false,
+                        sharers: Vec::new(),
+                        is_depth: false,
+                        dropped_levels: 0,
                     },
                 )
             })
