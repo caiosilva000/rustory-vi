@@ -321,6 +321,8 @@ super::switches! {
         "0: refuses rectangle-list pipelines whose vertex shader takes stage-in attributes, as before";
     REMIRROR: Bool = "on", Gpu, KillSwitch, Number,
         "0: a texture made again is no longer shown again by every heap entry that showed it";
+    RENDER_COMPILE_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: a cold vertex/pixel pipeline's shader translation and Metal compile wait run under the title lock again";
     SCAN_TARGETS: Bool = "off", Gpu, Experimental, SetNotEmptyNotZero,
         "The texture scanner also reads render targets, as it did before";
     SKIP_DRAWS: List = "unset", Gpu, Diagnostic, Value,
