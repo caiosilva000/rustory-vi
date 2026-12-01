@@ -602,6 +602,24 @@ pub struct Options {
     pub pixel_reads: Option<(u32, u64)>,
 }
 
+/// `BAREMETAL_TRACE_TRANSLATE_STEPS=1`: each step of a translation (structure, resources, every
+/// lowering and retry of [`emit_kept`]'s chain) on stderr with its wall time and outcome, indented
+/// by nesting; `[dead lanes]` marks the demanded-lanes retry. A diagnostic: it changes no output.
+fn step<T>(name: &str, f: impl FnOnce() -> Result<T, ShaderError>) -> Result<T, ShaderError> {
+    thread_local! { static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+    if !baremetal_core::env_on!("BAREMETAL_TRACE_TRANSLATE_STEPS") {
+        return f();
+    }
+    let depth = DEPTH.replace(DEPTH.get() + 1);
+    let t = std::time::Instant::now();
+    let r = f();
+    DEPTH.set(depth);
+    let dead = if lower::DEAD_LANES.get() { " [dead lanes]" } else { "" };
+    let how = match &r { Ok(_) => "ok".to_string(), Err(e) => format!("refused: {e}") };
+    eprintln!("translate step {:indent$}{name}{dead}: {:.0} ms, {how}", "", t.elapsed().as_secs_f64() * 1e3, indent = depth * 2);
+    r
+}
+
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container, without write marks.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -765,21 +783,22 @@ fn translate_kept(container: &[u8], options: Options, keep: Option<&lower::KeptO
         })?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
-    let (p, st) = crate::range::build_with_thread_counts(
+    let (p, st) = step("structure", || crate::range::build_with_thread_counts(
         &native.patched_code(),
         native.wave64,
         native.vgprs,
         options.thread_counts && native.stage == HwStage::Cs,
-    )?;
+    ))?;
     let guessed = graphics::is_guessed(&c);
     let computed_buffers =
         (guessed || native.stage == HwStage::Cs) && options.zero_copy_memory;
     let emit = |st: Result<structure::Structured, ShaderError>| -> Result<HostShader, EmitFailure> {
-        let res = resource::track_graphics(
-            &p, &native.layout, native.stage, st.as_ref().ok(), computed_buffers,
-        )?;
+        let res = step("resources", || {
+            resource::track_graphics(&p, &native.layout, native.stage, st.as_ref().ok(), computed_buffers)
+        })?;
         let io = io::raise_graphics(&p, &native, guessed)?;
-        emit_kept(&c, &native, &p, &st?, &io, &res, options, keep, fit)
+        let st = st?;
+        step("emit", || emit_kept(&c, &native, &p, &st, &io, &res, options, keep, fit))
     };
     let result = emit(st);
     if native.stage == HwStage::Ms
@@ -829,10 +848,10 @@ fn emit_kept(
         // `emit_retried`'s chain (the per-lane scalar join shortcut, unrolled loops, lockstep with
         // barriers in group loops): for anything else the options as given decide, as before.
         let paired = Options { no_comm_waves: true, ..options };
-        match emit_fast(c, native, p, st, io, res, paired, keep, fit) {
+        match step("paired fast", || emit_fast(c, native, p, st, io, res, paired, keep, fit)) {
             Ok(s) => return Ok(s),
             Err(ShaderError::Unsupported { .. }) => {
-                if let Ok(s) = lockstep::retry(c, native, p, io, res, paired, false) {
+                if let Ok(s) = step("paired lockstep", || lockstep::retry(c, native, p, io, res, paired, false)) {
                     return Ok(s);
                 }
             }
@@ -876,13 +895,13 @@ fn emit_retried(
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, EmitFailure> {
     let tries = || {
-        let r = emit_plain(c, native, p, st, io, res, options, keep, fit);
+        let r = step("plain", || emit_plain(c, native, p, st, io, res, options, keep, fit));
         // Last, swaps judged by what they give back (`structure::lockstep_swaps`), only where
         // every other way refuses, so what translated without it keeps its output (#221's
         // review). Still refused: the earlier reason.
         match r {
             Err(e @ ShaderError::Unsupported { .. }) if lockstep::fits(native, st, &options) => {
-                lockstep::retry(c, native, p, io, res, options, true).map_err(|_| e)
+                step("lockstep swaps", || lockstep::retry(c, native, p, io, res, options, true)).map_err(|_| e)
             }
             r => r,
         }
@@ -915,14 +934,14 @@ fn emit_plain(
     c: &Container, native: &NativeProgram, p: &ir::Program, st: &structure::Structured,
     io: &io::Io, res: &resource::Resources, options: Options, keep: Option<&lower::KeptOutputs>, fit: MeshFit,
 ) -> Result<HostShader, ShaderError> {
-    let r = match emit_fast(c, native, p, st, io, res, options, keep, fit) {
+    let r = match step("fast", || emit_fast(c, native, p, st, io, res, options, keep, fit)) {
         Err(ShaderError::Unsupported { what, .. }) if lockstep::fits(native, st, &options) => {
-            let r = lockstep::retry(c, native, p, io, res, options, false);
+            let r = step("lockstep", || lockstep::retry(c, native, p, io, res, options, false));
             if r.is_err() && what == lower::SCALAR_LANE_JOIN {
                 // shortcut: lanes that skipped an arm keep their own edge's scalar there, which
                 // is not the console's; until lockstep takes these programs it is what they had.
                 lower::PER_LANE_SCALAR_JOINS.set(true);
-                let fast = emit_fast(c, native, p, st, io, res, options, keep, fit);
+                let fast = step("per-lane scalar joins", || emit_fast(c, native, p, st, io, res, options, keep, fit));
                 lower::PER_LANE_SCALAR_JOINS.set(false);
                 // Still refused: lockstep's reason, as before.
                 fast.or(r)
@@ -946,7 +965,7 @@ fn emit_plain(
                         return r;
                     }
                     lockstep::GROUP_LOOPS.set(true);
-                    let looped = lockstep::retry(c, native, p, io, res, options, false);
+                    let looped = step("lockstep group loops", || lockstep::retry(c, native, p, io, res, options, false));
                     lockstep::GROUP_LOOPS.set(false);
                     // Once all the barriers are proved, report any remaining lowering
                     // failure at its own instruction. Keep the first unproved barrier otherwise.
@@ -1121,7 +1140,7 @@ fn emit_fast(
         bvh_no_hit: options.bvh_no_hit,
     };
     let guessed = graphics::is_guessed(c);
-    let l = match lower::lower_graphics_pruned(&parts(st, res), guessed, keep, options) {
+    let l = match step("lower", || lower::lower_graphics_pruned(&parts(st, res), guessed, keep, options)) {
         // A console wave the host splits needs both halves at each group
         // barrier, and lanes that left early for the end never arrive.
         // Kept on to the end with EXEC off (`ir::keep_lanes_to_end`), they do.
