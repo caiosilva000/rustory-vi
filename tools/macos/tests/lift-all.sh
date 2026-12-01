@@ -83,4 +83,34 @@ grep -F -- "-c $lift/sample/tu_00000.c" "$tmp/clang.log" >/dev/null
 rm "$tmp/clang.log" "$lift/sample/libsample.dylib"
 run_lift
 [[ -s "$lift/sample/libsample.dylib" ]]
+
+# An interrupted first lift preserves finished atomic objects and resumes only missing units.
+lift2="$tmp/lift resume"
+mkdir -p "$lift2/sample"
+touch "$lift2/sample/tu_00000.o.tmp.99999"
+cat > "$tmp/bin/clang" <<'FIXTURE'
+#!/bin/bash
+set -eu
+if [[ $1 == --version ]]; then echo "fixture clang"; exit; fi
+printf '%s\n' "$*" >> "$fixture/clang.log"
+for arg in "$@"; do
+  if [[ "$arg" == *table.c && -f "$fixture/fail-table" ]]; then exit 1; fi
+  if [[ ${output:-} == next ]]; then printf 'dylib or object\n' > "$arg"; exit; fi
+  if [[ "$arg" == -o ]]; then output=next; fi
+done
+exit 1
+FIXTURE
+chmod +x "$tmp/bin/clang"
+touch "$tmp/fail-table"
+rm -f "$tmp/clang.log"
+if "$repo/tools/macos/lift-all.sh" "$dump" "$lift2" 1 > "$tmp/output" 2>&1; then
+  echo 'expected interrupted compile to fail' >&2
+  exit 1
+fi
+[[ ! -e "$lift2/sample/tu_00000.o.tmp.99999" && -s "$lift2/sample/tu_00000.o" && ! -e "$lift2/sample/table.o" ]]
+rm -f "$tmp/fail-table" "$tmp/clang.log"
+"$repo/tools/macos/lift-all.sh" "$dump" "$lift2" 1 > "$tmp/output" 2>&1
+! grep -F -- "-c $lift2/sample/tu_00000.c" "$tmp/clang.log" >/dev/null
+grep -F -- "-c $lift2/sample/table.c" "$tmp/clang.log" >/dev/null
+[[ -s "$lift2/sample/libsample.dylib" ]]
 echo 'lift-all fixture passed'

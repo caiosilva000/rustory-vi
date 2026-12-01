@@ -105,25 +105,37 @@ clang "${CFLAGS[@]}" -DRT_MULTI -dynamiclib "$LIFT/rt/rt_host.c" -o "$LIFT/rt/li
 
 log "compile with $JOBS jobs"
 export CF="${CFLAGS[*]}"
-# A changed compiler invalidates the objects, including after an interrupted
-# rebuild. Earlier lifts without a compiler stamp also need this one-time rebuild.
+# Clean leftover partial objects from any interrupted compile.
+for stem in "${stems[@]}"; do
+  rm -f "$LIFT/$stem/"*.o.tmp.*
+done
+# A changed compiler invalidates prior objects. Otherwise record the compiler key
+# before compiling so atomically finished objects (.o.tmp -> .o) survive interruption.
 reuse=false
 if [[ -f "$LIFT/.compiler" && $(cat "$LIFT/.compiler") == "$compiler_key" ]]; then reuse=true; fi
-if ! $reuse; then rm -f "$LIFT/.compiler"; fi
+if ! $reuse; then
+  rm -f "$LIFT/.compiler"
+  for stem in "${stems[@]}"; do
+    rm -f "$LIFT/$stem/"*.o
+  done
+  printf '%s\n' "$compiler_key" > "$LIFT/.compiler"
+fi
 {
   for stem in "${stems[@]}"; do
     dir="$LIFT/$stem"
     for c in "$dir"/tu_*.c "$dir/table.c" "$dir/rt_unit.c"; do
       o=${c%.c}.o
-      if ! $reuse || [[ ! -f "$o" || ! "$o" -nt "$c" || ! "$o" -nt "$dir/rt.h" ]]; then
+      if [[ ! -f "$o" || ! "$o" -nt "$c" || ! "$o" -nt "$dir/rt.h" ]]; then
         printf '%s\0' "$c"
       fi
     done
   done
 } | xargs -0 -P "$JOBS" -n 1 sh -c '
   [ "$#" -gt 0 ] || exit 0
-  clang $CF -I "$(dirname "$1")" -c "$1" -o "${1%.c}.o" ||
-    { rm -f "${1%.c}.o"; echo "COMPILE FAILED $1" >&2; exit 255; }
+  tmp="${1%.c}.o.tmp.$$"
+  rm -f "$tmp"
+  clang $CF -I "$(dirname "$1")" -c "$1" -o "$tmp" && mv -f "$tmp" "${1%.c}.o" ||
+    { rm -f "$tmp" "${1%.c}.o"; echo "COMPILE FAILED $1" >&2; exit 255; }
 ' sh
 
 for stem in "${stems[@]}"; do
@@ -133,6 +145,5 @@ for stem in "${stems[@]}"; do
   log "link $stem"
   clang -arch arm64 -dynamiclib -Wl,-undefined,dynamic_lookup "${objects[@]}" -o "$dir/lib$stem.dylib"
 done
-printf '%s\n' "$compiler_key" > "$LIFT/.compiler"
 mv -f "$stamp" "$LIFT/.inputs"
 log "done: tools/macos/run-native.sh --lifted $LIFT $GAME"
