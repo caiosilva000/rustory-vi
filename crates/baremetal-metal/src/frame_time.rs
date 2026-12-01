@@ -43,16 +43,38 @@ metrics! {
     HoldSubmit => ("hold_submit", Ms),
     HoldSync => ("hold_sync", Ms),
     HoldTimer => ("hold_timer", Ms),
+    SyncJobs => ("sync_jobs", Ms),
+    SyncApplyProbes => ("sync_apply_probes", Ms),
+    SyncUpload => ("sync_upload", Ms),
+    SyncBegin => ("sync_begin", Ms),
+    SyncPoolAliases => ("sync_pool_aliases", Ms),
+    SyncBudget => ("sync_budget", Ms),
+    SyncNamed => ("sync_named", Ms),
+    SyncSnapshot => ("sync_snapshot", Ms),
+    SubmitPrepTitle => ("submit_segments", Ms),
     HoldList => ("hold_list", Ms),
     HoldMirror => ("hold_mirror", Ms),
     HoldFence => ("hold_fence", Ms),
     HoldResource => ("hold_resource", Ms),
     HoldOther => ("hold_other", Ms),
+    HoldListTargets => ("hold_list_targets", Ms),
+    HoldListClearRtv => ("hold_list_clear_rtv", Ms),
+    HoldListClearDsv => ("hold_list_clear_dsv", Ms),
+    HoldListCopyResource => ("hold_list_copy_resource", Ms),
+    HoldListCopyRegion => ("hold_list_copy_region", Ms),
+    SubmitQueueDepth => ("submit_queue_depth", Count),
+    SubmitBusy => ("submit_busy", Ms),
+    SubmitEnqueue => ("submit_enqueue", Ms),
+    DrainDeferred => ("drain_deferred", Ms),
+    DrainRetired => ("drain_retired", Ms),
     TimerPump => ("timer_pump", Ms),
     TimerFences => ("timer_fences", Ms),
     Submits => ("submits", Count),
+    SubmitReexec => ("submit_reexec", Count),
     OrderWait => ("order_wait", Ms),
     SyncProbe => ("sync_probe", Ms),
+    PipeOfflock => ("pipe_offlock", Ms),
+    PipeOfflocks => ("pipe_offlocks", Count),
     ProbeReads => ("probe_reads", Count),
     ProbeStale => ("probe_stale", Count),
     SyncPrepare => ("sync_prepare", Ms),
@@ -71,6 +93,7 @@ metrics! {
     TableClean => ("table_clean", Count),
     TableScan => ("table_scan", Count),
     TableEntriesSkipped => ("table_entries_skipped", Count),
+    TableEntriesScanned => ("table_entries_scanned", Count),
     MissCold => ("miss_cold", Count),
     MissEvicted => ("miss_evicted", Count),
     MissStale => ("miss_stale", Count),
@@ -292,11 +315,12 @@ pub fn lock_acquired(waiting: Instant) -> Instant {
     held
 }
 
-/// Called immediately before the TITLE guard unlocks.
-pub fn lock_released(held: Instant, kind: Metric) {
+/// Called immediately before the TITLE guard unlocks. `drained` nanoseconds of the hold were
+/// billed to their own counters, so `kind` does not get them.
+pub fn lock_released(held: Instant, kind: Metric, drained: u64) {
     let ns = nanos(held.elapsed());
     TOTAL.add(Metric::LockHeld, ns);
-    TOTAL.add(kind, ns);
+    TOTAL.add(kind, ns.saturating_sub(drained));
     TOTAL.max(Metric::LockMaxHold, ns);
 }
 

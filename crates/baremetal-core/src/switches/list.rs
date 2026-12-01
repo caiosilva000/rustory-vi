@@ -77,6 +77,8 @@ super::switches! {
         "Comma list of hex qwords (@<hex>: the qword at that address) searched in memory at each thread dump", requires DUMP_THREADS;
     HOLD_BYTE: String = "unset", Loader, Diagnostic, Value,
         "<hex address>:<hex byte>: rewrites that title memory byte to the value every 250 ms";
+    NATIVE_SSE4A: Bool = "on", Loader, KillSwitch, UnlessZero,
+        "0 stops recording and rewriting the SSE4a insertq and extrq sites that trap (5 bytes or longer)";
     OUTPUT: Enum = "unset", Loader, Stable, Value,
         "Title output size: 1280x720, 1664x936, 1920x1080, 2560x1440 or 3840x2160; other values warn";
     PATCH_ROSETTA_LOOPS: Bool = "on", Loader, KillSwitch, UnlessZero,
@@ -321,6 +323,8 @@ super::switches! {
         "0: refuses rectangle-list pipelines whose vertex shader takes stage-in attributes, as before";
     REMIRROR: Bool = "on", Gpu, KillSwitch, Number,
         "0: a texture made again is no longer shown again by every heap entry that showed it";
+    RENDER_COMPILE_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: a cold vertex/pixel pipeline's shader translation and Metal compile wait run under the title lock again";
     SCAN_TARGETS: Bool = "off", Gpu, Experimental, SetNotEmptyNotZero,
         "The texture scanner also reads render targets, as it did before";
     SKIP_DRAWS: List = "unset", Gpu, Diagnostic, Value,
@@ -329,6 +333,8 @@ super::switches! {
         "Drops the SKIP_DRAWS draws only in frames after an even number of presents", requires SKIP_DRAWS;
     SKIP_PIPELINES: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
+    SUBMIT_THREAD: Bool = "off", Gpu, Experimental, Number,
+        "Runs submissions, queue signals and waits, and presents on a \"baremetal submit\" thread behind a bounded queue (macOS)";
     SUBMIT_TIMING: Bool = "off", Gpu, Diagnostic, Set,
         "Logs each submission's CPU time, split into prep and encode+commit";
     SYNC_PROBES_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -337,6 +343,8 @@ super::switches! {
         "Before draws, prepare texture indices proven to come from raw table SRVs at a draw-constant offset", requires BAKE_SOURCES;
     TABLE_CLEAN: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables the check that skips re-reading descriptor tables found clean within one submission";
+    TABLE_CLEAN_RANGES: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: a descriptor table that overlaps entries already found clean in a submission is read whole again";
     TEXTURE_BACK: Enum = "unset", Gpu, Experimental, Value,
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
