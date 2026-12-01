@@ -61,6 +61,7 @@ metrics! {
     TimerPump => ("timer_pump", Ms),
     TimerFences => ("timer_fences", Ms),
     Submits => ("submits", Count),
+    SubmitReexec => ("submit_reexec", Count),
     OrderWait => ("order_wait", Ms),
     SyncProbe => ("sync_probe", Ms),
     PipeOfflock => ("pipe_offlock", Ms),

@@ -331,7 +331,7 @@ super::switches! {
         "Drops the SKIP_DRAWS draws only in frames after an even number of presents", requires SKIP_DRAWS;
     SKIP_PIPELINES: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
-    SUBMIT_THREAD: Bool = "off", Gpu, Experimental, OnlyOne,
+    SUBMIT_THREAD: Bool = "off", Gpu, Experimental, Number,
         "Runs submissions, queue signals and waits, and presents on a \"baremetal submit\" thread behind a bounded queue (macOS)";
     SUBMIT_TIMING: Bool = "off", Gpu, Diagnostic, Set,
         "Logs each submission's CPU time, split into prep and encode+commit";

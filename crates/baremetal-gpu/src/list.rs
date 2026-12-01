@@ -566,6 +566,10 @@ extern "system" fn list_release(this: This) -> u32 {
     }
     // Its recording holds `Rc`s of the native host: dropped under the host's lock.
     #[cfg(target_os = "macos")]
+    if !this.is_null() && object::refs(this) == 1 {
+        crate::native::glue::forget_list(this);
+    }
+    #[cfg(target_os = "macos")]
     return crate::native::glue::locked(|| object::release_boxed::<List>(this));
     #[cfg(not(target_os = "macos"))]
     return object::release_boxed::<List>(this);

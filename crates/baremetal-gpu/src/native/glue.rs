@@ -760,15 +760,55 @@ fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() 
 /// through the one [`Fifo`], so a fence is signalled only after the work submitted before it and
 /// the queues keep the order the title gave them.
 enum Job {
-    /// The lists' recordings, moved out of the title's lists.
-    Submit { queue: usize, lists: Vec<MetalList> },
+    /// The lists' recordings, moved out of the title's lists: `(list, Some(recording))`, or
+    /// `(list, None)` for a list executed again, whose recording the thread kept ([`Kept`]).
+    Submit { queue: usize, lists: Vec<(usize, Option<MetalList>)> },
+    /// The list was reset or released: its kept recording goes.
+    ForgetList(usize),
     Signal { queue: usize, fence: usize, initial: u64, value: u64 },
     Wait { queue: usize, fence: usize, initial: u64, value: u64 },
     QueueReleased(usize),
-    FenceReleased(usize),
     Present { queue: usize, keys: Vec<usize> },
     /// Answered once every job before it has run.
     Flush(std::sync::mpsc::Sender<()>),
+}
+
+impl Job {
+    fn kind(&self) -> &'static str {
+        match self {
+            Job::Submit { .. } => "submit",
+            Job::ForgetList(_) => "forget_list",
+            Job::Signal { .. } => "signal",
+            Job::Wait { .. } => "wait",
+            Job::QueueReleased(_) => "queue_released",
+            Job::Present { .. } => "present",
+            Job::Flush(_) => "flush",
+        }
+    }
+}
+
+/// The recordings the submit thread has run, by list: D3D12 lets a closed list be executed again
+/// without `Reset`. Dropped on `Reset` or release ([`Job::ForgetList`]) or when the list is
+/// recorded and submitted anew.
+struct Kept<T>(std::collections::HashMap<usize, T>);
+
+impl<T> Kept<T> {
+    /// Keeps the fresh recordings; gives back the keys in order and the recordings they replaced.
+    fn store(&mut self, lists: Vec<(usize, Option<T>)>) -> (Vec<usize>, Vec<T>) {
+        let mut replaced = Vec::new();
+        let keys = lists
+            .into_iter()
+            .map(|(key, recording)| {
+                replaced.extend(recording.and_then(|r| self.0.insert(key, r)));
+                key
+            })
+            .collect();
+        (keys, replaced)
+    }
+}
+
+thread_local! {
+    static KEPT: std::cell::RefCell<Kept<MetalList>> = std::cell::RefCell::new(Kept(Default::default()));
 }
 
 struct Queued(Job);
@@ -826,13 +866,19 @@ fn submit_worker() -> Option<&'static Fifo<Queued>> {
     static WORKER: OnceLock<Option<Fifo<Queued>>> = OnceLock::new();
     WORKER
         .get_or_init(|| {
-            if cfg!(test) || std::env::var("BAREMETAL_SUBMIT_THREAD").as_deref() != Ok("1") {
+            if cfg!(test) || !baremetal_core::env_flag("BAREMETAL_SUBMIT_THREAD", false) {
                 return None;
             }
             Fifo::spawn("baremetal submit", SUBMIT_QUEUE, |Queued(job)| {
                 ON_SUBMIT_THREAD.with(|on| on.set(true));
                 let _busy = Timer::new(Metric::SubmitBusy);
-                run_job(job);
+                let kind = job.kind();
+                // A dead thread would leave its queued fence signals unrun (the title hangs in a
+                // fence wait) and drop recordings off `TITLE`: end the run as a title panic does.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(job))).is_err() {
+                    tracing::error!("the submit thread panicked in a {kind} job: aborting");
+                    std::process::abort();
+                }
             })
         })
         .as_ref()
@@ -866,10 +912,15 @@ fn flush(w: &Fifo<Queued>) {
 
 fn run_job(job: Job) {
     match job {
-        Job::Submit { queue, lists } => {
-            submit_now(queue as This, &Lists::Owned(&lists));
-            for list in lists {
-                super::list_local::retire_list(list);
+        Job::Submit { queue, lists } => KEPT.with_borrow_mut(|kept| {
+            let (keys, replaced) = kept.store(lists);
+            replaced.into_iter().for_each(super::list_local::retire_list);
+            let recordings: Vec<&MetalList> = keys.iter().filter_map(|k| kept.0.get(k)).collect();
+            submit_now(queue as This, &Lists::Owned(&recordings));
+        }),
+        Job::ForgetList(list) => {
+            if let Some(recording) = KEPT.with_borrow_mut(|kept| kept.0.remove(&list)) {
+                super::list_local::retire_list(recording);
             }
         }
         Job::Signal { queue, fence, initial, value } => {
@@ -886,9 +937,6 @@ fn run_job(job: Job) {
         }
         Job::QueueReleased(queue) => {
             with_title_kind(Metric::HoldResource, |t| t.forget_queue(queue));
-        }
-        Job::FenceReleased(fence) => {
-            with_title_kind(Metric::HoldResource, |t| t.forget_fence(fence));
         }
         Job::Present { queue, keys } => {
             present_now(queue, &keys);
@@ -931,7 +979,7 @@ fn the_submit_queue_runs_jobs_in_order_and_counts_them() {
 /// Where a submission's lists are: the title's, locked one at a time, or ones the submit thread owns.
 pub(super) enum Lists<'a> {
     Live(&'a [This]),
-    Owned(&'a [MetalList]),
+    Owned(&'a [&'a MetalList]),
 }
 
 impl Lists<'_> {
@@ -942,7 +990,7 @@ impl Lists<'_> {
                     f(&crate::list::native(l).lock().unwrap_or_else(|e| e.into_inner()));
                 }
             }
-            Lists::Owned(lists) => lists.iter().for_each(f),
+            Lists::Owned(lists) => lists.iter().for_each(|&l| f(l)),
         }
     }
 }
@@ -955,24 +1003,46 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     }
     if let Some(w) = submit_worker() {
         let live = || lists.iter().filter(|l| !l.is_null());
-        // A list already moved over has nothing left to move: its next submission waits for the
-        // thread to catch up and runs here, whatever was recorded since.
-        if live().any(|&l| crate::list::native(l).lock().unwrap_or_else(|e| e.into_inner()).fast.taken) {
-            flush(w);
-        } else {
-            let taken = live()
-                .map(|&l| {
-                    let mut list = crate::list::native(l).lock().unwrap_or_else(|e| e.into_inner());
-                    let recording = std::mem::take(&mut *list);
-                    list.fast.taken = true;
-                    recording
-                })
-                .collect();
-            enqueue(w, Job::Submit { queue: queue as usize, lists: taken });
-            return;
-        }
+        let taken = live()
+            .map(|&l| {
+                let mut list = crate::list::native(l).lock().unwrap_or_else(|e| e.into_inner());
+                if list.fast.taken {
+                    // Executed again without `Reset`: the thread resubmits the recording it kept.
+                    frame_time::count(Metric::SubmitReexec, 1);
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| tracing::warn!("a list executed again without Reset: resubmitting its kept recording"));
+                    return (l as usize, None);
+                }
+                let recording = std::mem::take(&mut *list);
+                list.fast.taken = true;
+                (l as usize, Some(recording))
+            })
+            .collect();
+        // What these draws wrote is the GPU's now, before a CPU write that follows (`texture_cpu_written`).
+        apply_drew();
+        enqueue(w, Job::Submit { queue: queue as usize, lists: taken });
+        return;
     }
     submit_now(queue, &Lists::Live(lists));
+}
+
+/// A list's kept recording goes when the list is reset or released.
+pub(crate) fn forget_list(this: This) {
+    if this.is_null() {
+        return;
+    }
+    let Some(w) = submit_worker() else { return };
+    if crate::list::native(this).lock().unwrap_or_else(|e| e.into_inner()).fast.taken {
+        enqueue(w, Job::ForgetList(this as usize));
+    }
+}
+
+/// Makes the textures drawn so far the GPU's.
+fn apply_drew() {
+    let drew = std::mem::take(&mut *DREW.lock().unwrap_or_else(|e| e.into_inner()));
+    if !drew.is_empty() {
+        with_title_kind(Metric::HoldSubmit, |t| drew.into_iter().for_each(|key| t.gpu_written(key)));
+    }
 }
 
 fn submit_now(queue: This, lists: &Lists) {
@@ -1129,7 +1199,12 @@ pub(crate) fn fence_poll(fence: This) {
 
 /// `GetCompletedValue` of a fence that has no GPU behind it yet: nothing to ask.
 pub(crate) fn fence_released(fence: This) {
-    send(Job::FenceReleased(fence as usize));
+    // The fence's state is read and written at once on this thread: a queued forget could wipe a
+    // new fence that took the address.
+    if let Some(w) = submit_worker() {
+        flush(w);
+    }
+    with_title_kind(Metric::HoldResource, |t| t.forget_fence(fence as usize));
 }
 
 /// Blocks until fence `fence` reaches `value` (the title's `SetEventOnCompletion` with no event):
@@ -6684,6 +6759,7 @@ pub(crate) fn wait_value(this: This, w: Wait) {
 
 /// `Reset`: forgets what was recorded; retired `Rc`s are dropped by the next `TITLE` holder.
 pub(crate) fn reset_list(this: This) {
+    forget_list(this);
     if super::list_local::enabled() {
         with_plain_list(this, |l| super::list_local::retire_list(std::mem::take(l)));
         return;
@@ -6945,4 +7021,19 @@ fn deferred_memory_reclaim_runs_outside_title_lock_on_title_thread() {
         1,
         "RawMemory::drop must run on a title thread strictly after releasing TITLE (2 = ran under TITLE!)"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn a_list_executed_again_resubmits_its_kept_recording() {
+    let mut kept = Kept(Default::default());
+    let (keys, replaced) = kept.store(vec![(1, Some("draws")), (2, Some("more"))]);
+    assert_eq!((keys, replaced), (vec![1, 2], vec![]));
+    // Executed again: nothing new, the same recording is still there.
+    let (keys, replaced) = kept.store(vec![(1, None)]);
+    assert_eq!((keys, replaced), (vec![1], vec![]));
+    assert_eq!(kept.0.get(&1), Some(&"draws"));
+    // Recorded anew after a reset: the old recording is given back to be retired.
+    let (_, replaced) = kept.store(vec![(1, Some("again"))]);
+    assert_eq!(replaced, vec!["draws"]);
 }
