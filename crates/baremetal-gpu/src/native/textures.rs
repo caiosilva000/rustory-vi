@@ -37,6 +37,8 @@ const UNORDERED_ACCESS: u32 = 4;
 
 #[cfg(target_os = "macos")]
 pub(crate) mod bake;
+#[cfg(target_os = "macos")]
+mod memory_trace;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
 pub(crate) const HEAP_READ_KEEP: u64 = 64;
@@ -4445,6 +4447,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.memory_logged = Some(std::time::Instant::now());
         tracing::info!("memory by kind: textures: {}", self.memory_breakdown());
         tracing::info!("memory by kind: buffers: {}", self.host.buffer_breakdown());
+        #[cfg(target_os = "macos")]
+        memory_trace::report(self);
         #[cfg(target_os = "macos")]
         baremetal_metal::memory_trace::report();
     }
