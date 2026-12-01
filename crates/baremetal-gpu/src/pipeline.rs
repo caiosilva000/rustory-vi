@@ -345,27 +345,7 @@ impl Shader {
     #[cfg(target_os = "macos")]
     pub(crate) fn native(&self) -> Result<&Arc<baremetal_shader::emit::HostShader>, &str> {
         self.native
-            .get_or_init(|| {
-                let mut container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-                // For `baremetal translate --cache`, once the translator has changed.
-                crate::native::shaders::keep(&container);
-                let made = crate::native::shaders::translate(&container).map(Arc::new);
-                if (made.is_err() || std::env::var_os("BAREMETAL_DUMP_ALL_SHADERS").is_some())
-                    && let Some(dir) = std::env::var_os("BAREMETAL_DUMP_REFUSED")
-                {
-                    let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{}_{}.bin", self.stage, self.hash)), &*container);
-                }
-                // A graphics container is read again (rectangle lists, linking, variants): it goes
-                // once it is on disk. A compute container is read again from the title.
-                if !matches!(self.stage, "vertex" | "mesh" | "pixel") {
-                    held_sub(self.stage, container.len());
-                    *container = Vec::new();
-                } else {
-                    drop(container);
-                    self.release_if_kept(crate::prewarm::kept_dir().as_deref());
-                }
-                made
-            })
+            .get_or_init(|| self.translate_native(crate::prewarm::kept_dir().as_deref()))
             .as_ref()
             .map_err(String::as_str)
     }
@@ -589,6 +569,33 @@ impl Shader {
                 crate::native::shaders::translate_threads(&self.container_again()?).map(Arc::new)
             })
             .clone()
+    }
+
+    /// The translation itself. The container may be gone already (the prewarm lets go of what it
+    /// has put in the disk cache), so it comes from [`Self::container_from`].
+    #[cfg(target_os = "macos")]
+    fn translate_native(&self, kept: Option<&std::path::Path>) -> Result<Arc<baremetal_shader::emit::HostShader>, String> {
+        let container = self.container_from(kept)?;
+        // For `baremetal translate --cache`, once the translator has changed.
+        crate::native::shaders::keep(&container);
+        let made = crate::native::shaders::translate(&container).map(Arc::new);
+        if (made.is_err() || std::env::var_os("BAREMETAL_DUMP_ALL_SHADERS").is_some())
+            && let Some(dir) = std::env::var_os("BAREMETAL_DUMP_REFUSED")
+        {
+            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{}_{}.bin", self.stage, self.hash)), &container);
+        }
+        // A graphics container is read again (rectangle lists, linking, variants): it goes once
+        // it is on disk. A compute container is read again from the title.
+        if matches!(self.stage, "vertex" | "mesh" | "pixel") {
+            self.release_if_kept(kept);
+        } else {
+            let mut held = self.container.lock().unwrap_or_else(|e| e.into_inner());
+            if !held.is_empty() {
+                held_sub(self.stage, held.len());
+                *held = Vec::new();
+            }
+        }
+        made
     }
 
     /// Lets the container go if the kept-containers folder `kept` holds it, so that
@@ -2207,6 +2214,25 @@ mod pieces_tests {
         s.release_if_kept(Some(dir));
         assert!(s.container.lock().unwrap().is_empty());
         assert_eq!(s.container_from(Some(dir)).unwrap(), b);
+    }
+
+    #[test]
+    fn a_released_container_still_translates() {
+        let b = test_compute_container(&[0xBF81_0000], &[], 5);
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        for stage in ["compute", "vertex"] {
+            let s = Shader::new(stage, &b);
+            let before = held_by_kind();
+            crate::prewarm::keep(dir, &s.hash, &b);
+            s.release_if_kept(Some(dir));
+            assert!(s.container.lock().unwrap().is_empty());
+            // What the prewarm leaves behind: the first bind translates from the disk copy.
+            s.translate_native(Some(dir)).expect("translates from the kept file");
+            assert!(s.container.lock().unwrap().is_empty());
+            let after = held_by_kind();
+            assert!(after.iter().zip(before).all(|(a, b)| *a <= b), "no counter grows or wraps: {before:?} -> {after:?}");
+        }
     }
 
     #[test]
