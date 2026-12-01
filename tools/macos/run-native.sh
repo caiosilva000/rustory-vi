@@ -147,11 +147,12 @@ if (( mute )); then
   export BAREMETAL_MUTE="${BAREMETAL_MUTE:-1}"
 fi
 
-# Verify Apple's Metal Shader Converter (>= 3.0) with a matching slice; auto-discover if unset.
+# Verify Apple's Metal Shader Converter (>= 3.0) for macOS with a matching slice; auto-discover if unset.
 msc_usable() {
   [[ -f "$1" ]] \
     && nm -gU "$1" 2>/dev/null | grep -q IRCompilerSetFunctionConstantResourceSpace \
-    && lipo -archs "$1" 2>/dev/null | grep -qw "$msc_arch"
+    && lipo -archs "$1" 2>/dev/null | grep -qw "$msc_arch" \
+    && vtool -arch "$msc_arch" -show-build "$1" 2>/dev/null | grep -q "platform MACOS"
 }
 msc="${BAREMETAL_MSC_DYLIB:-${VICTORY_MSC_DYLIB:-/usr/local/lib/libmetalirconverter.dylib}}"
 if ! msc_usable "$msc"; then
