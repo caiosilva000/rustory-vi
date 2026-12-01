@@ -1,9 +1,11 @@
 #!/bin/bash
 # Runs Rustory VI and saves a log you can attach to a tester report.
-# Usage: tools/macos/run-native.sh [--headless] [--low-memory] [--seconds N] [--console series-x|series-s] [--lifted DIR] [game folder or .exe]
+# Usage: tools/macos/run-native.sh [--headless] [--low-memory] [--max-fps] [--mute] [--seconds N] [--console series-x|series-s] [--lifted DIR] [game folder or .exe]
 #        tools/macos/run-native.sh --settings
 #   --headless            no window; frames go to an offscreen layer
 #   --low-memory          cap host texture copies (BAREMETAL_METAL_TEXTURE_BUDGET_MB=3072 on <=24 GB, else 6144) and evict cold heap textures
+#   --max-fps             turn on MetalFX upscaling and CPU/GPU speedups (sets unset BAREMETAL_* switches)
+#   --mute                drop game audio on the silent clock (BAREMETAL_MUTE=1)
 #   --seconds N, --seconds=N stop the run after N decimal seconds (default: run until you close it)
 #   --console MODEL       override the saved console (Automatic: series-s on <=24 GB Macs, else series-x)
 #   --lifted DIR          run the arm64 build (no Rosetta) on the recompiled title in DIR (docs/recompiler.md)
@@ -41,11 +43,15 @@ seconds=0
 console=""
 lifted=""
 low_memory=0
+max_fps=0
+mute=0
 self_test_only=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --headless) headless=(--headless); shift ;;
     --low-memory) low_memory=1; shift ;;
+    --max-fps) max_fps=1; shift ;;
+    --mute) mute=1; shift ;;
     --self-test) self_test_only=1; shift ;;
     --seconds)
       [[ $# -ge 2 ]] || { echo "--seconds requires a non-negative decimal integer" >&2; exit 2; }
@@ -59,7 +65,7 @@ while [[ $# -gt 0 ]]; do
     --lifted)
       [[ -d "${2:-}" ]] || { echo "--lifted requires the folder of the recompiled title" >&2; exit 2; }
       lifted="$(cd "$2" && pwd)"; shift 2 ;;
-    -h|--help) sed -n 2,16p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,18p "$0"; exit 0 ;;
     *) break ;;
   esac
 done
@@ -71,7 +77,7 @@ fi
 decimal_seconds=$((10#$seconds))
 # Bash silently wraps overflowing integers, which could disable or shorten the timer.
 [[ "$seconds" =~ ^0*$decimal_seconds$ ]] || { echo "--seconds exceeds the timer range" >&2; exit 2; }
-[[ $# -le 1 ]] || { sed -n 2,16p "$0"; exit 2; }
+[[ $# -le 1 ]] || { sed -n 2,18p "$0"; exit 2; }
 script_dir=$(cd "$(dirname "$0")" && pwd) || exit 2
 source "$script_dir/native-binary.sh"
 settings_dir=$(launcher_settings_dir)
@@ -117,6 +123,18 @@ if (( low_memory )); then
   if [[ -z "${BAREMETAL_METAL_TEXTURE_BUDGET_MB:-}" ]]; then
     export BAREMETAL_METAL_TEXTURE_BUDGET_MB=$(default_texture_budget "$ram_gb")
   fi
+fi
+if (( max_fps )); then
+  export BAREMETAL_UPSCALER="${BAREMETAL_UPSCALER:-8}"
+  export BAREMETAL_PROBE_ONCE_A_FRAME="${BAREMETAL_PROBE_ONCE_A_FRAME:-1}"
+  export BAREMETAL_MIRROR_CACHE_KEEP="${BAREMETAL_MIRROR_CACHE_KEEP:-1}"
+  export BAREMETAL_TEXBUF_WINDOW="${BAREMETAL_TEXBUF_WINDOW:-1}"
+  export BAREMETAL_F16_DENORMAL_ADD="${BAREMETAL_F16_DENORMAL_ADD:-1}"
+  export BAREMETAL_SUBMIT_THREAD="${BAREMETAL_SUBMIT_THREAD:-1}"
+  export BAREMETAL_DSTORAGE_REUSE_FILE_INPUT="${BAREMETAL_DSTORAGE_REUSE_FILE_INPUT:-1}"
+fi
+if (( mute )); then
+  export BAREMETAL_MUTE="${BAREMETAL_MUTE:-1}"
 fi
 
 # Verify Apple's Metal Shader Converter (>= 3.0) with a matching slice; auto-discover if unset.
