@@ -341,6 +341,8 @@ super::switches! {
         "0: texture probe reads run under the title lock again instead of off the lock";
     TABLE_CLEAN: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables the check that skips re-reading descriptor tables found clean within one submission";
+    TABLE_CLEAN_RANGES: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: a descriptor table that overlaps entries already found clean in a submission is read whole again";
     TEXTURE_BACK: Enum = "unset", Gpu, Experimental, Value,
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,

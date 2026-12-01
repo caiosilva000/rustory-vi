@@ -231,6 +231,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[cfg(test)]
     quick_mirrored: Cell<u64>,
     table_clean: bool,
+    /// `BAREMETAL_TABLE_CLEAN_RANGES`: a table overlapping clean entries reads only the rest.
+    table_ranges: bool,
     clean_tables: table_clean::CleanTables,
     last_pool: PoolHit<B::Buffer>,
     release_generation: Cell<u64>,
@@ -694,6 +696,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             follow_pool_views: std::env::var("BAREMETAL_FOLLOW_POOL_VIEWS").as_deref() != Ok("0"),
             follow_changed: std::env::var("BAREMETAL_FOLLOW_CHANGED").as_deref() != Ok("0"),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
+            table_ranges: std::env::var("BAREMETAL_TABLE_CLEAN_RANGES").as_deref() != Ok("0"),
             clean_tables: Default::default(),
             last_pool: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
@@ -3321,7 +3324,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let dependencies = table_clean::Dependencies {
                 memory: pool_gen, resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             };
-            if self.clean_tables.contains(table, dependencies) {
+            let mut gaps = self.clean_tables.gaps(table, dependencies);
+            // Off: a table not wholly clean is read whole, as before ranges were kept.
+            if !self.table_ranges && !gaps.is_empty() {
+                gaps.clear();
+                gaps.push((*at, end));
+            }
+            if gaps.is_empty() {
+                self.clean_tables.recycle(gaps);
                 #[cfg(target_os = "macos")]
                 if self.trace_mirrors {
                     frame_time::count(Metric::TableClean, 1);
@@ -3333,6 +3343,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(target_os = "macos")]
             if self.trace_mirrors { frame_time::count(Metric::TableScan, 1); }
             let mut complete = true;
+            let mut whole_all = true;
+            let mut reads_failed = 0;
+            #[cfg(target_os = "macos")]
+            if self.trace_mirrors {
+                let scanned: usize = gaps.iter().map(|g| g.1 - g.0).sum();
+                frame_time::count(Metric::TableEntriesScanned, scanned as u64);
+                frame_time::count(Metric::TableEntriesSkipped, (end - *at - scanned) as u64);
+            }
+            // Each part of the table not known clean is read on its own.
+            for &(gap_at, gap_end) in &gaps {
+            let (at, end) = (&gap_at, gap_end);
             // Plain loads where the heap's memory is known readable; otherwise the whole span in
             // one read (a system call each), entry by entry only if part of it cannot be read.
             let loads = self.records_readable(h);
@@ -3455,7 +3476,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 checked += (exact_from - *at) as u64;
                 self.quick.replace(quick);
             }
-            let mut reads_failed = 0;
             for index in exact_from..end {
                 let (record, read) = record_of(index);
                 checked += 1;
@@ -3470,9 +3490,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 mirror_entry(index, record, read, Quick::General, res_gen);
             }
+            whole_all &= whole;
+            }
+            self.clean_tables.recycle(gaps);
             // A UAV can create a twin during this scan; never certify earlier entries against
             // an epoch they were not checked against. Mapping changes likewise force a retry.
-            if complete && whole && dependencies == (table_clean::Dependencies {
+            if complete && whole_all && dependencies == (table_clean::Dependencies {
                 memory: self.memory.generation(), resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             }) { self.clean_tables.mark(table, dependencies); }
             causes.reads_failed = reads_failed;

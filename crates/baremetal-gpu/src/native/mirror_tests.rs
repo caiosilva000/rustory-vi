@@ -498,6 +498,57 @@ fn dense_quick_mirrors_match_the_reference_host_through_random_writes() {
     assert!(hosts[0].0.backend.writes.get() > 5_000);
 }
 
+/// Tables that overlap within one preparation, with the title writing between preparations: the
+/// host that keeps clean entries as ranges ends as the one that reads every table whole.
+#[test]
+fn overlapping_tables_in_a_preparation_match_whole_table_reads() {
+    use crate::descriptor::View;
+    const N: usize = 300;
+    const A: u64 = 0x7000_0000;
+    let mut records = vec![0u32; N * 8];
+    let start = records.as_mut_ptr() as u64;
+    let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None };
+    let hosts: Vec<_> = [true, false].into_iter().map(|clean| {
+        let mut h = NativeHost::new(Recording::default());
+        (h.record_loads, h.cache_mirrors, h.table_clean) = (true, true, clean);
+        let heap = h.heap(HeapKind::Resource, start, N).unwrap();
+        h.memory.mapped(A as usize, 65536, &pool, 0);
+        (h, heap)
+    }).collect();
+    let mut seed = 0x9e3779b97f4a7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize
+    };
+    for step in 0..400 {
+        for _ in 0..1 + next() % 12 {
+            let i = next() % N;
+            let handle = start + (i * 32) as u64;
+            if next() % 6 == 0 {
+                records[i * 8..][..3].fill(0);
+            } else {
+                crate::descriptor::record(handle, View::Constant(A + (next() % 128 * 256) as u64, 256));
+            }
+        }
+        let tables: Vec<_> = (0..2 + next() % 8).map(|_| (next() % N, 1 + next() % 40)).collect();
+        for (h, heap) in &hosts {
+            h.prep_scope.set(h.prep_scope.get() + 1);
+            let _scope = h.clean_tables.begin(h.table_clean);
+            for &(at, width) in &tables {
+                let binding = Binding { table_entries: vec![(0, width)], ..Binding::default() };
+                h.remirror_tables(&[Some(Root::Table(heap.clone(), at))], Some(&binding));
+            }
+        }
+        let state = |(h, heap): &(NativeHost<Recording>, Rc<NativeHeap<Recording>>)| {
+            let entries: Vec<_> = (0..N).map(|i| (heap.heap.borrow().get(&i).copied(), heap.mirrored.borrow().get(&i).map(|s| s.record))).collect();
+            (entries, h.backend.writes.get())
+        };
+        assert!(state(&hosts[0]) == state(&hosts[1]), "step {step}: ranges differ from whole-table reads");
+    }
+}
+
 /// Plain record loads only while the heap's memory is known readable: asked of the kernel once
 /// a preparation for title memory, never after the title released the heap.
 #[test]
@@ -2694,8 +2745,9 @@ fn a_table_skipped_as_clean_still_needs_its_entries() {
         draw(&h, &heap, 0, &reading(2));
     });
     // B skipped as clean the second time (two tables checked, not three); A's attempts past its
-    // bound are its 10 entries never mirrored and entry 13, which B needs.
-    assert_eq!(c.past, Past { tables: 2, entries: 14, attempts: 11, unneeded: 10, undetermined: 0, as_data: 0 });
+    // bound are its 10 entries never mirrored. Entry 13, which B needs, is clean from B's first
+    // check in this preparation, so A does not read it again.
+    assert_eq!(c.past, Past { tables: 2, entries: 14, attempts: 10, unneeded: 10, undetermined: 0, as_data: 0 });
     assert!(consistent(&c.past));
 }
 
