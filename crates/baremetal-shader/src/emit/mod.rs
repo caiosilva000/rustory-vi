@@ -521,6 +521,8 @@ pub struct Options {
     pub lds_bounds: bool,
     /// Translated pixel shaders read and apply the draw's quad sample mask.
     pub quad_sample_mask: bool,
+    /// Use the native heap's W range metadata for 3D unordered views.
+    pub volume_uav_range: bool,
     /// Disable the acyclic multi-console-wave if-conversion fallback (round 1).
     /// Kept in Options so a cached success cannot bypass the refusal switch.
     pub no_if_convert: bool,
@@ -1143,6 +1145,7 @@ fn emit_fast(
         narrow_waves: options.narrow_waves,
         wave32_host: options.wave32_host,
         zero_copy_memory: options.zero_copy_memory,
+        volume_uav_range: options.volume_uav_range,
         rect_list: options.rect_list,
         copy_params: options.copy_params,
         bvh_no_hit: options.bvh_no_hit,
@@ -2574,6 +2577,7 @@ mod tests {
             narrow_waves: false,
             wave32_host: false,
             zero_copy_memory: false,
+            volume_uav_range: false,
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
