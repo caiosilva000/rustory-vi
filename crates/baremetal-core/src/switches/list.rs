@@ -263,6 +263,8 @@ super::switches! {
         "0 records binds under the title lock again instead of in the list-local path";
     LIST_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 restores list recording under the title lock instead of the list-local path";
+    LOAD_BEFORE_WRITE: Bool = "on", Gpu, KillSwitch, Number,
+        "A GPU-writable texture made after a submission's sync takes its first upload before that submission's work";
     MAGENTA: Bool = "off", Gpu, Diagnostic, Set,
         "Fills new render targets with magenta, so a target never drawn into stays magenta";
     MESH_FIT: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -459,6 +461,10 @@ super::switches! {
         "Warns on every list value write, memory-value wait and ExecuteCommandLists submission";
     TRACE_XMEM_PROTECT: Bool = "off", Gpu, Diagnostic, SetNotEmptyNotZero,
         "Logs XMemVirtualAlloc protections and, every 10 s, range counts by protection";
+    UAV_DECLARED_ONLY: Bool = "off", Gpu, Experimental, Number,
+        "A dispatch marks GPU-written only the table entries its shader declares, not at least 16";
+    WRITTEN_BEFORE_SYNC: Bool = "off", Gpu, Experimental, Number,
+        "Textures earlier dispatches wrote stop taking title memory before the next sync, not after it";
 
     // Metal
     COMPUTE_BATCH_GATES: Bool = "on", Metal, KillSwitch, UnlessZero,
@@ -533,6 +539,8 @@ super::switches! {
         "Pixel 64-bit image atomics at the own texel use the lock path instead of rasterizer-ordered views";
     PROVE_DESCRIPTOR_RELAYS: Bool = "on", Shader, KillSwitch, Number,
         "Carries a lockstep branch's mask proof through single-entry jumps when a descriptor dword has no host value";
+    PROVE_MESH_SPILL_COPIES: Bool = "on", Shader, KillSwitch, Number,
+        "Retries an unmade Wave64 mesh mask join after proving its spill arms copied one scalar dword (#11, remove 2026-12-08)";
     SHADER_LOOP_LIMIT: Int = "16384", Shader, Diagnostic, Value,
         "Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384";
     STALE_JOINS: Bool = "off", Shader, Experimental, Number,

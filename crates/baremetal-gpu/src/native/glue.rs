@@ -1076,12 +1076,7 @@ fn submit_now(queue: This, lists: &Lists) {
         let hand_over = worker.is_some_and(ProbeWorker::idle);
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
             let _t = Timer::new(Metric::SyncJobs);
-            if super::textures::barrier_ownership() {
-                drain_barrier_owned(t);
-                for key in t.host.take_gpu_written() {
-                    t.gpu_written(key);
-                }
-            }
+            take_dispatch_writes(t);
             {
                 let _named = Timer::new(Metric::SyncNamed);
                 if t.names_wanted() {
@@ -1153,6 +1148,11 @@ fn submit_now(queue: This, lists: &Lists) {
         let drew = std::mem::take(&mut *DREW.lock().unwrap_or_else(|e| e.into_inner()));
         for key in drew.into_iter().chain(t.host.take_gpu_written()) {
             t.gpu_written(key);
+        }
+        // Textures made while this submission read title memory off the lock: their first upload
+        // before the work below writes them, not at the next sync over what it wrote.
+        if unlocked && super::textures::load_before_write() {
+            t.load_before_gpu_writes();
         }
         // A queue that cannot be made yet still takes the work: the pump makes it when the work
         // may run, or pays the work's value writes on the CPU (#532).
@@ -1295,6 +1295,21 @@ static BARRIER_OWNED: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std:
 pub(crate) fn barrier_gpu_owned(resource: This) {
     if !resource.is_null() && crate::resource::is_resource(resource) {
         BARRIER_OWNED.lock().unwrap_or_else(|e| e.into_inner()).insert(resource as usize);
+    }
+}
+
+/// Before a submission's sync reads title memory: the barrier-owned textures
+/// (`BAREMETAL_BARRIER_OWNERSHIP`), and under it or `BAREMETAL_WRITTEN_BEFORE_SYNC` what earlier
+/// submissions' dispatches wrote, are the GPU's (off, those marks are taken after the sync, so a
+/// change in their memory meanwhile is still uploaded over what the dispatches wrote).
+pub(super) fn take_dispatch_writes(t: &mut MetalTitle) {
+    if super::textures::barrier_ownership() {
+        drain_barrier_owned(t);
+    }
+    if super::textures::barrier_ownership() || super::textures::written_before_sync() {
+        for key in t.host.take_gpu_written() {
+            t.gpu_written(key);
+        }
     }
 }
 
@@ -2462,9 +2477,11 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
 /// `ClearUnorderedAccessViewUint` / `...Float` of the view at descriptor slot `cpu` (ignored on
 /// the native host before): a texture view's level is cleared as a render pass's load action
 /// does, if the texture is also a render target; a depth texture's on the plane of its
-/// writable twin the view names; a buffer view is filled, when the value is one byte repeated
-/// (what a fill can write). The title was not seen calling these in its first world
-/// frames (2026-11-27), so this is exercised by the GPU test only.
+/// writable twin the view names, in the plane's own format; a buffer view is filled, when its
+/// element is one byte repeated (what a fill can write). The uint clear copies each value's low
+/// bits into its channel, with no format conversion (D3D12): [`super::uav_clear`] (#528).
+/// All zeros clear any view, whatever its format. The title was not seen calling these in its
+/// first world frames (2026-11-27), so this is exercised by the GPU tests only.
 /// shortcut: the whole view, whatever the rectangles; slice 0 of an array; a texture that is
 /// unordered access alone is not cleared (`NativeHost::unordered_clear_target`).
 pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: bool) {
@@ -2494,18 +2511,21 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
             }
         }
         match target {
-            super::host::ClearTarget::Texture(texture) => {
-                let color = if float { values.map(f32::from_bits) } else { values.map(|v| v as f32) };
-                l.list.clear_render_target(&texture, color);
+            // Zero bits are 0.0 in every format, known or not (the commonest clear).
+            super::host::ClearTarget::Texture(texture, _) if values == [0; 4] => {
+                l.list.clear_render_target_exact(&texture, [0.0; 4]);
             }
-            super::host::ClearTarget::Buffer(addr, len) => {
-                let bytes = values[0].to_le_bytes();
-                if bytes.iter().all(|&b| b == bytes[0]) {
-                    l.list.fill(addr, len, bytes[0]);
-                } else {
-                    warn_once("an unordered access clear of a buffer to a value that is not one byte repeated: not done");
-                }
+            super::host::ClearTarget::Texture(texture, _) if float => {
+                l.list.clear_render_target(&texture, values.map(f32::from_bits));
             }
+            super::host::ClearTarget::Texture(texture, format) => match format.and_then(|f| super::uav_clear::uint_clear_color(f, values)) {
+                Some(color) => l.list.clear_render_target_exact(&texture, color),
+                None => warn_once("an unordered access uint clear of a texture whose format no clear colour sets to those bits: not done"),
+            },
+            super::host::ClearTarget::Buffer(addr, len) => match super::uav_clear::buffer_clear_byte(&view, values, float) {
+                Some(byte) => l.list.fill(addr, len, byte),
+                None => warn_once("an unordered access clear of a buffer to an element that is not one byte repeated: not done"),
+            },
         }
     });
 }

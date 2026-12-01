@@ -77,7 +77,7 @@ The full list is the [issue tracker](../../issues), ranked P0 to P2 and planned 
 
 The project builds on BareMetalVI; in the code, the crates and binary remain `baremetal*` and switches accept both `BAREMETAL_*` and legacy `VICTORY_*` names. Use `--low-memory` with `tools/macos/run-native.sh` on 16–24 GB Macs to cap texture upload memory and keep the swap/working-set guards active, or `--lifted DIR` to run without Rosetta.
 
-Deep notes live in [`docs/native-host.md`](docs/native-host.md) and [`docs/native-host-2.md`](docs/native-host-2.md) (frozen: no new entries). Every switch is listed in [`docs/switches.md`](docs/switches.md). The design of the pieces is in [`docs/architecture.md`](docs/architecture.md) and [`docs/metal-backend.md`](docs/metal-backend.md).
+The [native host index](docs/native-host.md) links to the frozen notes by topic. Every switch is listed in [`docs/switches.md`](docs/switches.md). The design of the pieces is in [`docs/architecture.md`](docs/architecture.md) and [`docs/metal-backend.md`](docs/metal-backend.md).
 
 ## Get it running
 
