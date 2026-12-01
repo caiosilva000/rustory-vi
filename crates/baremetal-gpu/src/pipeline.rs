@@ -551,6 +551,8 @@ impl Shader {
         }
         crate::native::shaders::keep(&container);
         if crate::native::shaders::cached(&container) {
+            drop(container);
+            self.release_if_kept(crate::prewarm::kept_dir().as_deref());
             self.ahead.store(true, Relaxed);
             return 0;
         }
@@ -563,6 +565,8 @@ impl Shader {
             let _ = self.native.set(made.map(Arc::new));
             return held;
         }
+        drop(container);
+        self.release_if_kept(crate::prewarm::kept_dir().as_deref());
         self.ahead.store(true, Relaxed);
         0
     }
