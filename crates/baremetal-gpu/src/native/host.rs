@@ -5832,8 +5832,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let front = held.pop_front().expect("front exists");
             for &(dst, len, value) in &front.fills {
                 match self.resolve_or_alias(dst, len as u64) {
-                    // SAFETY: the range lies inside title memory mapped now: it resolved.
                     Ok((_buffer, ptr)) => {
+                        // SAFETY: the range lies inside title memory mapped now: it resolved.
                         unsafe { std::ptr::write_bytes(ptr as *mut u8, value, len) };
                         #[cfg(target_os = "macos")]
                         super::note_texture_write(dst as usize, len);

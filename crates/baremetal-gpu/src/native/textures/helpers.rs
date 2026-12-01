@@ -143,6 +143,7 @@ pub(crate) fn run(work: &(dyn Fn() + Sync)) -> bool {
 }
 
 /// Threads a [`run`] spreads its work over: the helpers and the caller.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn threads() -> usize {
     pool().map_or(1, |p| p.helpers.load(Ordering::Acquire) + 1)
 }
