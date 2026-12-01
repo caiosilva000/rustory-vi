@@ -21,6 +21,7 @@ static PAGES: AtomicUsize = AtomicUsize::new(0);
 static PAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// The pages all live dense heaps have made, and their bytes.
+#[cfg(target_os = "macos")]
 pub(crate) fn pages_live() -> (usize, usize) {
     (PAGES.load(Relaxed), PAGE_BYTES.load(Relaxed))
 }
