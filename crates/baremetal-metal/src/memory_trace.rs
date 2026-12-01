@@ -32,6 +32,8 @@ pub fn report() {
         system_wired_mib = ?wired_mib(),
         "memory by kind: shader activity"
     );
+    let (pages, bytes) = crate::dense::pages_live();
+    tracing::info!("memory by kind: dense pages {pages} ({} MiB)", bytes >> 20);
     if let Some(task) = task_memory() {
         tracing::info!("memory by kind: process: {task}");
     }

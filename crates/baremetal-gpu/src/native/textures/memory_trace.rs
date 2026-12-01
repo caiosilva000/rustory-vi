@@ -18,6 +18,12 @@ pub(super) fn report<B: PresentBackend + DescriptorBackend>(title: &Title<B>) {
     tracing::info!("memory by kind: pools: {}", pools(&title.host));
     tracing::info!("memory by kind: blank textures: {}", blank(title));
     tracing::info!("memory by kind: views: {}", crate::descriptor::with_views(census));
+    let [gc, gb, cc, cb] = crate::pipeline::held_by_kind();
+    tracing::info!(
+        "memory by kind: shader containers held: graphics {gc} ({} MiB), compute {cc} ({} MiB)",
+        mib(gb as u64),
+        mib(cb as u64),
+    );
 }
 
 /// The title's pools: their bytes, the bytes the title shows the host now (each once), and their
