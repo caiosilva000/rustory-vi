@@ -649,7 +649,7 @@ Off by default, environment variables of the host process. The native host's swi
 
 The first-chance log (`seh::dispatch`) shows a breakpoint's `rip` as the `int3` itself, as Windows x64 does; each fault also logs module+offset, `[rcx]` and its bytes, and the abort prints the last 8, so the fatal null read cannot hide the fault behind it.
 
-`NativeImage::finalize` (`rosetta_loops`, on by default; `BAREMETAL_PATCH_ROSETTA_LOOPS=0` opts out, details in [native-host-2.md](native-host-2.md#load-time-patching-of-rosetta-cache-line-loops-110)) patches `clwb`/`clflushopt` flush loops to `nop` and `clzero` clearing loops to per-site stubs. Anything unpatched (`=0`, standalone hints or `clzero`, `monitorx`/`mwaitx`, SSE4a `insertq`/`extrq`) goes through `seh::signal`: a whole `clwb [p]; add p, 0x40; cmp p, limit; jbe/jb` flush loop is skipped in one signal, `clzero` zeroes the line or the whole clearing loop, `mwaitx` yields, and `insertq`/`extrq` run on the saved XMM registers.
+`NativeImage::finalize` (`rosetta_loops`, on by default; `BAREMETAL_PATCH_ROSETTA_LOOPS=0` opts out, details in [native-host-2.md](native-host-2.md#load-time-patching-of-rosetta-cache-line-loops-110)) patches `clwb`/`clflushopt` flush loops to `nop` and `clzero` clearing loops to per-site stubs. Anything unpatched (`=0`, standalone hints or `clzero`, `monitorx`/`mwaitx`, SSE4a `insertq`/`extrq`, which `BAREMETAL_NATIVE_SSE4A` (on by default) records on the first run and rewrites to stubs on later ones) goes through `seh::signal`: a whole `clwb [p]; add p, 0x40; cmp p, limit; jbe/jb` flush loop is skipped in one signal, `clzero` zeroes the line or the whole clearing loop, `mwaitx` yields, and `insertq`/`extrq` run on the saved XMM registers.
 
 ## Sweeping a shader corpus
 
