@@ -48,6 +48,13 @@ metrics! {
     HoldFence => ("hold_fence", Ms),
     HoldResource => ("hold_resource", Ms),
     HoldOther => ("hold_other", Ms),
+    HoldListTargets => ("hold_list_targets", Ms),
+    HoldListClearRtv => ("hold_list_clear_rtv", Ms),
+    HoldListClearDsv => ("hold_list_clear_dsv", Ms),
+    HoldListCopyResource => ("hold_list_copy_resource", Ms),
+    HoldListCopyRegion => ("hold_list_copy_region", Ms),
+    DrainDeferred => ("drain_deferred", Ms),
+    DrainRetired => ("drain_retired", Ms),
     TimerPump => ("timer_pump", Ms),
     TimerFences => ("timer_fences", Ms),
     Submits => ("submits", Count),
@@ -294,11 +301,12 @@ pub fn lock_acquired(waiting: Instant) -> Instant {
     held
 }
 
-/// Called immediately before the TITLE guard unlocks.
-pub fn lock_released(held: Instant, kind: Metric) {
+/// Called immediately before the TITLE guard unlocks. `drained` nanoseconds of the hold were
+/// billed to their own counters, so `kind` does not get them.
+pub fn lock_released(held: Instant, kind: Metric, drained: u64) {
     let ns = nanos(held.elapsed());
     TOTAL.add(Metric::LockHeld, ns);
-    TOTAL.add(kind, ns);
+    TOTAL.add(kind, ns.saturating_sub(drained));
     TOTAL.max(Metric::LockMaxHold, ns);
 }
 

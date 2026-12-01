@@ -65,9 +65,27 @@ struct TitleGuard {
     guard: Option<std::sync::MutexGuard<'static, Option<Shared>>>,
     held: Option<std::time::Instant>,
     kind: Metric,
+    /// Nanoseconds of `held` spent draining the queues, billed to their own counters, not `kind`.
+    drained: u64,
 }
 
 impl TitleGuard {
+    /// Drains the retired lists and deferred mirrors, billing the time to `DrainRetired` and
+    /// `DrainDeferred` instead of whichever kind locked.
+    fn drain(&mut self, retired: bool) {
+        let started = frame_time::start();
+        if retired {
+            super::list_local::drain_retired();
+        } else {
+            drain_deferred(self);
+        }
+        if let Some(started) = started {
+            let ns = started.elapsed().as_nanos() as u64;
+            self.drained += ns;
+            frame_time::count(if retired { Metric::DrainRetired } else { Metric::DrainDeferred }, ns);
+        }
+    }
+
     fn kind(mut self, kind: Metric) -> Self {
         self.kind = kind;
         self
@@ -81,6 +99,11 @@ impl TitleGuard {
             Metric::HoldSubmit
                 | Metric::HoldResource
                 | Metric::HoldList
+                | Metric::HoldListTargets
+                | Metric::HoldListClearRtv
+                | Metric::HoldListClearDsv
+                | Metric::HoldListCopyResource
+                | Metric::HoldListCopyRegion
                 | Metric::HoldFence
                 | Metric::HoldMirror
                 | Metric::HoldSync
@@ -104,7 +127,7 @@ impl std::ops::DerefMut for TitleGuard {
 
 impl Drop for TitleGuard {
     fn drop(&mut self) {
-        super::list_local::drain_retired();
+        self.drain(true);
         let may_reclaim = self.may_reclaim_memory();
         let mut ready_memory = Vec::new();
         if let Some(guard) = self.guard.as_mut() {
@@ -127,7 +150,7 @@ impl Drop for TitleGuard {
             );
         }
         if let Some(held) = self.held {
-            frame_time::lock_released(held, self.kind);
+            frame_time::lock_released(held, self.kind, self.drained);
         }
         // Unlock `TITLE` before dropping deferred host memory (`XMemFree` must never run under
         // `TITLE`).
@@ -140,9 +163,9 @@ fn lock() -> TitleGuard {
     let waiting = frame_time::start();
     let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
     let held = waiting.map(frame_time::lock_acquired);
-    let mut guard = TitleGuard { guard: Some(guard), held, kind: Metric::HoldOther };
-    super::list_local::drain_retired();
-    drain_deferred(&mut guard);
+    let mut guard = TitleGuard { guard: Some(guard), held, kind: Metric::HoldOther, drained: 0 };
+    guard.drain(true);
+    guard.drain(false);
     guard
 }
 
@@ -314,9 +337,9 @@ fn try_lock_kind(kind: Metric) -> Option<TitleGuard> {
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
     let held = waiting.map(frame_time::lock_acquired);
-    let mut guard = TitleGuard { guard: Some(guard), held, kind };
-    super::list_local::drain_retired();
-    drain_deferred(&mut guard);
+    let mut guard = TitleGuard { guard: Some(guard), held, kind, drained: 0 };
+    guard.drain(true);
+    guard.drain(false);
     Some(guard)
 }
 
@@ -556,10 +579,20 @@ pub(crate) fn with_list<R>(
     this: This,
     f: impl FnOnce(&mut MetalTitle, &mut MetalList) -> R,
 ) -> Option<R> {
+    with_list_kind(Metric::HoldList, this, f)
+}
+
+/// [`with_list`], the time the lock is held counted under `kind`.
+#[track_caller]
+fn with_list_kind<R>(
+    kind: Metric,
+    this: This,
+    f: impl FnOnce(&mut MetalTitle, &mut MetalList) -> R,
+) -> Option<R> {
     if this.is_null() {
         return None;
     }
-    with_title_kind(Metric::HoldList, |t| {
+    with_title_kind(kind, |t| {
         let list = crate::list::native(this);
         let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
         super::list_local::materialize(t, &mut list);
@@ -574,13 +607,22 @@ fn with_list_raw<R>(
     this: This,
     f: impl FnOnce(&mut MetalTitle, &mut MetalList) -> R,
 ) -> Option<R> {
+    with_list_raw_kind(Metric::HoldList, this, f)
+}
+
+#[track_caller]
+fn with_list_raw_kind<R>(
+    kind: Metric,
+    this: This,
+    f: impl FnOnce(&mut MetalTitle, &mut MetalList) -> R,
+) -> Option<R> {
     if pass_on() || !super::list_local::enabled() {
-        return with_list(this, f);
+        return with_list_kind(kind, this, f);
     }
     if this.is_null() {
         return None;
     }
-    with_title_kind(Metric::HoldList, |t| {
+    with_title_kind(kind, |t| {
         let list = crate::list::native(this);
         let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
         f(t, &mut list)
@@ -2023,7 +2065,7 @@ pub(crate) fn texture_created(res: This) {
 
 /// `OMSetRenderTargets`: the host textures of the views' resources, in the views' formats.
 pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
-    with_list_raw(this, |t, l| {
+    with_list_raw_kind(Metric::HoldListTargets, this, |t, l| {
         let views: Vec<_> = color.iter().map(|&h| crate::descriptor::rtv_record(h)).collect();
         let depth_key = crate::descriptor::dsv_record(depth).map(|r| r.resource as usize);
         let depth = depth_key.and_then(|k| t.texture_of(k));
@@ -2112,7 +2154,7 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
 
 /// `ClearRenderTargetView` against the attachment named by the descriptor.
 pub(crate) fn clear_rtv(this: This, handle: u64, color: [f32; 4], rects: &[crate::list::Rect]) {
-    with_list_raw(this, |t, l| {
+    with_list_raw_kind(Metric::HoldListClearRtv, this, |t, l| {
         if let Some(record) = crate::descriptor::rtv_record(handle)
             && let Some((texture, _)) = t.target_of(record)
         {
@@ -2154,7 +2196,7 @@ pub(crate) fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil
     if !crate::resource::native_dsv_clear_supported(record.resource) {
         return;
     }
-    with_list_raw(this, |t, l| {
+    with_list_raw_kind(Metric::HoldListClearDsv, this, |t, l| {
         if let Some(tex) = t.texture_of(record.resource as usize) {
             trace_bump(record.resource as usize, 1);
             if pass_on() {
@@ -6173,7 +6215,7 @@ pub(crate) fn copy_texture_resource(this: This, dst: This, src: This) -> bool {
         dst_info.layout.slices.max(1) as usize
     };
     let slices = src_slices.min(dst_slices);
-    with_list_raw(this, |t, l| {
+    with_list_raw_kind(Metric::HoldListCopyResource, this, |t, l| {
         if t.texture_of(src as usize).is_none() || t.texture_of(dst as usize).is_none() {
             return false;
         }
@@ -6261,7 +6303,7 @@ pub(crate) fn copy_texture_region(
                 return true;
             }
             let title_mips = (src_mip, dst_mip);
-            with_list_raw(this, |t, l| {
+            with_list_raw_kind(Metric::HoldListCopyRegion, this, |t, l| {
                 if t.texture_of(src.resource as usize).is_none() || t.texture_of(dst.resource as usize).is_none() {
                     return false;
                 }
@@ -6326,7 +6368,7 @@ pub(crate) fn copy_texture_region(
             else {
                 return false;
             };
-            with_list_raw(this, |t, l| {
+            with_list_raw_kind(Metric::HoldListCopyRegion, this, |t, l| {
                 if t.texture_of(dst.resource as usize).is_none() {
                     return false;
                 }
@@ -6374,7 +6416,7 @@ pub(crate) fn copy_texture_region(
             else {
                 return false;
             };
-            with_list_raw(this, |t, l| {
+            with_list_raw_kind(Metric::HoldListCopyRegion, this, |t, l| {
                 if t.texture_of(src.resource as usize).is_none() {
                     return false;
                 }
