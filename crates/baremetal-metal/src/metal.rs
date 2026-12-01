@@ -88,6 +88,9 @@ pub struct Metal {
     /// The depth-stencil state of a default descriptor, bound by a render encoder when a draw
     /// without one follows a draw with one (`gfx.rs`): made here, so encoding allocates none.
     pub(crate) default_depth: crate::gfx::DepthState,
+    /// `BAREMETAL_TEXBUF_WINDOW=1`: read-only typed views that start in the same window of 256
+    /// elements share one texture buffer (`write_typed_buffer`).
+    pub(crate) texbuf_window: bool,
 }
 
 /// The most passes of a submission in one command buffer unless `BAREMETAL_PASSES_PER_BUFFER` says
@@ -574,6 +577,7 @@ impl Metal {
             kept_until_done: Default::default(),
             samplers: Default::default(),
             default_depth,
+            texbuf_window: baremetal_core::env_on("BAREMETAL_TEXBUF_WINDOW"),
         })
     }
 
