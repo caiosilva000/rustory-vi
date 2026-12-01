@@ -148,6 +148,12 @@ impl<'a> Order<'a> {
         }
     }
 
+    fn finish_pass_wave(&self, isolated: bool) {
+        if isolated {
+            self.barrier();
+        }
+    }
+
     fn reset_piece(&self) {
         if let Some((_, started)) = &self.single {
             started.set(false);
@@ -231,6 +237,22 @@ impl<'a> Order<'a> {
 }
 
 type Ordering<'a> = Option<&'a Order<'a>>;
+
+/// These passes access resources outside the shader bindings used to form an encoder wave.
+/// A separate wave both waits for earlier work and makes its writes visible to later work.
+fn isolates_encoder_wave(pass: &Pass<'_, Metal>) -> bool {
+    match pass {
+        Pass::Compute(_) => false,
+        Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) => true,
+        Pass::Render(rp) => {
+            rp.draws.is_empty()
+                && (rp.color.iter().any(|target| target.clear.is_some())
+                    || rp.depth.as_ref().is_some_and(|target| {
+                        target.clear.is_some() || target.clear_stencil.is_some()
+                    }))
+        }
+    }
+}
 
 /// `IRDescriptorTableEntry`: `{ gpuVA, textureViewID, metadata }`.
 const ENTRY: usize = 24;
@@ -2721,10 +2743,11 @@ impl GraphicsBackend for Metal {
         for (n, pass) in work.passes.iter().enumerate() {
             // D3D12 keeps draws to the same render target in order without a barrier, so
             // consecutive render passes never share an unchained wave under FENCE_ON_BARRIER=1.
-            let barrier_before = match pass {
+            let isolated = isolates_encoder_wave(pass);
+            let barrier_before = isolated || match pass {
                 Pass::Compute(d) => d.first().is_some_and(|x| x.barrier_before),
                 Pass::Render(rp) => rp.barrier_before || wave_has_render,
-                Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) => true,
+                _ => false,
             };
             if let Some(o) = order
                 && barrier_before
@@ -2740,9 +2763,6 @@ impl GraphicsBackend for Metal {
                 Pass::Ambient(pass) => {
                     if let Err(error) = self.encode_ambient(&cb, pass, order) {
                         self.ambient.borrow_mut().note_refused(pass.stage, &error);
-                    }
-                    if let Some(order) = order {
-                        order.barrier();
                     }
                     Ok(())
                 }
@@ -2763,7 +2783,10 @@ impl GraphicsBackend for Metal {
             if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
                 wave_has_render = true;
             }
-            if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_)) {
+            if let Some(order) = order {
+                order.finish_pass_wave(isolated);
+            }
+            if isolated {
                 wave_has_render = false;
             }
             if let Err(e) = encoded {
@@ -6679,6 +6702,34 @@ mod owed_tests {
     use super::*;
     use crate::backend::ComputeBackend;
     use crate::mem::{Region, page_size};
+
+    #[test]
+    fn isolated_fills_and_attachment_clears_publish_their_fences_to_the_next_wave() {
+        let m = Metal::new().unwrap();
+        let target = m.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2)).unwrap();
+        let passes = [
+            Pass::Blit(vec![]),
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget { texture: &target, clear: Some([0.0; 4]) }],
+                depth: None,
+                draws: vec![],
+                barrier_before: false,
+            }),
+            Pass::Compute(&[]),
+        ];
+
+        let order = Order::new(&m.dev, true);
+        for (pass, expect_boundary) in passes.iter().zip([true, true, false]) {
+            let fence = m.dev.newFence().unwrap();
+            let ptr = Retained::as_ptr(&fence);
+            order.curr_wave.borrow_mut().push(fence);
+            let isolated = isolates_encoder_wave(pass);
+            assert_eq!(isolated, expect_boundary);
+            order.finish_pass_wave(isolated);
+            assert_eq!(order.prev_wave.borrow().iter().any(|f| Retained::as_ptr(f) == ptr), expect_boundary);
+            assert_eq!(order.curr_wave.borrow().is_empty(), expect_boundary);
+        }
+    }
 
     /// `BAREMETAL_PASS_TIMING`: each pass of a submission is timed on the GPU and kept under its key;
     /// a pass that writes 64 MiB takes longer than ones of a few bytes.
