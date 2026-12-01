@@ -430,31 +430,50 @@ impl NativeImage {
         }
     }
 
-    /// Rewrites the SSE4a `insertq` / `extrq` sites of executable sections (`sse4a`), while the
-    /// mapping is still `READ_WRITE`.
+    /// Rewrites the SSE4a `insertq` / `extrq` sites that earlier runs trapped on (`sse4a`), while
+    /// the mapping is still `READ_WRITE`. Only a site whose bytes still match what the trap
+    /// handler recorded is touched; the byte scan is a census for the debug log.
     #[cfg(target_arch = "x86_64")]
     fn patch_sse4a(&self) {
-        let mut sites = Vec::new();
-        let mut short = 0;
-        for s in &self.info.sections {
+        let exec_len = |s: &baremetal_pe::SectionInfo| {
             let len = if s.virtual_size == 0 { s.file_size } else { s.file_size.min(s.virtual_size) } as usize;
-            let rva = s.rva as usize;
-            if s.characteristics & SCN_MEM_EXECUTE == 0 || rva.checked_add(len).is_none_or(|end| end > self.len) {
-                continue;
+            (s.characteristics & SCN_MEM_EXECUTE != 0).then_some(len)
+        };
+        let code_of = |at: usize, n: usize| {
+            let end = at.checked_add(n)?;
+            self.info
+                .sections
+                .iter()
+                .any(|s| exec_len(s).is_some_and(|len| at >= s.rva as usize && end <= s.rva as usize + len && end <= self.len))
+                // SAFETY: inside an executable section of our `READ_WRITE` mapping.
+                .then(|| unsafe { std::slice::from_raw_parts((self.base + at) as *const u8, n) })
+        };
+        let sites: Vec<usize> = crate::sse4a::listed(self.base)
+            .iter()
+            .filter(|(at, bytes)| {
+                bytes.len() >= crate::sse4a::JUMP_LEN
+                    && code_of(*at, bytes.len()) == Some(bytes)
+                    && crate::sse4a::decode(bytes).is_some_and(|s| s.len == bytes.len())
+            })
+            .map(|(at, _)| *at)
+            .collect();
+        let census = tracing::enabled!(tracing::Level::DEBUG).then(|| {
+            let mut found = 0;
+            for s in &self.info.sections {
+                if let Some(code) = exec_len(s).and_then(|len| code_of(s.rva as usize, len)) {
+                    let (sites, short) = crate::sse4a::scan(code);
+                    found += sites.len() + short;
+                }
             }
-            // SAFETY: inside our `READ_WRITE` mapping before `finalize` protects or executes it.
-            let code = unsafe { std::slice::from_raw_parts((self.base + rva) as *const u8, len) };
-            let (found, skipped) = crate::sse4a::scan(code);
-            sites.extend(found.into_iter().map(|at| rva + at));
-            short += skipped;
-        }
+            found
+        });
         let patched = self.install_sse4a_stubs(&sites);
         tracing::info!(
             base = format_args!("{:#x}", self.base),
             sse4a_sites = patched,
-            sse4a_found = sites.len() + short,
-            sse4a_too_short = short,
-            "rewrote SSE4a insertq/extrq sites (the rest still trap)"
+            sse4a_listed = crate::sse4a::listed(self.base).len(),
+            sse4a_census = census,
+            "rewrote the SSE4a insertq/extrq sites seen trapping (the rest still trap)"
         );
     }
 
@@ -568,7 +587,7 @@ fn install_sse4a(base: usize, len: usize, sites: &[usize]) -> Option<(usize, usi
     let mut patches = Vec::new();
     for &rva in sites {
         let site = base + rva;
-        // SAFETY: `scan` found a site of up to 7 bytes inside an image section.
+        // SAFETY: a verified site of up to 7 bytes inside an image section.
         let bytes = unsafe { std::slice::from_raw_parts(site as *const u8, 7.min(len - rva)) };
         let Some(s) = decode(bytes) else { continue };
         let slot = pool + patches.len() * SLOT;

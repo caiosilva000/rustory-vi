@@ -350,6 +350,7 @@ unsafe extern "C" fn on_signal(signal: i32, info: *mut u8, uc: *mut u8) {
         let xmm = unsafe { &mut *mc.add(MC_FLOAT + 8 + 160).cast::<[[u8; 16]; 16]>() };
         if let Some(len) = sse4a(code, xmm) {
             EMULATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::sse4a::record(rip, &code[..len]);
             // SAFETY: the saved rip, past the instruction.
             unsafe {
                 mc.add(MC_THREAD + T_RIP * 8)

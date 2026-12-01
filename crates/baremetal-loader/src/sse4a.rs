@@ -16,9 +16,15 @@
 //! instruction leaves it undefined). A field length of 0 means 64, indices and lengths are taken
 //! modulo 64, and bits shifted past bit 63 are lost, exactly as `seh::signal::sse4a`.
 //!
-//! Assumptions: no branch targets the bytes after a site's first (they become nops behind the
-//! jump); a byte scan can in principle match inside data embedded in code, which is why
-//! `BAREMETAL_NATIVE_SSE4A` is off by default.
+//! Only sites the trap handler has really executed are rewritten. A byte scan over a 100 MB
+//! `.text` also matches inside immediates, displacements and data, and patching one of those
+//! corrupts live code, so [`scan`] is a log-only census. Instead the handler [`record`]s each
+//! distinct trapped `rip` (image offset and instruction bytes) to a per-image list file
+//! ([`use_list`]); the next run rewrites exactly those sites, after checking the image still
+//! holds the same bytes there. The first run traps as before.
+//!
+//! Assumption: no branch targets the bytes after a site's first (they become nops behind the
+//! jump), which holds for an instruction that really executed.
 
 use std::sync::atomic::AtomicU64;
 
@@ -30,7 +36,7 @@ pub const JUMP_LEN: usize = 5;
 /// Sites rewritten so far, for the log and the thread dump.
 pub static PATCHED: AtomicU64 = AtomicU64::new(0);
 
-/// `BAREMETAL_NATIVE_SSE4A`: off by default; set and not `0` rewrites the sites at load.
+/// `BAREMETAL_NATIVE_SSE4A`: on by default; `0` stops recording and rewriting.
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| baremetal_core::switches::NATIVE_SSE4A.on())
@@ -112,7 +118,8 @@ pub fn decode(code: &[u8]) -> Option<Site> {
     })
 }
 
-/// Offsets of the sites in `code` that a jump fits over.
+/// Offsets of the sites in `code` that a jump fits over. A census for the log only: it matches
+/// non-instructions too, so nothing is patched from it.
 pub fn scan(code: &[u8]) -> (Vec<usize>, usize) {
     let (mut sites, mut short) = (Vec::new(), 0);
     let mut i = 0;
@@ -132,6 +139,107 @@ pub fn scan(code: &[u8]) -> (Vec<usize>, usize) {
     }
     (sites, short)
 }
+
+#[cfg(unix)]
+mod list {
+    use super::{JUMP_LEN, decode};
+    use std::io::Write;
+    use std::os::fd::{FromRawFd, IntoRawFd};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+
+    /// A recorded site: image offset and instruction bytes.
+    type Site = (usize, Vec<u8>);
+    /// The recorded sites of the image at the base.
+    static LOADED: OnceLock<(usize, Vec<Site>)> = OnceLock::new();
+    static BASE: AtomicUsize = AtomicUsize::new(0);
+    static LEN: AtomicUsize = AtomicUsize::new(0);
+    static FD: AtomicI32 = AtomicI32::new(-1);
+    const SLOTS: usize = 4096;
+    /// Offsets known so far plus one (0 is empty); open addressing, so the signal handler needs
+    /// no lock.
+    static SEEN: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+
+    /// Claims `key` in `SEEN`; true if this call added it.
+    fn insert(key: u64) -> bool {
+        let mut i = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize % SLOTS;
+        for _ in 0..SLOTS {
+            match SEEN[i].compare_exchange(0, key, Relaxed, Relaxed) {
+                Ok(_) => return true,
+                Err(k) if k == key => return false,
+                Err(_) => i = (i + 1) % SLOTS,
+            }
+        }
+        false
+    }
+
+    /// Reads the list at `path` for the image mapped at `base..base + len` and appends to it from
+    /// now on. Call once, before the image is finalized.
+    pub fn use_list(base: usize, len: usize, path: &std::path::Path) {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let mut sites = Vec::new();
+        for line in text.lines() {
+            let mut w = line.split_whitespace();
+            let (Some(at), Some(hex)) = (w.next(), w.next()) else { continue };
+            let Ok(at) = usize::from_str_radix(at, 16) else { continue };
+            let bytes: Option<Vec<u8>> = (0..hex.len() / 2)
+                .map(|i| hex.get(2 * i..2 * i + 2).and_then(|b| u8::from_str_radix(b, 16).ok()))
+                .collect();
+            if let Some(bytes) = bytes.filter(|b| !b.is_empty() && insert(at as u64 + 1)) {
+                sites.push((at, bytes));
+            }
+        }
+        tracing::info!(path = %path.display(), sites = sites.len(), "SSE4a site list");
+        let _ = LOADED.set((base, sites));
+        BASE.store(base, Relaxed);
+        LEN.store(len, Relaxed);
+        match std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            Ok(f) => FD.store(f.into_raw_fd(), Relaxed),
+            Err(e) => tracing::warn!(error = %e, "SSE4a sites will not be recorded"),
+        }
+    }
+
+    /// The sites recorded for the image mapped at `base`.
+    pub fn listed(base: usize) -> &'static [Site] {
+        LOADED.get().filter(|l| l.0 == base).map_or(&[], |l| &l.1)
+    }
+
+    /// Notes that the instruction `code` at `rip` was emulated by the trap handler. Runs in the
+    /// signal handler: no allocation, no locks, one `write`.
+    pub fn record(rip: u64, code: &[u8]) {
+        let fd = FD.load(Relaxed);
+        let (base, len) = (BASE.load(Relaxed) as u64, LEN.load(Relaxed) as u64);
+        if fd < 0 || code.len() < JUMP_LEN || rip < base || rip - base >= len || decode(code).is_none() {
+            return;
+        }
+        let at = rip - base;
+        if !insert(at + 1) {
+            return;
+        }
+        let mut line = [0u8; 48];
+        let mut n = 0;
+        let mut put = |b: u8| {
+            line[n] = b;
+            n += 1;
+        };
+        let digits = (64 - at.leading_zeros()).div_ceil(4).max(1);
+        for d in (0..digits).rev() {
+            put(b"0123456789abcdef"[(at >> (4 * d) & 15) as usize]);
+        }
+        put(b' ');
+        for &b in code {
+            put(b"0123456789abcdef"[usize::from(b >> 4)]);
+            put(b"0123456789abcdef"[usize::from(b & 15)]);
+        }
+        put(b'\n');
+        // SAFETY: `fd` is the list's own descriptor, kept open for the process; `ManuallyDrop`
+        // keeps this handle from closing it.
+        let mut f = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+        let _ = f.write_all(&line[..n]);
+    }
+}
+#[cfg(unix)]
+pub use list::{listed, record, use_list};
 
 /// `jmp rel32` from `from` to `to`, then nops up to `len` bytes.
 pub fn jump(from: u64, len: usize, to: u64) -> Option<Vec<u8>> {
@@ -295,6 +403,26 @@ mod tests {
         code.extend([0x66, 0x0F, 0x79, 0xC1]); // 4 bytes: stays on the trap
         code.extend([0x66, 0x40, 0x0F, 0x79, 0xC1]); // 5 bytes at 11
         assert_eq!(scan(&code), (vec![1, 11], 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trapped_sites_are_recorded_once_and_read_back() {
+        let path = std::env::temp_dir().join(format!("sse4a-list-{}.txt", std::process::id()));
+        std::fs::write(&path, "20 f20f78c11010\n").unwrap();
+        use_list(0x1_0000, 0x1000, &path);
+        assert_eq!(listed(0x1_0000), [(0x20, vec![0xF2, 0x0F, 0x78, 0xC1, 0x10, 0x10])]);
+        assert!(listed(0x2_0000).is_empty());
+        let site = [0xF2, 0x45, 0x0F, 0x78, 0xF5, 0x40, 0x7F];
+        record(0x1_0100, &site);
+        record(0x1_0100, &site); // again: not written twice
+        record(0x1_0020, &site); // already listed
+        record(0x1_0200, &[0x66, 0x0F, 0x79, 0xC1]); // too short for a jump
+        record(0x1_0300, &[0x90; 6]); // not an instruction of ours
+        record(0x9_0000, &site); // outside the image
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "20 f20f78c11010\n100 f2450f78f5407f\n");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
