@@ -2221,6 +2221,12 @@ pub(crate) fn heap_created(start: u64, samplers: bool, count: usize, owned: bool
         .push((start, start + step * count as u64, samplers, count, owned));
 }
 
+/// The title's shader-visible heaps (start, end, samplers, count, owned), held so none is
+/// released while the view table reads their slots (#668).
+pub(crate) fn shader_heaps() -> std::sync::RwLockReadGuard<'static, Vec<(u64, u64, bool, usize, bool)>> {
+    HEAPS.read().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(crate) fn heap_released(start: u64) {
     HEAPS
         .write()

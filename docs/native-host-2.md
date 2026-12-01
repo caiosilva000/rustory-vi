@@ -2954,3 +2954,7 @@ Corpus of 21,589 containers, `main` f0657bb4 plus the carried-heap inference (`n
 ## Guessed vertex stages: trailing root constants
 
 Guessed vertex metadata gives only the first SGPR of the final root constant block. Extend the block through consecutive scalar inputs. Stop at the first gap or the next inferred parameter. This keeps the draw's strand record index and width constants in the vertex shader's user data. Set `BAREMETAL_GUESS_VERTEX_CONSTANT_TAIL=0` to restore the previous layout. The switch is part of the translation cache key. Test: `a_guessed_vertex_program_binds_its_trailing_draw_constants`.
+
+## `BAREMETAL_PROBE_PER_FRAME` on by default (#23)
+
+On by default since 1 December: on an M5 Pro (Series S, Rosetta, street save, warm cache, 2 runs each, alternated) a settled world frame went from 257.6 to 235.0 ms (`sync_probe` 47.9 to 9.7 ms, `probe_reads` 20,400 to 2,400) with the same picture. `=0` gives the budget per submission back (#23; [host-lock-second-pass.md](host-lock-second-pass.md#per-frame-probe-budget-on-the-off-lock-path-111-23)).
