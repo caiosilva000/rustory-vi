@@ -497,6 +497,8 @@ super::switches! {
         "Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds";
     REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead";
+    TEXBUF_WINDOW: Bool = "off", Metal, Experimental, Number,
+        "Read-only typed buffer views in one 256-element window share one texture buffer, wider than each view";
     TRACE_ARCHIVE: Bool = "off", Metal, Diagnostic, Number,
         "Logs one line per pipeline archive writer round with what was added and what is left";
     TRACE_COMMITS: Bool = "off", Metal, Diagnostic, Number,
