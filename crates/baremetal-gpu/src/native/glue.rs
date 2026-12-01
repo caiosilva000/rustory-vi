@@ -1087,12 +1087,16 @@ fn submit_now(queue: This, lists: &Lists) {
                     super::list_local::keep_heap_draw_sources_for_lists(t, lists);
                 }
             }
+            // BAREMETAL_PROBE_ONCE_A_FRAME=1 (from the Halfwave Metal fork, 0xjohnnydev): only the
+            // first submission of a frame takes a round of probes; the others sync what is already
+            // known dirty or not loaded (`Title::take_probe_round`).
+            let frame = crate::frame::current();
             if let Some(w) = worker {
                 let mut jobs = Vec::new();
                 if let Some(results) = finished {
                     jobs.extend(t.apply_probes(results));
                 }
-                if hand_over {
+                if hand_over && t.take_probe_round(frame) {
                     let (initial, snapshot) = t.probe_jobs();
                     w.hand_over(snapshot);
                     jobs.extend(initial);
@@ -1100,6 +1104,8 @@ fn submit_now(queue: This, lists: &Lists) {
                     jobs.extend(t.dirty_jobs());
                 }
                 jobs
+            } else if !t.take_probe_round(frame) {
+                t.dirty_jobs()
             } else if offlock_probes {
                 let (jobs, snapshot) = t.probe_jobs();
                 probes = Some(snapshot);
