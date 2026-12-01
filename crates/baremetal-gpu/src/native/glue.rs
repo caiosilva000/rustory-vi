@@ -4079,7 +4079,7 @@ pub(crate) fn install_test_render_pipeline(
     with_title(|t| {
         let made = Pipe::Render(pso, None);
         super::list_local::forget_pipeline(key);
-        super::list_local::publish_direct_pipe(t, key, &made);
+        super::list_local::publish_test_direct_pipe(t, key, &made);
         t.pipelines.insert(key, made);
     });
 }

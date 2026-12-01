@@ -346,6 +346,9 @@ pub(super) fn after(
     pso: Option<&ComputePso<Metal>>,
     empty_dispatch: bool,
 ) {
+    if !on() {
+        return;
+    }
     let Some(role) = crate::pipeline::ambient_role(l.pipeline as crate::object::This) else {
         return;
     };

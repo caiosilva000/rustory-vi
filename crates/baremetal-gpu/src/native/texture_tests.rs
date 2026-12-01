@@ -552,31 +552,27 @@ fn a_missed_write_not_followed_by_another_backs_off_whole_reads() {
     let res = crate::resource::test_texture_at(pool.va(0), (256, 256), 1, 28, Swizzle::LINEAR.0, 0);
     let info = crate::resource::texture_info(res).unwrap();
     let key = res as usize;
+    // Same shared-title isolation as `a_hot_texture_is_probed_at_each_submission_among_hundreds`:
+    // other tests may exhaust `PROBE_PER_FRAME` or contend for `hot_keys` between steps.
     with_title(|t| {
         assert!(t.realize(key));
-        t.sync_dirty();
+        t.sync_dirty_without_probe_deadline();
         assert_eq!(t.uploads_of(key), 1);
-    });
-    pool.write(0, &vec![0xABu8; info.size]);
-    with_title(|t| {
-        t.sync_dirty();
+        pool.write(0, &vec![0xABu8; info.size]);
+        t.sync_dirty_without_probe_deadline();
         assert_eq!(t.uploads_of(key), 2);
-    });
-    // Write in page 3, which the 8 sampled pages skip.
-    pool.write(3 * 4096 + 100, &[7u8; 16]);
-    with_title(|t| {
+        // Write in page 3, which the 8 sampled pages skip.
+        pool.write(3 * 4096 + 100, &[7u8; 16]);
         let found = (1..=2 * crate::native::textures::WHOLE_EVERY).any(|_| {
-            t.sync_dirty();
+            t.sync_dirty_without_probe_deadline();
             t.uploads_of(key) == 3
         });
         assert!(found, "missed-sample write uploaded");
-    });
-    // Over 64 idle submissions: 1 immediate follow-up check, then +8, +16, +32 (at most 4 reads,
-    // instead of all 64).
-    with_title(|t| {
+        // Over 64 idle submissions: 1 immediate follow-up check, then +8, +16, +32 (at most 4 reads,
+        // instead of all 64).
         let reads = (0..64)
             .filter(|_| {
-                let jobs = t.sync_jobs();
+                let jobs = t.sync_jobs_within(None);
                 let read = jobs.iter().any(|j| j.key == key);
                 t.sync(jobs);
                 read
@@ -919,7 +915,7 @@ fn a_texture_just_uploaded_is_not_read_again_until_it_changes() {
     // A submission: whether it reads the texture, and the texture's uploads after it.
     let submit = || {
         with_title(|t| {
-            let jobs = t.sync_jobs();
+            let jobs = t.sync_jobs_within(None);
             let read = jobs.iter().any(|j| j.key == key);
             t.sync(jobs);
             (read, t.uploads_of(key))

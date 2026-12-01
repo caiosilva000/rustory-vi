@@ -240,6 +240,7 @@ enum PublishedPipe {
     Compute {
         pso: Arc<TitleOwned<ComputePso<Metal>>>,
         threads: [usize; 3],
+        ambient: Option<super::ambient::Role>,
     },
     Render {
         pso: Arc<TitleOwned<MetalRenderPipeline>>,
@@ -247,6 +248,7 @@ enum PublishedPipe {
         is_mesh: bool,
         mesh_split: bool,
         rect_strip: bool,
+        ambient: Option<super::ambient::Role>,
     },
     Guess,
     MeshRefused(MeshRefusal),
@@ -265,11 +267,12 @@ struct PublishedPipes {
 
 static PUBLISHED_PIPES: RwLock<Option<PublishedPipes>> = RwLock::new(None);
 
-fn convert_pipe(t: &MetalTitle, p: &Pipe<Metal>) -> Option<PublishedPipe> {
+fn convert_pipe(t: &MetalTitle, p: &Pipe<Metal>, ambient: Option<super::ambient::Role>) -> Option<PublishedPipe> {
     Some(match p {
         Pipe::Compute(pso) => PublishedPipe::Compute {
             threads: pso.threads,
             pso: TitleOwned::new(t, pso.clone(), retire_compute),
+            ambient,
         },
         Pipe::Render(pso, binding) => {
             let rect_strip = binding.as_ref().is_some_and(|b| b.rect_strip);
@@ -279,6 +282,7 @@ fn convert_pipe(t: &MetalTitle, p: &Pipe<Metal>) -> Option<PublishedPipe> {
                 pso: TitleOwned::new(t, pso.clone(), retire_render),
                 binding: binding.as_ref().map(|b| TitleOwned::new(t, b.clone(), retire_binding)),
                 rect_strip,
+                ambient,
             }
         }
         Pipe::Guess(_) => PublishedPipe::Guess,
@@ -305,7 +309,15 @@ pub(super) fn forget_pipeline(key: usize) {
 }
 
 pub(super) fn publish_direct_pipe(t: &MetalTitle, key: usize, made: &Pipe<Metal>) {
-    let Some(entry) = convert_pipe(t, made) else { return };
+    let ambient = crate::pipeline::ambient_role(key as This);
+    let Some(entry) = convert_pipe(t, made, ambient) else { return };
+    let mut guard = PUBLISHED_PIPES.write().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(Default::default).pipes.insert(key, entry);
+}
+
+#[cfg(test)]
+pub(super) fn publish_test_direct_pipe(t: &MetalTitle, key: usize, made: &Pipe<Metal>) {
+    let Some(entry) = convert_pipe(t, made, None) else { return };
     let mut guard = PUBLISHED_PIPES.write().unwrap_or_else(|e| e.into_inner());
     guard.get_or_insert_with(Default::default).pipes.insert(key, entry);
 }
@@ -316,7 +328,8 @@ pub(super) fn publish_console_pipe(
     targets: &TargetFormats,
     made: &Pipe<Metal>,
 ) {
-    let (Some(ct), Some(entry)) = (CompactTargets::from_formats(targets), convert_pipe(t, made)) else {
+    let ambient = crate::pipeline::ambient_role(key as This);
+    let (Some(ct), Some(entry)) = (CompactTargets::from_formats(targets), convert_pipe(t, made, ambient)) else {
         return;
     };
     let mut guard = PUBLISHED_PIPES.write().unwrap_or_else(|e| e.into_inner());
@@ -330,7 +343,8 @@ pub(super) fn publish_rect_pipe(
     one: bool,
     made: &Pipe<Metal>,
 ) {
-    let (Some(ct), Some(entry)) = (CompactTargets::from_formats(targets), convert_pipe(t, made)) else {
+    let ambient = crate::pipeline::ambient_role(key as This);
+    let (Some(ct), Some(entry)) = (CompactTargets::from_formats(targets), convert_pipe(t, made, ambient)) else {
         return;
     };
     let mut guard = PUBLISHED_PIPES.write().unwrap_or_else(|e| e.into_inner());
@@ -346,10 +360,11 @@ pub(super) fn publish_guessed_pipe(
     one: bool,
     made: &Pipe<Metal>,
 ) {
+    let ambient = crate::pipeline::ambient_role(key as This);
     let (Some(ct), Some(cs), Some(entry)) = (
         CompactTargets::from_formats(targets),
         CompactStrides::from_slice(strides),
-        convert_pipe(t, made),
+        convert_pipe(t, made, ambient),
     ) else {
         return;
     };
@@ -358,7 +373,8 @@ pub(super) fn publish_guessed_pipe(
 }
 
 pub(super) fn publish_thread_pipe(t: &MetalTitle, key: usize, made: &Pipe<Metal>) {
-    let Some(entry) = convert_pipe(t, made) else { return };
+    let ambient = crate::pipeline::ambient_role(key as This);
+    let Some(entry) = convert_pipe(t, made, ambient) else { return };
     let mut guard = PUBLISHED_PIPES.write().unwrap_or_else(|e| e.into_inner());
     guard.get_or_insert_with(Default::default).thread_pipes.insert(key, entry);
 }
@@ -637,15 +653,25 @@ fn ambient_cmd(
     Some(Cmd::Ambient { request, root, sky: None })
 }
 
-fn ambient_compute(l: &mut MetalList, pso: &Arc<TitleOwned<ComputePso<Metal>>>) {
-    let Some(role) = crate::pipeline::ambient_role(l.pipeline as This) else { return };
+fn ambient_compute(
+    l: &mut MetalList,
+    pso: &Arc<TitleOwned<ComputePso<Metal>>>,
+    role: Option<super::ambient::Role>,
+) {
+    if !super::ambient::on() {
+        return;
+    }
+    let Some(role) = role else { return };
     let (seg, pos) = (l.done.len(), l.list.cmds_len());
     let compute = Some((pso.clone(), l.list.snapshot_compute_roots(), l.fast.compute_tables.clone()));
     l.fast.cmds.push((seg, pos, FastCmd::Ambient { role, compute, targets: u32::MAX }));
 }
 
-fn ambient_sky(l: &mut MetalList) {
-    let Some(role) = crate::pipeline::ambient_role(l.pipeline as This) else { return };
+fn ambient_sky(l: &mut MetalList, role: Option<super::ambient::Role>) {
+    if !super::ambient::on() {
+        return;
+    }
+    let Some(role) = role else { return };
     let (seg, pos) = (l.done.len(), l.list.cmds_len());
     l.fast.cmds.push((seg, pos, FastCmd::Ambient { role, compute: None, targets: l.fast.current_targets }));
 }
@@ -962,7 +988,7 @@ pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
             return false;
         };
         match hit {
-            PublishedPipe::Compute { pso, .. } => {
+            PublishedPipe::Compute { pso, ambient, .. } => {
                 let groups = [x as usize, y as usize, z as usize];
                 let skip = skip_direct_dispatch(groups);
                 if !skip {
@@ -988,7 +1014,7 @@ pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
                     ));
                 }
                 if !skip || groups.contains(&0) {
-                    ambient_compute(l, &pso);
+                    ambient_compute(l, &pso, ambient);
                 }
                 true
             }
@@ -1015,7 +1041,7 @@ pub(super) fn try_dispatch_threads(this: This, threads: [u32; 3]) -> bool {
             return false;
         };
         match hit {
-            PublishedPipe::Compute { pso, threads: per } => {
+            PublishedPipe::Compute { pso, threads: per, ambient } => {
                 let groups = std::array::from_fn(|d| (threads[d] as usize).div_ceil(per[d]));
                 let skip = skip_direct_dispatch(groups);
                 if !skip {
@@ -1041,7 +1067,7 @@ pub(super) fn try_dispatch_threads(this: This, threads: [u32; 3]) -> bool {
                     ));
                 }
                 if !skip || groups.contains(&0) {
-                    ambient_compute(l, &pso);
+                    ambient_compute(l, &pso, ambient);
                 }
                 true
             }
@@ -1143,6 +1169,7 @@ struct ResolvedDraw {
     binding: Option<Arc<TitleOwned<Binding>>>,
     topology: Topology,
     strip: bool,
+    ambient: Option<super::ambient::Role>,
 }
 
 enum FastGraphics {
@@ -1160,9 +1187,9 @@ fn resolve_fast_graphics(l: &MetalList, one: bool, records: u32) -> FastGraphics
     let Some((hit, guessed)) = lookup_graphics(l.pipeline, &l.targets, &l.strides, rect, one) else {
         return FastGraphics::Miss;
     };
-    let (pso, binding, is_mesh, rect_strip) = match hit {
-        PublishedPipe::Render { pso, binding, is_mesh, rect_strip, .. } => {
-            (pso, binding, is_mesh, rect_strip)
+    let (pso, binding, is_mesh, rect_strip, ambient) = match hit {
+        PublishedPipe::Render { pso, binding, is_mesh, rect_strip, ambient, .. } => {
+            (pso, binding, is_mesh, rect_strip, ambient)
         }
         PublishedPipe::Skipped => {
             glue::warn_once("a draw of a guessed pipeline without a vertex stage (a mesh pipeline)");
@@ -1198,7 +1225,7 @@ fn resolve_fast_graphics(l: &MetalList, one: bool, records: u32) -> FastGraphics
     } else {
         return FastGraphics::Miss;
     };
-    FastGraphics::Ready(ResolvedDraw { pso, binding, topology, strip })
+    FastGraphics::Ready(ResolvedDraw { pso, binding, topology, strip, ambient })
 }
 
 pub(super) fn try_draw_instanced(
@@ -1252,7 +1279,7 @@ pub(super) fn try_draw_instanced(
                         records: (0, 1),
                     },
                 ));
-                ambient_sky(l);
+                ambient_sky(l, r.ambient);
             }
             glue::ENCODED.fetch_add(1, Ordering::Relaxed);
             glue::mark_targets_drawn(&l.target_keys);
@@ -1312,7 +1339,7 @@ pub(super) fn try_draw_indexed(
                                 records: (0, 1),
                             },
                         ));
-                        ambient_sky(l);
+                        ambient_sky(l, r.ambient);
                     }
                     glue::ENCODED.fetch_add(1, Ordering::Relaxed);
                     glue::mark_targets_drawn(&l.target_keys);
@@ -1358,7 +1385,7 @@ pub(super) fn try_draw_indexed(
                             records: (0, 1),
                         },
                     ));
-                    ambient_sky(l);
+                    ambient_sky(l, r.ambient);
                 }
                 glue::ENCODED.fetch_add(1, Ordering::Relaxed);
                 glue::mark_targets_drawn(&l.target_keys);
@@ -1387,7 +1414,7 @@ pub(super) fn try_indirect_dispatch(
             return false;
         };
         match hit {
-            PublishedPipe::Compute { pso, .. } => {
+            PublishedPipe::Compute { pso, ambient, .. } => {
                 if max > 0 {
                     let seg = l.done.len();
                     let pos = l.list.cmds_len();
@@ -1409,7 +1436,7 @@ pub(super) fn try_indirect_dispatch(
                             records: (stride, max),
                         },
                     ));
-                    ambient_compute(l, &pso);
+                    ambient_compute(l, &pso, ambient);
                 }
                 true
             }
