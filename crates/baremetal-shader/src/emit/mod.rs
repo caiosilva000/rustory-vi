@@ -615,7 +615,7 @@ pub struct Options {
 /// `BAREMETAL_TRACE_TRANSLATE_STEPS=1`: each step of a translation (structure, resources, every
 /// lowering and retry of [`emit_kept`]'s chain) on stderr with its wall time and outcome, indented
 /// by nesting; `[dead lanes]` marks the demanded-lanes retry. A diagnostic: it changes no output.
-fn step<T>(name: &str, f: impl FnOnce() -> Result<T, ShaderError>) -> Result<T, ShaderError> {
+fn step<T, E: std::fmt::Display>(name: &str, f: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     thread_local! { static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
     if !baremetal_core::env_on!("BAREMETAL_TRACE_TRANSLATE_STEPS") {
         return f();
@@ -750,6 +750,12 @@ const UNMADE_MASK_JOIN: &str = "a lane-mask join of an untracked mask: a value t
 struct EmitFailure {
     error: ShaderError,
     unmade_mask_join: bool,
+}
+
+impl std::fmt::Display for EmitFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
 }
 
 impl From<ShaderError> for EmitFailure {

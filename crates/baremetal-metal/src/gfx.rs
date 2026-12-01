@@ -2323,6 +2323,7 @@ impl ResourceBackend for Metal {
             return Ok(Texture {
                 tex: t.tex.clone(),
                 format: title_format,
+                target_layers: 1,
                 present_view: Default::default(),
                 views: Default::default(),
             });
@@ -2360,7 +2361,8 @@ impl ResourceBackend for Metal {
     }
 
     fn is_texture_view_of(&self, view: &Texture, texture: &Texture) -> bool {
-        view.tex.parentTexture().is_some_and(|parent| Retained::as_ptr(&parent) == Retained::as_ptr(&texture.tex))
+        Retained::as_ptr(&view.tex) == Retained::as_ptr(&texture.tex)
+            || view.tex.parentTexture().is_some_and(|parent| Retained::as_ptr(&parent) == Retained::as_ptr(&texture.tex))
     }
 
     fn create_layered_target_view(&self, t: &Texture, v: &ViewDesc) -> Result<Texture, String> {
