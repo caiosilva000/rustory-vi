@@ -296,7 +296,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_DUMP_MESH_PAIRS` | string | unset | value | diagnostic | Directory for converted libraries and descriptors of mesh pipelines with a pixel stage, by outcome |
 | `BAREMETAL_FENCE_ON_BARRIER` | bool | off | only 1 | experimental | Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap |
 | `BAREMETAL_METAL_REQUEST_RESIDENCY` | bool | off | number | experimental | Each heap's residency set calls requestResidency after each commit instead of being made resident again |
-| `BAREMETAL_METAL_RESIDENCY_SETS` | enum | auto | value | experimental | 0 useResource per encoder; heap: a set per heap; other: also pool sets. Unset: heap sets from 32 GiB, pool from 48 GiB |
+| `BAREMETAL_METAL_RESIDENCY_SETS` | enum | auto | value | experimental | 0 useResource per encoder; heap: a set per heap; other: also pool sets. Unset: heap sets from 24 GiB, pool from 48 GiB |
 | `BAREMETAL_MSC_DYLIB` | string | /usr/local/lib/libmetalirconverter.dylib | value | stable | Path to the Metal Shader Converter library; unset or empty uses the installed default |
 | `BAREMETAL_MSC_UNALIGNED_TYPED` | bool | on | unless 0 | kill switch | 0 converts typed-buffer modules without the unaligned-typed-buffer converter option (pre-27-November path) |
 | `BAREMETAL_NO_PIPELINE_ARCHIVE` | bool | off | number | kill switch | Turns off the on-disk Metal binary pipeline archive; the plain library cache still works |

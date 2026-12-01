@@ -404,7 +404,7 @@ Resources reached only through a heap entry are **not** resident unless named. M
 residency set nor `useResource`, every heap test returns wrong data (Apple Silicon does not make an
 unnamed resource work by luck).
 
-On a Mac with 32 GiB of memory or more (`hw.memsize`), and on any Mac with
+On a Mac with 24 GiB of memory or more (`hw.memsize`), and on any Mac with
 `BAREMETAL_METAL_RESIDENCY_SETS=heap`, a heap carries its own `MTLResidencySet`: the heap buffer and
 each allocation its entries name. After deferred entry-level adds/removes preceded an IOGPUGroupMemory
 kernel panic ("Memory object not found in fMemoryCountedSet or fPendingMemorySet"), entry edits now
@@ -418,7 +418,7 @@ entry (zero bytes, nothing kept): the host clears the entries of a texture the t
 what the heap keeps alive and wired does not grow with play time.
 
 `BAREMETAL_METAL_RESIDENCY_SETS=0` names every allocation a heap names to every encoder with
-`useResource` instead, which is also what a Mac with less than 32 GiB does when the switch is unset.
+`useResource` instead, which is also what a Mac with less than 24 GiB does when the switch is unset.
 The 32 GiB line is a guess, not a measurement: the world's heap set holds 17 to 18 GB (`heap_set_mb`
 on the frame line), more than all the memory of a 16 or 18 GB Mac, and no such Mac has run it yet;
 the process's footprint was the same either way on 48 GB, so it may well be safe, and `heap` is there
