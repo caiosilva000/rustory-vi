@@ -101,6 +101,59 @@ pub(crate) struct Shader {
     wanted: std::sync::atomic::AtomicBool,
 }
 
+/// Containers in memory now, by `[graphics count, graphics bytes, compute count, compute bytes]`
+/// (`BAREMETAL_TRACE_MEMORY`).
+#[cfg(target_os = "macos")]
+static HELD: [std::sync::atomic::AtomicUsize; 4] = [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
+
+/// Containers read again when not in memory: `[disk, title memory, failed]`.
+#[cfg(target_os = "macos")]
+static READ_BACK: [std::sync::atomic::AtomicUsize; 3] = [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
+
+#[cfg(target_os = "macos")]
+pub(crate) fn read_backs() -> [usize; 3] {
+    std::array::from_fn(|i| READ_BACK[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// How many containers the shaders hold in memory, and their bytes.
+#[cfg(target_os = "macos")]
+pub(crate) fn containers_held() -> (usize, usize) {
+    let [gc, gb, cc, cb] = held_by_kind();
+    (gc + cc, gb + cb)
+}
+
+/// The same, as `[graphics count, graphics bytes, compute count, compute bytes]`.
+#[cfg(target_os = "macos")]
+pub(crate) fn held_by_kind() -> [usize; 4] {
+    std::array::from_fn(|i| HELD[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[cfg(target_os = "macos")]
+fn held_add(stage: &str, bytes: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let at = if stage == "compute" { 2 } else { 0 };
+    HELD[at].fetch_add(1, Relaxed);
+    HELD[at + 1].fetch_add(bytes, Relaxed);
+}
+
+#[cfg(target_os = "macos")]
+fn held_sub(stage: &str, bytes: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let at = if stage == "compute" { 2 } else { 0 };
+    HELD[at].fetch_sub(1, Relaxed);
+    HELD[at + 1].fetch_sub(bytes, Relaxed);
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Shader {
+    fn drop(&mut self) {
+        let held = self.container.get_mut().map_or_else(|e| e.into_inner().len(), |c| c.len());
+        if held != 0 {
+            held_sub(self.stage, held);
+        }
+    }
+}
+
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}", self.stage, self.hash)
@@ -250,6 +303,8 @@ impl Shader {
         let ambient = crate::native::ambient::role(stage, bytes, &hash);
         #[cfg(target_os = "macos")]
         let builder = if stage == "compute" { builder_container(bytes) } else { (false, false) };
+        #[cfg(target_os = "macos")]
+        held_add(stage, bytes.len());
         Shader {
             stage,
             hash,
@@ -300,9 +355,14 @@ impl Shader {
                 {
                     let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{}_{}.bin", self.stage, self.hash)), &*container);
                 }
-                // A vertex shader keeps its container: a rectangle-list draw translates it again.
+                // A graphics container is read again (rectangle lists, linking, variants): it goes
+                // once it is on disk. A compute container is read again from the title.
                 if !matches!(self.stage, "vertex" | "mesh" | "pixel") {
+                    held_sub(self.stage, container.len());
                     *container = Vec::new();
+                } else {
+                    drop(container);
+                    self.release_if_kept(crate::prewarm::kept_dir().as_deref());
                 }
                 made
             })
@@ -413,8 +473,11 @@ impl Shader {
         if self.linked_in_memory(pixel) {
             return true;
         }
-        let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let Ok(mesh) = self.container_again() else { return false };
+        let ps = match pixel.map(Shader::container_again).transpose() {
+            Ok(ps) => ps,
+            Err(_) => return false,
+        };
         let settings = linked_settings(&crate::native::shaders::options(), crate::native::shaders::mesh_fit());
         crate::linked_cache::present(&mesh, ps.as_deref(), &settings)
     }
@@ -433,8 +496,8 @@ impl Shader {
                 .or_insert_with(|| Arc::new(OnceLock::new())),
         );
         slot.get_or_init(|| {
-            let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
+            let mesh = self.container_again()?;
+            let ps = pixel.map(Shader::container_again).transpose()?;
             let options = crate::native::shaders::options();
             let fit = crate::native::shaders::mesh_fit();
             let settings = linked_settings(&options, fit);
@@ -524,14 +587,38 @@ impl Shader {
             .clone()
     }
 
-    /// The container: kept (vertex and pixel shaders), or read again from where the title held
-    /// it (a compute shader's is let go once translated).
-    fn container_again(&self) -> Result<Vec<u8>, String> {
-        let kept = self.container.lock().unwrap_or_else(|e| e.into_inner());
-        if !kept.is_empty() {
-            return Ok(kept.clone());
+    /// Lets the container go if the kept-containers folder `kept` holds it, so that
+    /// [`Self::container_from`] can read it from there.
+    #[cfg(target_os = "macos")]
+    fn release_if_kept(&self, kept: Option<&std::path::Path>) {
+        if kept.is_some_and(|d| d.join(&self.hash).is_file()) {
+            let mut container = self.container.lock().unwrap_or_else(|e| e.into_inner());
+            if !container.is_empty() {
+                held_sub(self.stage, container.len());
+                *container = Vec::new();
+            }
         }
-        drop(kept);
+    }
+
+    /// The container, from memory, else from the kept-containers folder `kept` (checked against
+    /// its hash), else from where the title held it.
+    fn container_from(&self, kept: Option<&std::path::Path>) -> Result<Vec<u8>, String> {
+        let held = self.container.lock().unwrap_or_else(|e| e.into_inner());
+        if !held.is_empty() {
+            return Ok(held.clone());
+        }
+        drop(held);
+        if let Some(bytes) = kept.and_then(|d| crate::prewarm::read_kept(&d.join(&self.hash))) {
+            READ_BACK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(bytes);
+        }
+        let again = self.title_container();
+        READ_BACK[if again.is_ok() { 1 } else { 2 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        again
+    }
+
+    /// The container read again from where the title held it.
+    fn title_container(&self) -> Result<Vec<u8>, String> {
         let mut container = vec![0; self.size];
         let at = self.at.load(std::sync::atomic::Ordering::Relaxed);
         if at == 0 || !crate::queue::read_bytes(at, &mut container) {
@@ -541,6 +628,12 @@ impl Shader {
             return Err("its container changed since the pipeline was made".into());
         }
         Ok(container)
+    }
+
+    /// The container: kept in memory, read from the kept-containers folder, or read again from
+    /// where the title held it (a compute shader's is let go once translated).
+    fn container_again(&self) -> Result<Vec<u8>, String> {
+        self.container_from(crate::prewarm::kept_dir().as_deref())
     }
 
     /// A pixel shader's translation for integer colour targets (`Options::integer_targets`);
@@ -558,22 +651,19 @@ impl Shader {
 
     /// Whether [`Self::translate_extra`] would find its translation on disk.
     pub(crate) fn extra_cached(&self, rect: bool, extra: u32, copy: [u8; 32], reads: Option<(u32, u64)>) -> bool {
-        let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-        crate::native::shaders::extra_cached(&container, rect, extra, copy, reads)
+        self.container_again().is_ok_and(|c| crate::native::shaders::extra_cached(&c, rect, extra, copy, reads))
     }
 
     /// A translation that also writes the `TEXCOORD` parameters in `extra` (not cached).
     pub(crate) fn translate_extra(&self, rect: bool, extra: u32, copy: [u8; 32], reads: Option<(u32, u64)>) -> Result<Arc<baremetal_shader::emit::HostShader>, String> {
-        let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-        crate::native::shaders::translate_extra(&container, rect, extra, copy, reads).map(Arc::new)
+        crate::native::shaders::translate_extra(&self.container_again()?, rect, extra, copy, reads).map(Arc::new)
     }
 
     /// The translation for rectangle-list draws, made on first use.
     pub(crate) fn native_rect(&self) -> Result<&Arc<baremetal_shader::emit::HostShader>, &str> {
         self.rect
             .get_or_init(|| {
-                let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-                crate::native::shaders::translate_rect(&container).map(Arc::new)
+                crate::native::shaders::translate_rect(&self.container_again()?).map(Arc::new)
             })
             .as_ref()
             .map_err(String::as_str)
@@ -2101,6 +2191,45 @@ mod pieces_tests {
 
     fn container_of(code: &[u32], records: &[[u8; 32]]) -> Vec<u8> {
         test_compute_container(code, records, 5)
+    }
+
+    #[test]
+    fn graphics_container_is_released_once_on_disk_and_read_back() {
+        let b = test_compute_container(&[0xBF81_0000], &[], 5);
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let s = Shader::new("vertex", &b);
+        crate::prewarm::keep(dir, &s.hash, &b);
+        s.release_if_kept(Some(dir));
+        assert!(s.container.lock().unwrap().is_empty());
+        assert_eq!(s.container_from(Some(dir)).unwrap(), b);
+    }
+
+    #[test]
+    fn container_stays_when_not_on_disk() {
+        let b = test_compute_container(&[0xBF81_0000], &[], 5);
+        let dir = tempfile::tempdir().unwrap();
+        let s = Shader::new("pixel", &b);
+        s.release_if_kept(Some(dir.path()));
+        assert_eq!(*s.container.lock().unwrap(), b);
+        s.release_if_kept(None);
+        assert_eq!(*s.container.lock().unwrap(), b);
+    }
+
+    #[test]
+    fn damaged_file_falls_back_to_title_memory_or_fails() {
+        let b = test_compute_container(&[0xBF81_0000], &[], 5);
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let s = Shader::new("mesh", &b);
+        crate::prewarm::keep(dir, &s.hash, &b);
+        s.release_if_kept(Some(dir));
+        std::fs::write(dir.join(&s.hash), b"cut").unwrap();
+        let err = s.container_from(Some(dir)).unwrap_err();
+        assert!(err.contains("no longer in title memory"), "{err}");
+        std::fs::remove_file(dir.join(&s.hash)).unwrap();
+        let err = s.container_from(Some(dir)).unwrap_err();
+        assert!(err.contains("no longer in title memory"), "{err}");
     }
 
     #[test]
