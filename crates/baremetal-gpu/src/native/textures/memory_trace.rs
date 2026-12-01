@@ -57,11 +57,11 @@ fn blank<B: PresentBackend + DescriptorBackend>(title: &Title<B>) -> String {
 /// for the run) how many distinct addresses and descriptions without the address they hold, and
 /// per word of the resource and view descriptions how many distinct values (what makes them
 /// distinct).
-fn census(list: &[(View, u32)], free: usize) -> String {
+fn census(list: &[View], free: usize, placed_shapes: usize) -> String {
     let mut kinds = [0usize; 6];
     let (mut addresses, mut shapes) = (HashSet::new(), HashSet::new());
     let mut words: Vec<HashSet<u32>> = vec![HashSet::new(); 30];
-    for (view, _) in list {
+    for view in list {
         let k = match view {
             View::Constant(..) => 0,
             View::Shader(..) => 1,
@@ -83,7 +83,7 @@ fn census(list: &[(View, u32)], free: usize) -> String {
     }
     let spread: Vec<String> = words.iter().enumerate().filter(|(_, w)| w.len() > 1).map(|(n, w)| format!("{}{}={}", if n < 14 { "r" } else { "v" }, if n < 14 { n } else { n - 14 }, w.len())).collect();
     format!(
-        "entries {} (constant {}, shader {}, unordered {}, sampler {}, console sampler {}, placed {}), free {free}; placed: {} addresses, {} without the address; distinct values per word: {}",
+        "entries {} (constant {}, shader {}, unordered {}, sampler {}, console sampler {}, placed {}), free {free}, inline placed shapes {placed_shapes}; placed: {} addresses, {} without the address; distinct values per word: {}",
         list.len(), kinds[0], kinds[1], kinds[2], kinds[3], kinds[4], kinds[5],
         addresses.len(), shapes.len(), spread.join(" "),
     )

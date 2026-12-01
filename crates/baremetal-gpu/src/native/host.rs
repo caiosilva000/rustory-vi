@@ -2887,11 +2887,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// takes no lock and reads no title object, so a table's records are classified together
     /// under one lock of the view table.
     fn classify(
-        view: Result<&crate::descriptor::View, crate::descriptor::RecordError>,
+        view: Result<std::borrow::Cow<'_, crate::descriptor::View>, crate::descriptor::RecordError>,
         resources: &HashMap<usize, Res<Rc<B::Texture>>>,
     ) -> Quick {
         let view = match view {
-            Ok(view) => view,
+            Ok(ref view) => view.as_ref(),
             Err(e) => return Quick::Nothing { kind: Nothing::of(e), words: Some(([0; 8], 0)) },
         };
         match decode(view, resources) {
@@ -3000,7 +3000,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Ok(()) => return Ok(true), Err(reason) => reason,
         };
         let (view, nothing) = match crate::descriptor::view_records().get(record) {
-            Ok(view) => (Some(view.clone()), Nothing::Unknown),
+            Ok(view) => (Some(view.into_owned()), Nothing::Unknown),
             Err(e) => (None, Nothing::of(e)),
         };
         if heap.kind == HeapKind::Resource
@@ -3364,7 +3364,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let record: [u8; 12] = record[..12].try_into().expect("12 bytes");
                 let views = views.get_or_insert_with(crate::descriptor::view_records);
                 if let Ok(v) = views.get(record) {
-                    match v {
+                    match &*v {
                         View::Shader(r, _) | View::Unordered(r, ..) => {
                             named.insert(*r);
                         }
