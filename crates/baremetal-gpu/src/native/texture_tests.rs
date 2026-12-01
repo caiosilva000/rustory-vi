@@ -4747,6 +4747,66 @@ fn submission_sync_revives_and_uploads_bindless_textures_from_table_cbvs_and_sbu
     submission_sync_prepares_table_textures(false);
 }
 
+/// A compute dispatch that indexes the heap at a word of its root constants gets the texture an
+/// eviction cleared there made and shown again before it runs (#696), as a draw does; with
+/// `BAREMETAL_BAKE_DISPATCH_SOURCES=0` the scan leaves dispatches alone.
+#[test]
+fn submission_sync_makes_again_the_texture_a_heap_indexing_dispatch_names() {
+    use super::super::textures::{bake::HeapDrawScan, switch};
+    use crate::native::list::{Binding, ComputePso, NativeList};
+    use std::rc::Rc;
+
+    let Some((mut t, pool)) = budget_title() else { return };
+    let views = vec![0u32; 64 * 8];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 64).unwrap();
+
+    // Slot 40: a placed texture the budget gave up, as `keep_to_budget` does.
+    let key = budget_placed(&mut t, &pool, 0, 32, 0x5a);
+    let info = t.info_of(key).unwrap().clone();
+    let res = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let words = crate::resource::texture_desc(res).unwrap();
+    assert_eq!(placed_srv(pool.va(0), &words, at + 40 * 32), key);
+    assert!(t.host.mirror(at + 40 * 32).unwrap());
+    t.host.evict_texture(key);
+    t.texture_released(key);
+    t.pending.insert(key, info);
+    assert_eq!(heap.shows_at(40), None);
+    assert!(t.host.is_evicted(key));
+
+    let made = t.host.compute_pipeline(&super::fixture("heap_rw"), [64, 1, 1]).unwrap();
+    let pso = Rc::new(ComputePso {
+        binding: Some(Binding { name: "heap_dispatch_696".into(), heap: true, ..Default::default() }),
+        ..Rc::into_inner(made).unwrap()
+    });
+    let mut list = NativeList::default();
+    list.set_heaps(Some(&heap), None);
+    list.set_compute_pipeline(&pso);
+    list.set_compute_root_constants(0, &[40, 0x7fff_ffff]);
+    list.dispatch(1, 1, 1).unwrap();
+
+    {
+        let _off = switch::force_off(switch::BAKE_DISPATCH_SOURCES);
+        let mut scan = HeapDrawScan::new(t.host.memory());
+        scan.visit_native_list(&t, &list);
+        assert_eq!(scan.found().0, Vec::<usize>::new(), "switched off: no dispatch is scanned");
+        t.keep_heap_draw_sources(std::iter::once(&list));
+        assert_eq!(heap.shows_at(40), None);
+    }
+    let mut scan = HeapDrawScan::new(t.host.memory());
+    scan.visit_native_list(&t, &list);
+    assert_eq!(scan.found().0, [40], "a word past the heap is not an index");
+
+    t.keep_heap_draw_sources(std::iter::once(&list));
+    t.sync_dirty_without_probe_deadline();
+    assert_eq!(heap.shows_at(40), Some(key), "the dispatch's entry shows its texture again");
+    assert_eq!(t.host.entry_mirror_status(&heap, 40, Some(key)).1, "mir=ok");
+    assert!(t.heap_read_lately(key), "named by a dispatch, it counts as heap-read");
+
+    glue::resource_released(res);
+    drop(views);
+}
+
 #[test]
 fn submission_sync_uploads_the_texture_named_by_a_mesh_stage_raw_buffer_load() {
     submission_sync_prepares_table_textures(true);
