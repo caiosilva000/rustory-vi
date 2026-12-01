@@ -333,6 +333,8 @@ super::switches! {
         "0: a texture made again is no longer shown again by every heap entry that showed it";
     RENDER_COMPILE_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: a cold vertex/pixel pipeline's shader translation and Metal compile wait run under the title lock again";
+    SAMPLE_MASK: Bool = "off", Gpu, Experimental, Number,
+        "Applies the console's quad sample mask to Metal fragment shaders (audit tracker #528; review by 2026-12-15)";
     SCAN_TARGETS: Bool = "off", Gpu, Experimental, SetNotEmptyNotZero,
         "The texture scanner also reads render targets, as it did before";
     SKIP_DRAWS: List = "unset", Gpu, Diagnostic, Value,
@@ -541,6 +543,8 @@ super::switches! {
         "Rounds f32 to f16 denormals to nearest even with one f32 add instead of on the bits (#607); part of the shader cache key";
     GUESS_VERTEX_CONSTANT_TAIL: Bool = "on", Shader, KillSwitch, Number,
         "Extends a guessed vertex shader's trailing root constants through consecutive scalar inputs";
+    LDS_BOUNDS: Bool = "off", Shader, Experimental, Number,
+        "Bounds-checks shader LDS accesses (audit tracker #528; review by 2026-12-15)";
     NO_CONSOLE_FLOW: Bool = "off", Shader, KillSwitch, Number,
         "Uses the upstream lowering alone, never the console-flow lowering; part of the shader cache key";
     NO_DEAD_EDGE_MEMO: Bool = "off", Shader, KillSwitch, Number,
