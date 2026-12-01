@@ -442,8 +442,10 @@ written).
 That keeps all of title memory (about 6.7 GB on a Series S profile) resident for the whole process:
 on an M3 Pro with 18 GB, command buffers began to time out after the world load
 (`kIOGPUCommandBufferCallbackErrorTimeout`, and `...OutOfMemory` with the host's texture copies). So
-by default pool buffers are still named by the encoders that use them (`Dispatch::resources`, a
-handful per pass).
+below 48 GiB pool buffers are still named by the encoders that use them (`Dispatch::resources`, a
+handful per pass). From 48 GiB the queue set is the default (#530): named per encoder, the pool's
+no-copy buffers could be trimmed by the system and then wired again for every command buffer, which
+held a 70pct world at 360-540 ms a frame instead of about 270 (docs/native-host.md, "The sticky slow mode").
 
 With a heap's set, Metal's hazard tracking no longer sees what a pass reaches through the heap, so the
 host orders the queue's work itself (the queue event and the fence under **Residency** below).
