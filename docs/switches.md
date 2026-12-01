@@ -68,7 +68,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_FIND_POOL` | string | unset | value | diagnostic | &lt;slot bytes&gt;,&lt;slots&gt; (decimal or 0x): at the first pool trap, logs where a pool of that shape may be (needs `BAREMETAL_STEP_OVER`) |
 | `BAREMETAL_FIND_QWORD` | list | unset | value | diagnostic | Comma list of hex qwords (@&lt;hex&gt;: the qword at that address) searched in memory at each thread dump (needs `BAREMETAL_DUMP_THREADS`) |
 | `BAREMETAL_HOLD_BYTE` | string | unset | value | diagnostic | &lt;hex address&gt;:&lt;hex byte&gt;: rewrites that title memory byte to the value every 250 ms |
-| `BAREMETAL_NATIVE_SSE4A` | bool | on | unless 0 | kill switch | 0 stops recording and rewriting SSE4a insertq and extrq sites the trap handler has seen (5 bytes or longer); they trap every time |
+| `BAREMETAL_NATIVE_SSE4A` | bool | on | unless 0 | kill switch | 0 stops recording and rewriting the SSE4a insertq and extrq sites that trap (5 bytes or longer) |
 | `BAREMETAL_OUTPUT` | enum | unset | value | stable | Title output size: 1280x720, 1664x936, 1920x1080, 2560x1440 or 3840x2160; other values warn |
 | `BAREMETAL_PATCH_ROSETTA_LOOPS` | bool | on | unless 0 | kill switch | 0 stops load-time patching of clwb, clflushopt and clzero loops; signal handlers take each trap |
 | `BAREMETAL_PEEK` | list | unset | value | diagnostic | Comma list of hex RVAs: at a first-chance exception, logs those qwords of the faulting image and a call chain |

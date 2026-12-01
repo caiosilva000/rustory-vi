@@ -78,7 +78,7 @@ super::switches! {
     HOLD_BYTE: String = "unset", Loader, Diagnostic, Value,
         "<hex address>:<hex byte>: rewrites that title memory byte to the value every 250 ms";
     NATIVE_SSE4A: Bool = "on", Loader, KillSwitch, UnlessZero,
-        "0 stops recording and rewriting SSE4a insertq and extrq sites the trap handler has seen (5 bytes or longer); they trap every time";
+        "0 stops recording and rewriting the SSE4a insertq and extrq sites that trap (5 bytes or longer)";
     OUTPUT: Enum = "unset", Loader, Stable, Value,
         "Title output size: 1280x720, 1664x936, 1920x1080, 2560x1440 or 3840x2160; other values warn";
     PATCH_ROSETTA_LOOPS: Bool = "on", Loader, KillSwitch, UnlessZero,
