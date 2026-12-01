@@ -551,16 +551,18 @@ test_max_fps_and_mute_flags() {
   fixture "$default"
   cat > "$default/x86_64-apple-darwin/release/baremetal" <<'FIXTURE'
 #!/bin/bash
-printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s' \
+printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s' \
   "${BAREMETAL_UPSCALER-unset}" \
   "${BAREMETAL_PROBE_ONCE_A_FRAME-unset}" \
   "${BAREMETAL_PLAIN_READS-unset}" \
   "${BAREMETAL_TEXTURE_HELPERS-unset}" \
   "${BAREMETAL_TEXTURE_WRITE_WATCH-unset}" \
   "${BAREMETAL_TEXTURE_KEEP_PLACED_SRV-unset}" \
+  "${BAREMETAL_TEXTURE_ALIAS_OWNER_INDEX-unset}" \
   "${BAREMETAL_MIRROR_CACHE_KEEP-unset}" \
   "${BAREMETAL_TEXBUF_WINDOW-unset}" \
   "${BAREMETAL_F16_DENORMAL_ADD-unset}" \
+  "${BAREMETAL_SHADER_OPT-unset}" \
   "${BAREMETAL_GRAPHICS_BUDGET_MS-unset}" \
   "${BAREMETAL_BARRIER_LEGACY_READ_ONLY-unset}" \
   "${BAREMETAL_TIMER_COMPLETION_WAKE-unset}" \
@@ -570,9 +572,9 @@ printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s' \
   "${BAREMETAL_MUTE-unset}" > "$RECORD"
 FIXTURE
   run_script run-native.sh --max-fps --mute "$input"
-  [[ "$rc" == 0 && $(cat "$RECORD") == "8,1,1,1,1,1,1,1,1,25,1,1,1,1,1,1" ]] || fail "--max-fps --mute switches missing: $(cat "$RECORD")"
-  BAREMETAL_UPSCALER=6 BAREMETAL_MUTE=0 run_script run-native.sh --max-fps --mute "$input"
-  [[ "$rc" == 0 && $(cat "$RECORD") == "6,1,1,1,1,1,1,1,1,25,1,1,1,1,1,0" ]] || fail "explicit env overrides with --max-fps --mute failed"
+  [[ "$rc" == 0 && $(cat "$RECORD") == "8,1,1,1,1,1,1,1,1,1,192,25,1,1,1,1,1,1" ]] || fail "--max-fps --mute switches missing: $(cat "$RECORD")"
+  BAREMETAL_UPSCALER=6 BAREMETAL_MUTE=0 BAREMETAL_SHADER_OPT=64 run_script run-native.sh --max-fps --mute "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == "6,1,1,1,1,1,1,1,1,1,64,25,1,1,1,1,1,0" ]] || fail "explicit env overrides with --max-fps --mute failed"
 }
 
 # Optional names allow the central regression to be checked against old scripts.
