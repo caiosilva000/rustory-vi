@@ -817,6 +817,9 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
             (rx, done, std::time::Duration::ZERO)
         }
         None => {
+            if crate::run_guard::stopping() {
+                return Err("Metal run is stopping".into());
+            }
             let job = start()?;
             let (tx, rx) = std::sync::mpsc::channel();
             let done = std::sync::Arc::new(CompileDone::default());
@@ -966,6 +969,7 @@ impl ComputeBackend for Metal {
     }
 
     fn wrap_title_memory(&self, ptr: *mut u8, len: usize) -> Result<Buffer, String> {
+        crate::run_guard::check(&self.dev, len as u64)?;
         let p = NonNull::new(ptr.cast()).ok_or("null title memory")?;
         // SAFETY: the caller keeps `ptr..ptr+len` mapped while the buffer and its work live.
         let buf = unsafe {
@@ -994,6 +998,7 @@ impl ComputeBackend for Metal {
         len: usize,
         released: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Buffer, String> {
+        crate::run_guard::check(&self.dev, len as u64)?;
         let p = NonNull::new(ptr.cast()).ok_or("null title memory")?;
         let done = released.clone();
         // Wait-free signal only: the deallocator can run on a Metal GCD thread, so it must never
@@ -1089,6 +1094,7 @@ impl ComputeBackend for Metal {
     }
 
     fn host_buffer(&self, len: usize) -> Result<(Buffer, *mut u8), String> {
+        crate::run_guard::check(&self.dev, len as u64)?;
         let buf = self
             .dev
             .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
@@ -1109,6 +1115,7 @@ impl ComputeBackend for Metal {
         if !self.pool_sets {
             return Ok(());
         }
+        crate::run_guard::check(&self.dev, 0)?;
         let set = {
             let mut slot = self.pool_set.borrow_mut();
             match &*slot {

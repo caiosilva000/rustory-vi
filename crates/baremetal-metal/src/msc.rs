@@ -406,6 +406,7 @@ impl Msc {
     /// Where the converter lays out `l` in the top-level argument buffer: (resource type, space,
     /// register, byte offset, size) per resource, as `IRRootSignatureGetResourceLocations` gives.
     pub fn locations(&self, l: &RootLayout) -> Result<Vec<(u32, u32, u32, u32, u64)>, ConvError> {
+        let _conv = msc_lock()?;
         let h = self.h;
         // SAFETY: the converter's documented C API; the signature is destroyed below.
         unsafe {
@@ -633,6 +634,10 @@ impl Msc {
         dual_source: bool,
         f: impl FnOnce(*mut c_void) -> Result<T, ConvError>,
     ) -> Result<T, ConvError> {
+        // Apple's `libmetalirconverter.dylib` (`DXIL2AIR::assemble` / `metallib::LazyLinker`) is
+        // not reentrant across concurrent threads on cold conversions; serialize C API calls while
+        // keeping warm disk cache lookups lock-free.
+        let _conv = msc_lock()?;
         let h = self.h;
         // SAFETY: the symbols are the converter's documented C API; every object is destroyed below.
         unsafe {
@@ -709,6 +714,33 @@ impl Msc {
             }
             res
         }
+    }
+}
+
+static MSC_STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MSC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn msc_lock() -> Result<std::sync::MutexGuard<'static, ()>, ConvError> {
+    let guard = MSC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if MSC_STOPPING.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(ConvError {
+            code: u32::MAX,
+            msg: "stopping".into(),
+        });
+    }
+    Ok(guard)
+}
+
+/// Prevents new calls into `libmetalirconverter.dylib` and waits briefly for any in-flight
+/// conversion to finish before process exit tears down C++ static destructors.
+pub fn prepare_exit() {
+    MSC_STOPPING.store(true, std::sync::atomic::Ordering::Release);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if MSC_LOCK.try_lock().is_ok() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 

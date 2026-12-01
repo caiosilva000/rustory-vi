@@ -1,8 +1,8 @@
-<h1 align="center">BareMetalVI</h1>
+<h1 align="center">Rustory VI</h1>
 
 <p align="center">
-A console title running <b>natively</b> on Apple Silicon.<br>
-No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our process, and its graphics go straight to Metal.
+Our local Apple Silicon build synced with <a href="https://github.com/BareMetalVI/BareMetalVI">BareMetalVI</a> — running the title <b>natively</b> on Metal.<br>
+No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our process (Rosetta or native arm64 recompile), and its graphics go straight to Metal.
 </p>
 
 <p align="center">
@@ -75,7 +75,7 @@ The full list is the [issue tracker](../../issues), ranked P0 to P2 and planned 
 | Shaders (GFX10 machine code) | Translated to DXIL, then converted to Metal | `crates/baremetal-shader` |
 | App, window, input | The `baremetal` binary | `apps/baremetal` |
 
-The project is BareMetalVI; in the code, the crates and binary are `baremetal*` and the switches `BAREMETAL_*`.
+The project builds on BareMetalVI; in the code, the crates and binary remain `baremetal*` and switches accept both `BAREMETAL_*` and legacy `VICTORY_*` names. Use `--low-memory` with `tools/macos/run-native.sh` on 16–24 GB Macs to cap texture upload memory and keep the swap/working-set guards active, or `--lifted DIR` to run without Rosetta.
 
 Deep notes live in [`docs/native-host.md`](docs/native-host.md) and [`docs/native-host-2.md`](docs/native-host-2.md) (frozen: no new entries). Every switch is listed in [`docs/switches.md`](docs/switches.md). The design of the pieces is in [`docs/architecture.md`](docs/architecture.md) and [`docs/metal-backend.md`](docs/metal-backend.md).
 
@@ -143,4 +143,4 @@ Tasks are issues; branch from `main` and open a pull request against `main`. The
 
 Licensed under the [GPL-3.0](LICENSE). If you give anyone a build, you must give them the source too.
 
-This project grew out of [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors and [VIctory for macOS](https://github.com/pragyaangaur/VIctory-macOS) by Pragyaan Gaur and contributors; their history is kept in this repository, as the licence requires. The native macOS host, the GPU host, the Metal backend and the shader translator's split-wave work were built here, by the maintainer and by everyone who sent pull requests, sweeps, traces and test runs while the project was public.
+This project builds on [BareMetalVI](https://github.com/BareMetalVI/BareMetalVI) (founded out of Native VIctory for macOS), [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors, and [VIctory for macOS](https://github.com/pragyaangaur/VIctory-macOS) by Pragyaan Gaur and contributors; their history is kept in this repository, as the licence requires. The native macOS host, the GPU host, the Metal backend, the static arm64 recompiler, and the shader translator's split-wave work were built by BareMetalVI's maintainer and contributors, plus everyone who sent pull requests, sweeps, traces and test runs while the project was public.

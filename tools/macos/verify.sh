@@ -53,7 +53,10 @@ fi
 # Converter; without its dylib they fail with an indirect panic that looks
 # like a GPU bug, so fail fast on the prerequisite first on a Mac (#379).
 # (GPTK's bundled copy of the dylib is not a substitute for Apple's.)
-MSC="${BAREMETAL_MSC_DYLIB:-/usr/local/lib/libmetalirconverter.dylib}"
+MSC="${BAREMETAL_MSC_DYLIB:-${VICTORY_MSC_DYLIB:-/usr/local/lib/libmetalirconverter.dylib}}"
+if [ -n "${VICTORY_MSC_DYLIB:-}" ] && [ -z "${BAREMETAL_MSC_DYLIB:-}" ]; then
+    export BAREMETAL_MSC_DYLIB="$MSC"
+fi
 if [ "$(uname)" = "Darwin" ] && [ ! -f "$MSC" ]; then
     echo "FAIL: no Metal Shader Converter at $MSC"
     echo "install Apple's Metal Shader Converter (https://developer.apple.com/metal/metal-shader-converter/)"

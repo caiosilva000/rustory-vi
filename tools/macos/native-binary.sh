@@ -27,6 +27,13 @@ default_console() {
   if (( $1 <= 24 )); then echo series-s; else echo series-x; fi
 }
 
+# The host texture copy budget run-native.sh --low-memory sets in MiB when
+# BAREMETAL_METAL_TEXTURE_BUDGET_MB is unset: 6144 MiB pushed Metal past its 18,186 MiB
+# recommended working set at world load on 24 GB Macs (~8.3 GB title memory + copies).
+default_texture_budget() {
+  if (( $1 <= 24 )); then echo 3072; else echo 6144; fi
+}
+
 # Cargo resolves environment overrides and local/global build.target-dir config.
 # plutil is part of macOS and decodes JSON strings without losing path quoting.
 native_binary() {

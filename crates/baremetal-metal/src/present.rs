@@ -390,6 +390,9 @@ impl PresentBackend for Metal {
     }
 
     fn try_present(&self, queue: &Queue, surface: &Surface, sources: &[&Texture]) -> Result<bool, String> {
+        if crate::run_guard::stopping() {
+            return Err("Metal run is stopping".into());
+        }
         let Some(first) = sources.first() else { return Err("nothing to present".into()) };
         // A hidden window shows nothing; a drawable asked for already is still taken below.
         if HIDDEN.load(std::sync::atomic::Ordering::Relaxed) && !surface.acquiring.get() {
@@ -450,6 +453,7 @@ impl PresentBackend for Metal {
             }
             e.end();
             let probe = if counting_green() { probe_pixels(self, &cb, &src) } else { None };
+            crate::run_guard::check(&self.dev, 0)?;
             let presentable = ProtocolObject::<dyn MTLDrawable>::from_ref(&*drawable);
             if FIRST_WINDOW_DRAWABLE.load(Ordering::Relaxed) == AWAITING_DRAWABLE {
                 let presented = block2::RcBlock::new(move |shown: NonNull<ProtocolObject<dyn MTLDrawable>>| {

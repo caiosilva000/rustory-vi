@@ -210,6 +210,7 @@ fn save_pipelines_now() {
         Some(Ok(left)) => tracing::warn!(left, "pipelines still queued for the archive at exit"),
         _ => tracing::warn!("the pipeline archive was not written within 8 s; exiting without it"),
     }
+    baremetal_gpu::prepare_msc_exit();
 }
 
 /// SIGTERM, SIGINT and SIGHUP (and a fatal fault of the title) stop the process after its GPU work is woken and drained
@@ -393,6 +394,18 @@ fn main() -> Result<()> {
             headless,
             title_args,
         } => {
+            #[cfg(target_os = "macos")]
+            if execute {
+                baremetal_gpu::enable_run_guard(|| {
+                    baremetal_gpu::stop_gpu(
+                        std::time::Duration::from_secs(3),
+                        std::time::Duration::from_secs(5),
+                    );
+                    save_pipelines_before_exit();
+                    baremetal_gpu::native::silent::flush();
+                    std::process::exit(3);
+                })?;
+            }
             let code = run::run(
                 &exe,
                 unimplemented,

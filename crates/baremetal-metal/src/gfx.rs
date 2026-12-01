@@ -1258,10 +1258,12 @@ impl Metal {
 
     /// A descriptor heap whose entry ownership is dense arrays (`dense`) or the reference maps.
     fn create_heap_as(&self, kind: HeapKind, count: usize, dense: bool) -> Result<Heap, String> {
+        let len = count.checked_mul(ENTRY).ok_or("descriptor heap size overflow")?;
+        crate::run_guard::check(&self.dev, len as u64)?;
         self.let_go_of_done();
         let buf = self
             .dev
-            .newBufferWithLength_options(count * ENTRY, MTLResourceOptions::StorageModeShared)
+            .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
             .ok_or("descriptor heap allocation failed")?;
         let set = if self.residency_sets {
             let d = MTLResidencySetDescriptor::new();
@@ -1304,6 +1306,7 @@ impl Metal {
 
     /// A command buffer of `queue`, with encoder execution status when tracing failures.
     fn new_command_buffer(&self, queue: &Queue) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>, String> {
+        crate::run_guard::check(&self.dev, 0)?;
         if self.trace_fails && self.encoder_status {
             let d = MTLCommandBufferDescriptor::new();
             d.setErrorOptions(MTLCommandBufferErrorOption::EncoderExecutionStatus);
@@ -1370,9 +1373,15 @@ impl Metal {
         attached_heaps: &mut Vec<*const Heap>,
         attach: impl FnOnce(&ProtocolObject<dyn MTLResidencySet>),
     ) {
+        if crate::run_guard::stopping() {
+            return;
+        }
         let _heap_sets = Timer::new(Metric::HeapSets);
         if let Some(set) = &heap.set {
             if heap.dirty.get() {
+                if crate::run_guard::check(&self.dev, 0).is_err() {
+                    return;
+                }
                 heap.commit_set(self);
                 self.request(set);
                 self.count(|c| {
@@ -2057,6 +2066,16 @@ impl ResourceBackend for Metal {
     }
 
     fn create_texture(&self, d: &TextureDesc) -> Result<Texture, String> {
+        if crate::run_guard::enabled() {
+            let (block, bytes) = d.format.block();
+            let base = d
+                .width
+                .div_ceil(block)
+                .saturating_mul(d.height.div_ceil(block))
+                .saturating_mul(d.depth_or_layers)
+                .saturating_mul(bytes);
+            crate::run_guard::check(&self.dev, base as u64)?;
+        }
         let td = MTLTextureDescriptor::new();
         td.setTextureType(tex_type(d.dim));
         td.setPixelFormat(pixel_format(d.format));
@@ -2096,6 +2115,8 @@ impl ResourceBackend for Metal {
             .dev
             .newTextureWithDescriptor(&td)
             .ok_or("newTextureWithDescriptor failed")?;
+        // The actual allocation also includes mips and device alignment.
+        crate::run_guard::check(&self.dev, 0)?;
         Ok(Texture { tex, format: d.format, present_view: Default::default(), views: Default::default() })
     }
 
@@ -2230,6 +2251,24 @@ impl ResourceBackend for Metal {
         } else {
             v.swizzle
         };
+        // When the requested view matches the backing texture identically, skip allocating a view or locking `t.views`.
+        if !stencil
+            && swizzle == ViewDesc::IDENTITY
+            && format == source
+            && ty == src_ty
+            && levels.location == 0
+            && levels.length == t.tex.mipmapLevelCount()
+            && layers.location == 0
+            && layers.length == slices
+        {
+            frame_time::count(Metric::ViewCached, 1);
+            return Ok(Texture {
+                tex: t.tex.clone(),
+                format: title_format,
+                present_view: Default::default(),
+                views: Default::default(),
+            });
+        }
         let key = (format.0, ty.0, levels.location, levels.length, layers.location, layers.length, swizzle);
         let mut views = t.views.borrow_mut();
         let tex = if let Some(tex) = views.get(&key) {
@@ -2855,6 +2894,10 @@ impl GraphicsBackend for Metal {
                 }
             }
             if let Some(e) = done.error() {
+                crate::run_guard::trip(format_args!(
+                    "command buffer failed: {}",
+                    e.localizedDescription()
+                ));
                 if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < if trace { 200 } else { 20 } {
                     if trace {
                         trace_failure(done, &e);
@@ -3132,13 +3175,17 @@ impl Metal {
                     );
                 }
             }
-            if let Some(e) = &error
-                && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < if trace { 200 } else { 20 }
-            {
-                if trace {
-                    trace_failure(done, e);
-                } else {
-                    eprintln!("metal: command buffer failed: {e:?} ({})", e.localizedDescription());
+            if let Some(e) = &error {
+                crate::run_guard::trip(format_args!(
+                    "command buffer failed: {}",
+                    e.localizedDescription()
+                ));
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < if trace { 200 } else { 20 } {
+                    if trace {
+                        trace_failure(done, e);
+                    } else {
+                        eprintln!("metal: command buffer failed: {e:?} ({})", e.localizedDescription());
+                    }
                 }
             }
             if dropped || error.is_some() {
@@ -3907,9 +3954,15 @@ const STOP_VALUE: u64 = 1 << 62;
 ///
 /// A process killed while its command buffers sleep in the kernel on events it never signals can
 /// leave the GPU memory they hold allocated after it exits: on macOS 26.5 an M5 Max kept about
+/// Enables early stop monitoring for a title run sharing the GPU with the desktop.
+pub fn enable_run_guard(shutdown: fn()) -> std::io::Result<()> {
+    crate::run_guard::enable(shutdown, || flights().front().map(|f| f.since.elapsed()))
+}
+
 /// 20 GB "in use" by the GPU driver, owned by no process, until a reboot (#357). Woken first, they
 /// finish and the process exits with nothing pending.
 pub fn stop_gpu(wait: std::time::Duration, longest: std::time::Duration) -> (usize, usize) {
+    crate::run_guard::begin_shutdown();
     let events: Vec<_> = EVENTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())

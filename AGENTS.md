@@ -1,8 +1,14 @@
-# Working on BareMetalVI (for AI coding agents and humans)
+# Working on Rustory VI (for AI coding agents and humans)
 
-A console title running natively on Apple Silicon, named baremetal (the project grew out of the VIctory emulator). The game's x86-64 code runs in our own process under Rosetta. Its Windows/Xbox system calls are reimplemented in Rust (`crates/baremetal-hle`). Its Direct3D 12 work and GFX10 shaders go to Metal (`crates/baremetal-gpu`, `crates/baremetal-metal`, `crates/baremetal-shader`). Deep notes: `docs/native-host.md` (frozen: no new entries). Open problems are the repository's issues, ranked `P0` to `P2` and planned by milestone in `docs/ROADMAP.md`.
+Rustory VI is our local macOS build synced with BareMetalVI (descended from the VIctory emulator), running a console title natively on Apple Silicon. No Wine, CrossOver, or Game Porting Toolkit: x86-64 code runs in our process under Rosetta (or statically lifted to native arm64 via `crates/baremetal-recomp` + `crates/baremetal-rt`), system calls in `crates/baremetal-hle`, D3D12 in `crates/baremetal-gpu` / `crates/baremetal-metal`, and GFX10 shaders in `crates/baremetal-shader`. Deep notes: `docs/native-host.md` (frozen: no new entries). Open problems are ranked `P0` to `P2` in `docs/ROADMAP.md`.
 
 The rules for merging, evidence, switches and docs are in [CONTRIBUTING.md](CONTRIBUTING.md), "Rules", and apply to you in full. This file adds the rules for agents, the GDK reference, and the commands.
+
+## Communication, efficiency & research style
+
+- **Explain simply, never over-explain:** Do complex engineering work under the hood, but explain findings, tradeoffs, and options in plain, everyday English without jargon walls or over-explaining obvious steps.
+- **Automate repetitive work:** Before tedious manual multi-step work (profiling runs, log comparisons, batch checks, build/port helpers), look for ways to automate it with a small reusable script.
+- **Research online GitHub repos, PRs, and existing tools first:** Before building a major fix, optimization, or architecture change from scratch, check public GitHub repos, upstream PRs/branches (`BareMetalVI`, `Marvisak/VIctory`, `bulbulogludemir/VIctory-Metal`), existing scripts, and local sibling folders first to port proven solutions cleanly (never send game files or bytes online).
 
 ## Hard rules
 

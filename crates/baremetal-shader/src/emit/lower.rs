@@ -15104,6 +15104,52 @@ impl<'a> Lower<'a> {
                 false
             };
             let mut set = Set::default();
+            let mut same_visit_cache: Map<(usize, usize), bool> = Map::default();
+            let mut same_visit = |b: usize, bb: usize| -> bool {
+                if bb == b || (!on_cycle(b) && !on_cycle(bb)) {
+                    return true;
+                }
+                *same_visit_cache.entry((b, bb)).or_insert_with(|| {
+                    let (rb, rbb) = (self.rpo[b], self.rpo[bb]);
+                    if rb == usize::MAX || rbb == usize::MAX || rb >= rbb {
+                        return false;
+                    }
+                    if p.blocks[b]
+                        .preds
+                        .iter()
+                        .any(|&pred| self.rpo[pred] != usize::MAX && self.rpo[pred] >= rb)
+                    {
+                        return false;
+                    }
+                    if !self.dominates(b, bb) {
+                        return false;
+                    }
+                    let mut seen = Set::default();
+                    let mut stack = vec![bb];
+                    while let Some(cur) = stack.pop() {
+                        if cur == b || !seen.insert(cur) {
+                            continue;
+                        }
+                        if seen.len() > 64 {
+                            return false;
+                        }
+                        let rcur = self.rpo[cur];
+                        for &pred in &p.blocks[cur].preds {
+                            let rp = self.rpo[pred];
+                            if rp == usize::MAX {
+                                continue;
+                            }
+                            if rp >= rcur || rp < rb {
+                                return false;
+                            }
+                            if pred != b {
+                                stack.push(pred);
+                            }
+                        }
+                    }
+                    true
+                })
+            };
             let mut read_execs = Vec::new();
             for (b, blk) in p.blocks.iter().enumerate() {
                 for phi in blk.phis.iter().filter(|phi| matches!(phi.reg, Reg::S(_))) {
@@ -15115,10 +15161,10 @@ impl<'a> Lower<'a> {
                         // (`s_andn2` by EXEC) the others.
                         let Some(keeps_exec) = keeps_exec_read(inst) else { return false };
                         // In another block the edge's lanes are the same lanes only where
-                        // neither block runs again (the else part of an if, further down).
+                        // neither block runs again, or `bb` runs strictly in the same visit as `b`.
                         let Some(exec) = inst
                             .read(Reg::S(EXEC))
-                            .filter(|_| bb == b || !on_cycle(b) && !on_cycle(bb))
+                            .filter(|_| same_visit(b, bb))
                         else {
                             return false;
                         };

@@ -7,7 +7,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-MSC="${BAREMETAL_MSC_DYLIB:-/usr/local/lib/libmetalirconverter.dylib}"
+MSC="${BAREMETAL_MSC_DYLIB:-${VICTORY_MSC_DYLIB:-/usr/local/lib/libmetalirconverter.dylib}}"
+if [[ -n "${VICTORY_MSC_DYLIB:-}" && -z "${BAREMETAL_MSC_DYLIB:-}" ]]; then
+  export BAREMETAL_MSC_DYLIB="$MSC"
+fi
 if [[ ! -f "$MSC" ]]; then
   {
     echo "fail: Metal Shader Converter not found at $MSC"

@@ -2958,3 +2958,8 @@ Guessed vertex metadata gives only the first SGPR of the final root constant blo
 ## `BAREMETAL_PROBE_PER_FRAME` on by default (#23)
 
 On by default since 1 December: on an M5 Pro (Series S, Rosetta, street save, warm cache, 2 runs each, alternated) a settled world frame went from 257.6 to 235.0 ms (`sync_probe` 47.9 to 9.7 ms, `probe_reads` 20,400 to 2,400) with the same picture. `=0` gives the budget per submission back (#23; [host-lock-second-pass.md](host-lock-second-pass.md#per-frame-probe-budget-on-the-off-lock-path-111-23)).
+
+## Draft #681 performance & diagnostic additions (synced 1 December)
+
+- `BAREMETAL_SUBMIT_THREAD=1`: on macOS, `ExecuteCommandLists`, queue `Signal`/`Wait`, queue and fence releases and `Present` move the lists' recordings (`mem::take` under each list's lock) or arguments onto a bounded queue (96 jobs) drained in order by a `baremetal submit` thread under `TITLE`, instead of blocking the calling title threads. Adds `submit_queue_depth`, `submit_busy`, and `submit_enqueue` to `BAREMETAL_TRACE_FRAME_TIME=1` along with `hold_list_targets`, `hold_list_clear_rtv`, `hold_list_clear_dsv`, `hold_list_copy_resource`, `hold_list_copy_region`, `drain_retired`, and `drain_deferred`.
+- `BAREMETAL_AMBIENT_FAST`, `BAREMETAL_HANDLES_RWLOCK`, `BAREMETAL_TABLE_CLEAN_RANGES`, `BAREMETAL_RENDER_COMPILE_OFFLOCK`, and `BAREMETAL_NATIVE_SSE4A` are enabled by default (see `docs/switches.md`).

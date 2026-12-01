@@ -90,11 +90,16 @@ pub use copystat::CountingAlloc;
 pub use host::on_failure;
 /// Wakes and drains the GPU's queued work before the process exits (`baremetal_metal::gfx::stop_gpu`).
 #[cfg(target_os = "macos")]
-pub use baremetal_metal::gfx::stop_gpu;
+pub use baremetal_metal::gfx::{enable_run_guard, stop_gpu};
 /// Writes the pipelines still queued for the archives before the process exits
 /// (`baremetal_metal::save_pipeline_archives`, #217).
 #[cfg(target_os = "macos")]
 pub use baremetal_metal::save_pipeline_archives;
+
+/// Prevents new calls into `libmetalirconverter.dylib` and waits briefly for any in-flight
+/// conversion before process exit tears down C++ static destructors.
+#[cfg(target_os = "macos")]
+pub use baremetal_metal::msc::prepare_exit as prepare_msc_exit;
 
 /// Window presentation signals shared with the native AppKit host.
 #[cfg(target_os = "macos")]

@@ -5302,3 +5302,45 @@ fn scc_phi_resolves_lazy_mask_scc_only_at_uniform_joins() {
     let fast_ok = translate_with(&ucontainer, Options::default());
     assert!(fast_ok.is_ok(), "{:?}", fast_ok.err());
 }
+
+/// Inside an enclosing outer loop (`on_cycle(b) == true`), `unneeded_edges` still drops an
+/// inactive `s_cbranch_execz` skip edge when `s_and_b64 ..., exec` reads the joined scalar in a
+/// strictly forward dominated block (`same_visit(b, bb)`), while `s_cbranch_execnz` keeps it
+/// refused (`data whose high dword is not known`).
+#[test]
+fn loop_enclosed_dominated_join_unneeded_edges_drop_inactive_execz_arm() {
+    let program = |execz: bool| {
+        let mut w = vec![0xBE8E_0380u32]; // s_mov_b32 s14, 0 (outer loop counter)
+        let loop_start = w.len();
+        for &x in SKIP {
+            match x {
+                0xBF88_0005 => w.push(if execz { x } else { 0xBF89_0005 }),
+                0x878C_7E0A => w.extend([
+                    0xBF06_800E, // JOIN: s_cmp_eq_u32 s14, 0
+                    0xBF84_0001, // s_cbranch_scc0 NEXT (+1)
+                    0xBF80_0000, // s_nop 0
+                    x,           // NEXT (dominated by JOIN inside LOOP, bb != b): s_and_b64 s[12:13], s[10:11], exec
+                ]),
+                0xDC70_8000 => {
+                    w.extend([
+                        0x800E_810E, // s_add_u32 s14, s14, 1
+                        0xBF0A_820E, // s_cmp_lt_u32 s14, 2
+                    ]);
+                    let back = i32::try_from(loop_start).unwrap() - i32::try_from(w.len() + 1).unwrap();
+                    w.push(0xBF85_0000 | (back as i16 as u16 as u32)); // s_cbranch_scc1 LOOP
+                    w.push(x);
+                }
+                _ => w.push(x),
+            }
+        }
+        w
+    };
+    if let Err(e) = emit_wave64_cs(&program(true), 64, false) {
+        panic!("loop-enclosed dominated unneeded edge should lower: {e}");
+    }
+    let err = emit_wave64_cs(&program(false), 64, false)
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(err.contains("data whose high dword is not known"), "{err:?}");
+}
