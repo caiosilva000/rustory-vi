@@ -92,6 +92,9 @@ impl TitleGuard {
     }
 
     fn may_reclaim_memory(&self) -> bool {
+        if ON_SUBMIT_THREAD.with(|on| on.get()) {
+            return false;
+        }
         // Only genuine title D3D12 threads may drop deferred `RawMemory`, since `XMemFree` can
         // invoke a title hook (never run on the background timer thread or the Cocoa UI thread).
         matches!(
@@ -752,12 +755,227 @@ fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() 
     assert!(w.idle(), "idle again once the results are taken");
 }
 
+/// `BAREMETAL_SUBMIT_THREAD=1`: what the "baremetal submit" thread runs, in the order the title's
+/// calls came. Submissions, queue signals and waits, queue and fence releases and presents all go
+/// through the one [`Fifo`], so a fence is signalled only after the work submitted before it and
+/// the queues keep the order the title gave them.
+enum Job {
+    /// The lists' recordings, moved out of the title's lists.
+    Submit { queue: usize, lists: Vec<MetalList> },
+    Signal { queue: usize, fence: usize, initial: u64, value: u64 },
+    Wait { queue: usize, fence: usize, initial: u64, value: u64 },
+    QueueReleased(usize),
+    FenceReleased(usize),
+    Present { queue: usize, keys: Vec<usize> },
+    /// Answered once every job before it has run.
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+struct Queued(Job);
+// SAFETY: the `Rc`s and Objective-C objects inside a queued recording are moved by value, never
+// cloned or dropped off `TITLE`: the thread that runs the job builds its segments under `TITLE`
+// and retires the recording (`retire_list`) like a `Reset` list.
+unsafe impl Send for Queued {}
+
+thread_local! {
+    /// Set on the submit thread, which is not a title thread: it must not run `XMemFree`.
+    static ON_SUBMIT_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A bounded queue with one consumer thread, which runs the jobs in the order they were pushed.
+struct Fifo<J: Send + 'static> {
+    tx: std::sync::mpsc::SyncSender<J>,
+    /// Jobs pushed and not yet finished.
+    depth: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<J: Send + 'static> Fifo<J> {
+    fn spawn(name: &str, capacity: usize, mut run: impl FnMut(J) + Send + 'static) -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(capacity);
+        let depth = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let queued = depth.clone();
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                for job in rx {
+                    run(job);
+                    queued.fetch_sub(1, Ordering::AcqRel);
+                }
+            })
+            .ok()?;
+        Some(Fifo { tx, depth })
+    }
+
+    /// Queues `job` behind the earlier ones, waiting while the queue is full; gives it back if
+    /// the consumer is gone.
+    fn push(&self, job: J) -> Result<(), J> {
+        let depth = self.depth.fetch_add(1, Ordering::AcqRel) + 1;
+        frame_time::maximum(Metric::SubmitQueueDepth, depth as u64);
+        self.tx.send(job).map_err(|e| {
+            self.depth.fetch_sub(1, Ordering::AcqRel);
+            e.0
+        })
+    }
+}
+
+/// About two frames of jobs (a world frame is some 30 submissions with their signals) before a
+/// title thread has to wait for the submit thread.
+const SUBMIT_QUEUE: usize = 96;
+
+fn submit_worker() -> Option<&'static Fifo<Queued>> {
+    static WORKER: OnceLock<Option<Fifo<Queued>>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            if cfg!(test) || std::env::var("BAREMETAL_SUBMIT_THREAD").as_deref() != Ok("1") {
+                return None;
+            }
+            Fifo::spawn("baremetal submit", SUBMIT_QUEUE, |Queued(job)| {
+                ON_SUBMIT_THREAD.with(|on| on.set(true));
+                let _busy = Timer::new(Metric::SubmitBusy);
+                run_job(job);
+            })
+        })
+        .as_ref()
+}
+
+fn enqueue(w: &Fifo<Queued>, job: Job) {
+    let timer = Timer::new(Metric::SubmitEnqueue);
+    let pushed = w.push(Queued(job));
+    drop(timer);
+    // The thread is gone: run it here.
+    if let Err(Queued(job)) = pushed {
+        run_job(job);
+    }
+}
+
+/// Runs `job` after everything queued before it, or now without the submit thread.
+fn send(job: Job) {
+    match submit_worker() {
+        Some(w) => enqueue(w, job),
+        None => run_job(job),
+    }
+}
+
+/// Returns once every job queued so far has run.
+fn flush(w: &Fifo<Queued>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if w.push(Queued(Job::Flush(tx))).is_ok() {
+        let _ = rx.recv();
+    }
+}
+
+fn run_job(job: Job) {
+    match job {
+        Job::Submit { queue, lists } => {
+            submit_now(queue as This, &Lists::Owned(&lists));
+            for list in lists {
+                super::list_local::retire_list(list);
+            }
+        }
+        Job::Signal { queue, fence, initial, value } => {
+            with_title_kind(Metric::HoldFence, |t| {
+                let _ = t.ensure_queue(queue);
+                t.signal_queue(queue, fence, initial, value);
+            });
+        }
+        Job::Wait { queue, fence, initial, value } => {
+            with_title_kind(Metric::HoldFence, |t| {
+                let _ = t.ensure_queue(queue);
+                t.wait_queue(queue, fence, initial, value);
+            });
+        }
+        Job::QueueReleased(queue) => {
+            with_title_kind(Metric::HoldResource, |t| t.forget_queue(queue));
+        }
+        Job::FenceReleased(fence) => {
+            with_title_kind(Metric::HoldResource, |t| t.forget_fence(fence));
+        }
+        Job::Present { queue, keys } => {
+            present_now(queue, &keys);
+            if submit_worker().is_some() {
+                frame_time::report();
+            }
+        }
+        Job::Flush(done) => {
+            let _ = done.send(());
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_submit_queue_runs_jobs_in_order_and_counts_them() {
+    let (done, finished) = std::sync::mpsc::channel();
+    let mut ran = Vec::new();
+    let q = Fifo::spawn("test submit", 2, move |n: u32| {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        ran.push(n);
+        if n == 19 {
+            done.send(std::mem::take(&mut ran)).unwrap();
+        }
+    })
+    .expect("worker thread");
+    // More jobs than the bound: pushes wait for room, and nothing is reordered or lost.
+    for n in 0..20 {
+        q.push(n).expect("consumer alive");
+    }
+    let ran = finished.recv_timeout(std::time::Duration::from_secs(10)).expect("all jobs ran");
+    assert_eq!(ran, (0..20).collect::<Vec<_>>());
+    let started = std::time::Instant::now();
+    while q.depth.load(Ordering::Acquire) != 0 {
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "depth never returned to 0");
+        std::thread::yield_now();
+    }
+}
+
+/// Where a submission's lists are: the title's, locked one at a time, or ones the submit thread owns.
+pub(super) enum Lists<'a> {
+    Live(&'a [This]),
+    Owned(&'a [MetalList]),
+}
+
+impl Lists<'_> {
+    pub(super) fn each(&self, mut f: impl FnMut(&MetalList)) {
+        match self {
+            Lists::Live(lists) => {
+                for &l in lists.iter().filter(|l| !l.is_null()) {
+                    f(&crate::list::native(l).lock().unwrap_or_else(|e| e.into_inner()));
+                }
+            }
+            Lists::Owned(lists) => lists.iter().for_each(f),
+        }
+    }
+}
+
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
     frame_time::count(Metric::Submits, 1);
     if env_set!("BAREMETAL_TRACE_WRITES") {
         tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
     }
+    if let Some(w) = submit_worker() {
+        let live = || lists.iter().filter(|l| !l.is_null());
+        // A list already moved over has nothing left to move: its next submission waits for the
+        // thread to catch up and runs here, whatever was recorded since.
+        if live().any(|&l| crate::list::native(l).lock().unwrap_or_else(|e| e.into_inner()).fast.taken) {
+            flush(w);
+        } else {
+            let taken = live()
+                .map(|&l| {
+                    let mut list = crate::list::native(l).lock().unwrap_or_else(|e| e.into_inner());
+                    let recording = std::mem::take(&mut *list);
+                    list.fast.taken = true;
+                    recording
+                })
+                .collect();
+            enqueue(w, Job::Submit { queue: queue as usize, lists: taken });
+            return;
+        }
+    }
+    submit_now(queue, &Lists::Live(lists));
+}
+
+fn submit_now(queue: This, lists: &Lists) {
     // One submission at a time, in the order they came: the lock below is let go while the
     // textures are read, and the next submission must not overtake this one meanwhile.
     static ORDER: Mutex<()> = Mutex::new(());
@@ -772,11 +990,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     // under the title lock, once here and once for the submission below.
     let segments = |t: &MetalTitle| {
         let mut segments = Vec::new();
-        for &l in lists.iter().filter(|l| !l.is_null()) {
-            let list = crate::list::native(l);
-            let list = list.lock().unwrap_or_else(|e| e.into_inner());
-            segments.extend(super::list_local::build_segments(t, &list));
-        }
+        lists.each(|l| segments.extend(super::list_local::build_segments(t, l)));
         segments
     };
     let mut named = Default::default();
@@ -880,22 +1094,16 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
 
 pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {
     let initial = crate::fence::initial(fence);
-    with_title_kind(Metric::HoldFence, |t| {
-        let _ = t.ensure_queue(queue as usize);
-        t.signal_queue(queue as usize, fence as usize, initial, value);
-    });
+    send(Job::Signal { queue: queue as usize, fence: fence as usize, initial, value });
 }
 
 pub(crate) fn queue_wait(queue: This, fence: This, value: u64) {
     let initial = crate::fence::initial(fence);
-    with_title_kind(Metric::HoldFence, |t| {
-        let _ = t.ensure_queue(queue as usize);
-        t.wait_queue(queue as usize, fence as usize, initial, value);
-    });
+    send(Job::Wait { queue: queue as usize, fence: fence as usize, initial, value });
 }
 
 pub(crate) fn queue_released(queue: This) {
-    with_title_kind(Metric::HoldResource, |t| t.forget_queue(queue as usize));
+    send(Job::QueueReleased(queue as usize));
 }
 
 /// `ID3D12Fence::Signal`.
@@ -921,7 +1129,7 @@ pub(crate) fn fence_poll(fence: This) {
 
 /// `GetCompletedValue` of a fence that has no GPU behind it yet: nothing to ask.
 pub(crate) fn fence_released(fence: This) {
-    with_title_kind(Metric::HoldResource, |t| t.forget_fence(fence as usize));
+    send(Job::FenceReleased(fence as usize));
 }
 
 /// Blocks until fence `fence` reaches `value` (the title's `SetEventOnCompletion` with no event):
@@ -1951,12 +2159,23 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     pipeline_trace::present(frame);
     note_present_gap();
     pass_present(resource);
+    let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
+    let queued = submit_worker().is_some();
+    send(Job::Present { queue: queue as usize, keys });
+    drop(present);
+    super::textures::maybe_log_watch_trace(false);
+    // Queued, the frame is presented (and reported) by the submit thread.
+    if !queued {
+        frame_time::report();
+    }
+}
+
+fn present_now(queue: usize, keys: &[usize]) {
     let shown = with_title(|t| {
         super::ic_trace::present(t);
         super::rec_trace::present(t);
-        let _ = t.ensure_queue(queue as usize);
-        let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
-        t.present(queue as usize, &keys)
+        let _ = t.ensure_queue(queue);
+        t.present(queue, keys)
     });
     match shown {
         Some(Err(e)) => tracing::warn!(error = %e, "a frame was not presented"),
@@ -1965,9 +2184,6 @@ pub(crate) fn present(queue: This, planes: &[This]) {
         }
         _ => {}
     }
-    drop(present);
-    super::textures::maybe_log_watch_trace(false);
-    frame_time::report();
 }
 
 /// Nanoseconds since the first present, at the last present.

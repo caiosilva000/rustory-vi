@@ -433,6 +433,9 @@ pub(crate) struct FastState<B: GraphicsBackend> {
     current_targets: u32,
     /// `(segment_index, insert_before_cmd_index, cmd)` in recording order.
     cmds: Vec<(usize, usize, FastCmd<B>)>,
+    /// The recording was moved to the submit thread (`BAREMETAL_SUBMIT_THREAD`); until `Reset`,
+    /// another submission of the list takes the synchronous path.
+    pub(super) taken: bool,
 }
 
 impl<B: GraphicsBackend> Default for FastState<B> {
@@ -445,6 +448,7 @@ impl<B: GraphicsBackend> Default for FastState<B> {
             target_sets: Vec::new(),
             current_targets: u32::MAX,
             cmds: Vec::new(),
+            taken: false,
         }
     }
 }
@@ -629,16 +633,14 @@ pub(super) fn build_segments(
 
 /// Scans `lists` and any held segments for heap-reading draws without materialising or cloning
 /// `NativeList` segments when `names_wanted()` is false (#230, #268).
-pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This]) {
+pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue::Lists) {
     if !super::textures::switch::on(super::textures::switch::BAKE_SOURCES) {
         return;
     }
     let mut scan = super::textures::bake::HeapDrawScan::new(t.host.memory());
     let mut root_scratch: Vec<Root<Metal>> = Vec::new();
     let mut slots: Vec<usize> = Vec::new();
-    for &raw in lists.iter().filter(|l| !l.is_null()) {
-        let list = crate::list::native(raw);
-        let l = list.lock().unwrap_or_else(|e| e.into_inner());
+    lists.each(|l| {
         for (seg_list, _) in &l.done {
             scan.visit_native_list(t, seg_list);
         }
@@ -679,7 +681,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This
                 slots.iter().copied().zip(root_scratch.iter()),
             );
         }
-    }
+    });
     let held: Vec<Rc<super::list::NativeList<Metal>>> = t.held.segments().cloned().collect();
     for seg in &held {
         scan.visit_native_list(t, seg);
