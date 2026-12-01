@@ -162,7 +162,7 @@ pub static CACHE_HINTS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// only, as the instructions have no others) at the start of `code` on the
 /// 16 XMM registers, and returns its length. The upper halves of the
 /// destination are undefined after them; they are left as they were.
-fn sse4a(code: &[u8], xmm: &mut [[u8; 16]; 16]) -> Option<usize> {
+pub(crate) fn sse4a(code: &[u8], xmm: &mut [[u8; 16]; 16]) -> Option<usize> {
     let insert = match code.first()? {
         0xF2 => true,
         0x66 => false,

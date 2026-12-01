@@ -77,6 +77,8 @@ super::switches! {
         "Comma list of hex qwords (@<hex>: the qword at that address) searched in memory at each thread dump", requires DUMP_THREADS;
     HOLD_BYTE: String = "unset", Loader, Diagnostic, Value,
         "<hex address>:<hex byte>: rewrites that title memory byte to the value every 250 ms";
+    NATIVE_SSE4A: Bool = "off", Loader, Experimental, SetNotZero,
+        "Rewrites SSE4a insertq and extrq sites (5 bytes or longer) to plain x86 at load; the rest still trap";
     OUTPUT: Enum = "unset", Loader, Stable, Value,
         "Title output size: 1280x720, 1664x936, 1920x1080, 2560x1440 or 3840x2160; other values warn";
     PATCH_ROSETTA_LOOPS: Bool = "on", Loader, KillSwitch, UnlessZero,
