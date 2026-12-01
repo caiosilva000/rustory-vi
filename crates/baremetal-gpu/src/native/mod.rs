@@ -67,6 +67,8 @@ pub mod state;
 pub mod textures;
 #[cfg(target_os = "macos")]
 mod timer_wake;
+#[cfg(target_os = "macos")]
+pub use textures::{note_texture_copy, note_texture_write};
 pub mod title;
 pub(crate) mod twin;
 #[cfg(target_os = "macos")]
