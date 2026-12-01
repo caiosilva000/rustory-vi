@@ -1,121 +1,136 @@
-# Contributing to Rustory VI
+# Contributing to BareMetalVI
 
-Thanks for helping. The goal: GTA VI running natively on an Apple Silicon Mac, from a copy the player owns. There is work for testers, Rust programmers, graphics people, reverse engineers and compiler people.
-
-## Pick your size
-
-1. **Five minutes:** run it and file a [tester report](https://github.com/starsix55/rustory-vi/issues/new?template=tester-report.yml), or fix a typo.
-2. **An evening:** take a [good first issue](https://github.com/starsix55/rustory-vi/labels/good%20first%20issue).
-3. **Something bigger:** pick it from the [roadmap](ROADMAP.md) and say so in the issue first, so two people don't do the same work. Quick questions are welcome on [Discord](https://discord.gg/E65kyCNgSS).
-
-## Stay anonymous if you like
-
-Nobody needs your real name or email here. Use GitHub's private address for your commits:
-
-```bash
-git config user.name "your-handle"
-```
-
-```bash
-git config user.email "<id>+your-handle@users.noreply.github.com"
-```
-
-Your exact address is on [github.com/settings/emails](https://github.com/settings/emails). Tick "Keep my email addresses private" and "Block command line pushes that expose my email" there. If you want a different handle for this project than your usual one, a separate GitHub account is fine.
+The goal: the title running natively on an Apple Silicon Mac, from a copy the player owns. People and coding agents follow the same rules. Agents also read [AGENTS.md](AGENTS.md).
 
 ## The one rule
 
-**Nothing from the game is ever committed or posted.** That covers executables, DLLs, shaders, textures, audio, keys, dumps, decrypted files, disassembly listings and screenshots of game content. The same goes for Microsoft's GDK and Apple's SDK files (the Metal Shader Converter is installed by each user, never vendored). `cargo xtask policy` checks this. Pull requests that break it are closed. Findings such as "the boot waits on the record at this address" are fine and welcome; copied code or bytes are not.
+**Nothing from the game is ever committed or posted.** That covers executables, DLLs, shaders, textures, audio, keys, dumps, decrypted files, disassembly listings and screenshots of game content. The same goes for Microsoft's GDK and Apple's SDK files (the Metal Shader Converter is installed by each user, never vendored). `cargo xtask policy` checks this. Pull requests that break it are closed. Findings such as "the boot waits on the record at this address" are fine and welcome; copied code or bytes are not. How the GDK reference may be used is in AGENTS.md, "The GDK reference".
+
+Also: no AI attribution lines (`Co-Authored-By`, "Generated with ...") in commits or pull requests, and keep the Mac safe: one game run at a time, never force-kill a run, and never attach a debugger or sampler to one (a stopped run can strand GPU memory until a reboot).
 
 ## Set up
 
-Follow the [Quick start](README.md#quick-start). The native probe tests build a small Windows program, and the clippy gate checks a Windows target, so also install the cross tools and that target:
+Follow [Get it running](README.md#get-it-running) in the README. The toolchain is pinned in `rust-toolchain.toml`; put its own `bin` first on PATH, or Homebrew's rustc breaks the build. The Windows target is no longer supported (the last Windows host is at the git tag `last-windows-host`), so no cross tools are needed.
 
 ```bash
-brew install llvm lld mingw-w64 && rustup target add --toolchain 1.98.1 x86_64-pc-windows-gnullvm
+export PATH="$(rustup run 1.98.1 rustc --print sysroot)/bin:$PATH"
+cargo build --release --target x86_64-apple-darwin -p baremetal
 ```
 
-Then make sure the tests pass before you change anything:
+## Check before you open a pull request
+
+`tools/macos/verify.sh full` runs the tests, the policy check and clippy; also run `cargo test --workspace --locked --no-run`. At the least:
 
 ```bash
-rustup run 1.98.1 cargo test --target x86_64-apple-darwin -p victory-hle -p victory-loader -p victory
+cargo test --workspace --locked --no-run
+tools/macos/clippy-macos.sh
+cargo xtask policy
 ```
 
-```bash
-rustup run 1.98.1 cargo test -p victory-shader -p victory-hle
-```
+- Run the unit tests of the crates you changed. The `baremetal-gpu` and `baremetal-metal` tests run on the native arm64 host (no `--target`), one at a time (`-- --test-threads=1`): in parallel they have hung a 16 GB Mac's GPU (#20). `baremetal-hle` and the `baremetal` app run as x86_64 under Rosetta.
+- `tools/macos/clippy-macos.sh` lints the macOS target. Its allow list, `tools/macos/clippy-allow.txt`, may only shrink: fix a lint everywhere, then delete its line; never add one.
+- `BAREMETAL_REQUIRE_GPU=1` makes a GPU test that would skip fail instead (`verify.sh full` sets it). A skipped test is not a pass.
 
-The native host tests translate shaders and need Apple's Metal Shader Converter; this wrapper fails fast with the install steps when it is missing, instead of letting the tests panic inside the converter's `dlopen` (#379):
+## Rules
 
-```bash
-tools/macos/test-native.sh -p victory-hle -p victory -p victory-gpu -p xtask
-```
+### Merging
 
-The CI gate is a strict clippy run for Windows, which you can run on a Mac:
+1. CI must pass on the merged result. One human merges, never the author.
+2. Never merge over CHANGES_REQUESTED; read every review comment.
+3. One issue per pull request, and at most 400 changed non-test lines. Larger work is a stack, landed bottom-up.
+4. At most 3 open pull requests per human (their agents included, drafts too), and at most 1 of those touching each of `glue.rs`, `textures.rs`, `gfx.rs` and `native/host.rs`.
+5. Until those files are split, a pull request may add at most 50 net non-test lines to any of them. New code goes in a new module.
+6. No recreated pull requests and no history rewrites. A draft idle for 7 days is closed; the branch stays.
 
-```bash
-rustup run 1.98.1 cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings
-```
+### Evidence
+
+Put it in the pull request body (the template has the block). Without it the pull request stays a draft.
+
+1. **Picture change:** `tools/macos/bench.sh` on the named scene, 3 runs before and 3 after. Until the M0 picture score exists, give the bench rows and say in words what changed in the picture. Pictures stay on your machine. A scene profile is your own save of the title in a folder `<scene>/data.clean` under `BENCH_PROFILES`; today only the house scene has been used.
+2. **Speed change:** median fps of 3 runs before and after; the gain must exceed the run-to-run spread printed in [docs/status.md](docs/status.md).
+3. **Stability change:** the number of runs and minutes without the failure signature, against the baseline rate.
+4. **Translator change:** a corpus sweep compare (AGENTS.md, "Checking a translator change") with no regression, and every changed output explained.
+5. **Bug found by reading code:** a unit test that fails without the fix.
+6. Tests-only and docs-only pull requests are exempt. "Looks better" is not evidence.
+
+### Switches
+
+Every switch is a row in the switch registry in `crates/baremetal-core`; [docs/switches.md](docs/switches.md) is generated from it.
+
+1. No registry row, no merge. The row (or its text) names the kind, the default, the owner issue and, for a kill switch or experiment, the expiry date. The registry's check is not on yet (M0, #513), so reviewers check for the row until it is.
+2. Lifetimes: a **kill switch** for a new path expires 7 days after merge (delete the switch or revert the path); an **experiment** is off by default and expires in 14 days with a bench verdict in its issue, or it is deleted. Other switches are permanent; diagnostics are off by default and their code lives in a trace module.
+3. Names are `BAREMETAL_<AREA>_<THING>`, positive only (no `NO_`), with a `TRACE_` or `DUMP_` prefix for diagnostics and no bare words.
+4. One parser: read switches through the registry, not `std::env::var`.
+5. The launcher's default command is the product. Any switch the best picture needs is a milestone M1 issue to flip or remove.
+6. The number of switches must not rise; the target is 150 or fewer by the end of M2.
+
+### Docs
+
+1. One fact, one file. Pull requests do not append to diaries; investigation notes live in the issue. `docs/native-host.md` and `docs/native-host-2.md` are frozen (code comments still cite them).
+2. Status numbers (fps, crash rate, percentages) appear only in `docs/status.md`, written by `bench.sh`. The README links to it. One exception: the README's progress table and badge, labelled as the maintainers' estimate, not a measurement.
+3. Code comments cite an issue number or a stable anchor, never a heading.
+4. Skills and the README may name only switches that are in the registry.
 
 ## Find something to work on
 
-- [docs/ROADMAP.md](docs/ROADMAP.md) lists the open problems, with what is already known about each.
-- Issues labelled `good first issue` are small and self-contained, and `help wanted` marks where help moves things most.
+- The [issues](../../issues) are the task list, ranked `P0` to `P2` and labelled by area. [docs/ROADMAP.md](docs/ROADMAP.md) puts them in order by milestone (M0 to M5).
+- The [board](https://github.com/orgs/BareMetalVI/projects/1) shows every task by status, priority and owner.
+- Issues labelled `good first issue` are small and self-contained.
+- A bug report needs a repro command on a bench scene or a failing test. Until M0 ships the three scenes, a `tools/macos/run-native.sh` command plus the `tools/macos/run-summary.sh` output of its log is accepted. Use the issue forms.
 
 ## Claim it before you start
 
-The issue tracker is the task queue. Two people have fixed the same thing on the same day more than once, so every piece of work is booked on an issue first.
+Tasks are the issues of this repository, and each has one assignee.
 
-1. **Check that it is free.** The issue has no assignee and no `claimed` label, and no open pull request mentions it:
+1. **Take one.** Work on the issue you are assigned, or assign an open, unassigned issue to yourself (or comment on it that you want it). Never start work on an issue assigned to someone else. No issue for it yet? Open one, with what is wrong and what you plan to do.
+2. **Open a draft pull request early**, from a branch off `main` named `<your login>/<short-slug>` and against `main`, with `Refs #<issue>` in its description, at your first commit. CI runs on every push to it, drafts included. Collaborators push branches here; everyone else uses a fork. Never push to `main` directly, and never push to someone else's branch.
+3. **Labels show the state:** `in progress` while you work on it, `needs owner` when it waits on the owner.
 
-   ```bash
-   gh pr list --state open --search "<issue number> in:title,body"
-   ```
+One issue is one task. If an issue covers several pieces of work (a tracker), say which piece you are taking, or open a smaller issue for it.
 
-2. **No issue for it yet?** Open one, with what is wrong and what you plan to do.
-3. **Claim it.** Comment `/claim` on the issue. That assigns it to you and adds the `claimed` label. If someone else holds it, you are told so; pick another, or ask them in the thread.
-4. **Open a draft pull request early**, with `Refs #<issue>` in its description, as soon as you have a first commit. The draft is what tells everyone the work is real.
-5. **Claims expire.** With no pull request that mentions the issue after 24 hours, or no activity on that pull request for 72 hours, the claim is removed and the issue is free again. Comment `/release` to give one up sooner.
+## CI
 
-Then the loop is: develop, test, push, pick the next task, check that it is free, claim it, start.
+`.github/workflows/ci-macos.yml` runs on GitHub-hosted Apple Silicon Macs for every pull request against `main` (drafts too), every push to `main`, and by hand. A new push to a pull request cancels its older run. Jobs:
 
-One issue is one task. If an issue covers several pieces of work (a tracking issue), say in your `/claim` comment which piece you are taking, or open a smaller issue for it and claim that.
+| Job | What it checks |
+| --- | --- |
+| Format, policy and scripts | rustfmt on the `.rs` files a pull request adds, `cargo xtask policy`, the switch registry check (advisory, `cargo xtask switches --check`), and the Bash 3.2 self-tests of the scripts in `tools/` |
+| Clippy (Windows target) | Lints the macOS target with `tools/macos/clippy-macos.sh` and its shrink-only allow list. The job keeps its old name only because the repository ruleset requires that check name |
+| Unit tests | `cargo test --workspace --no-run` (every test target compiles) and the tests that need no GPU and no Metal Shader Converter |
+| Tests that need a Mac | Not required: the `baremetal-hle`, `baremetal` app, `baremetal-rt` and `baremetal-metal` tests (the metal tests skip without the Metal Shader Converter) |
+
+CI does not cover:
+
+- the `baremetal-gpu` tests and anything else that needs a GPU or the Metal Shader Converter: run `tools/macos/verify.sh full` on your Mac. A team Mac also runs the GPU suites nightly against `main` (`tools/macos/nightly-gpu.sh`); pull request code never runs on it;
+- the Rosetta differential tests of `baremetal-recomp` (`tests/`): they take many minutes. Its unit tests run;
+- rustfmt on files that already exist: most of the tree predates rustfmt, so only new files are checked;
+- anything that needs the title. CI never has it.
+
+Other workflows: `triage.yml` labels each new issue `needs-triage`, `labeler.yml` adds area labels to a pull request from the paths it changes (`.github/labeler.yml`), and `stale.yml` labels issues and pull requests with no activity for 21 days `stale` once a week. Nothing closes them, and `P0` and `blocked` are exempt.
 
 ## How the code is laid out
 
 | Crate | What it does |
 | --- | --- |
-| `crates/victory-loader` | Maps the game's PE files, TLS, exceptions, the Windows↔macOS calling-convention bridge (`native/`) |
-| `crates/victory-hle` | The Windows and Xbox system calls, reimplemented (`host_posix/` for macOS, `modules/` for Xbox APIs) |
-| `crates/victory-gpu` | Console Direct3D 12.X; `native/` is the Metal path |
-| `crates/victory-shader` | GFX10 (RDNA2) shader decoding and translation to DXIL |
-| `crates/victory-metal` | Metal and Metal Shader Converter glue |
-| `crates/victory-platform` | Memory, threads and sync on macOS and Windows |
-| `apps/victory` | The command-line front end (`victory run`) |
+| `crates/baremetal-loader` | Maps the game's PE files, TLS, exceptions, the Windows to macOS calling-convention bridge (`native/`) |
+| `crates/baremetal-hle` | The Windows and Xbox system calls, reimplemented (`host_posix/` for macOS, `modules/` for Xbox APIs) |
+| `crates/baremetal-gpu` | Console Direct3D 12.X on the native Metal path (`native/`) |
+| `crates/baremetal-shader` | GFX10 (RDNA2) shader decoding and translation to DXIL |
+| `crates/baremetal-metal` | Metal and Metal Shader Converter glue |
+| `crates/baremetal-platform` | Memory, threads and sync on macOS |
+| `apps/baremetal` | The command-line front end (`baremetal run`) |
 
 ## Debugging a run
 
-Every diagnostic is an environment variable, documented in [docs/native-host.md](docs/native-host.md) under "Bring-up diagnostics". A few common ones:
+Every diagnostic is an environment variable. [docs/switches.md](docs/switches.md) lists all of them, generated from the switch registry; [docs/native-host.md](docs/native-host.md) explains many under "Bring-up diagnostics". A few common ones:
 
 | Variable | What it does |
 | --- | --- |
-| `VICTORY_GUESS_GRAPHICS=1` | Build graphics pipelines from the console descriptions (on by default in `run-native.sh`) |
-| `VICTORY_DUMP_TARGETS=<dir>,<s>,<every>` | Save render targets as PNGs |
-| `VICTORY_TRACE_FAILS=1` | Log every failing system call |
-| `VICTORY_DUMP_THREADS=<s>` | Dump every thread's stack after `<s>` seconds |
-| `VICTORY_DEBUG_PS=in<N>` / `VICTORY_DEBUG_VS_POS=1` | Graphics bisection switches |
-
-## Pull requests
-
-- Keep each pull request to one change, with a test where it is testable without the game.
-- Run the tests and the clippy gate above.
-- Gate new diagnostics behind a `VICTORY_*` variable and document them in docs/native-host.md.
-- When you guess at undocumented console behaviour, say so in a comment and in native-host.md's list of guesses.
-- By contributing, you agree to license your work under the GPL-3.0.
+| `BAREMETAL_GUESS_GRAPHICS=1` | Build graphics pipelines from the console descriptions (on by default in `run-native.sh`) |
+| `BAREMETAL_DUMP_TARGETS=<dir>,<s>,<every>` | Save render targets as PPM files |
+| `BAREMETAL_TRACE_FAILS=1` | Log every failing system call |
+| `BAREMETAL_DUMP_THREADS=<s>` | Dump every thread's stack after `<s>` seconds |
 
 ## Be kind
 
-Be patient with newcomers, assume good faith, and keep discussion about the code. Harassment of any kind isn't tolerated.
-
-## Using an AI coding agent
-
-`AGENTS.md` (read by Codex and most agents; `CLAUDE.md` imports it for Claude Code) has the build, check and run commands and the hard rules. `.claude/skills/` has step-by-step skills: `run-game`, `debug-graphics` and `add-hle-function`.
+Be patient with newcomers, assume good faith, and keep discussion about the code. Harassment of any kind isn't tolerated. By contributing, you agree to license your work under the GPL-3.0.

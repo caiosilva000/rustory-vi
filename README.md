@@ -1,151 +1,146 @@
+<h1 align="center">Rustory VI</h1>
+
 <p align="center">
-  <img src="docs/images/rustory-banner.svg" alt="Rustory VI: VIctory, rewritten for Apple Silicon" width="100%">
+Our local Apple Silicon build synced with <a href="https://github.com/BareMetalVI/BareMetalVI">BareMetalVI</a> — running the title <b>natively</b> on Metal.<br>
+No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our process (Rosetta or native arm64 recompile), and its graphics go straight to Metal.
 </p>
 
 <p align="center">
-  <a href="https://discord.gg/E65kyCNgSS"><img alt="Join the Discord" src="https://img.shields.io/badge/Discord-Join%20the%20crew-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
-  <a href="ROADMAP.md"><img alt="Roadmap: what's next" src="https://img.shields.io/badge/Roadmap-What%27s%20next-24242b?style=for-the-badge"></a>
-  <a href="CONTRIBUTING.md"><img alt="Contribute: pull requests welcome" src="https://img.shields.io/badge/Contribute-PRs%20welcome-24242b?style=for-the-badge"></a>
+<img alt="Apple Silicon M1 or newer" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-555555">
+<img alt="macOS 15 or newer" src="https://img.shields.io/badge/macOS-15%2B-blue">
+<img alt="Overall progress about 65 percent" src="https://img.shields.io/badge/progress-~65%25-orange">
+<a href="https://discord.gg/GfhqdQ37Gu"><img alt="Join the Discord" src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white"></a>
 </p>
-
-<p align="center">
-  <img alt="Apple Silicon, M1 or newer" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-3a3a43?style=flat-square&logo=apple&logoColor=white">
-  <img alt="macOS 15 or newer" src="https://img.shields.io/badge/macOS-15%2B-3a3a43?style=flat-square">
-  <img alt="Rust, edition 2024" src="https://img.shields.io/badge/Rust-2024-3a3a43?style=flat-square&logo=rust&logoColor=white">
-  <img alt="GPL-3.0 licence" src="https://img.shields.io/badge/licence-GPL--3.0-3a3a43?style=flat-square">
-  <img alt="Status: prologue loads, world runs at ~0.3–2 fps" src="https://img.shields.io/badge/status-world%20loads%2C%20~1%20fps-orange?style=flat-square">
-</p>
-
-**Rustory VI** is a native Apple Silicon runtime for the Xbox Series build of GTA VI. The game's code runs in our own process, its graphics go straight to Metal, and there is no Wine, CrossOver or Game Porting Toolkit in between. It boots, plays the boot movie, renders the start/setup menus at 20–30 fps, and loads into the prologue's world. It is **not playable at full speed yet**.
-
-It builds on [Native VIctory for macOS](https://github.com/LakshanSivakumar/Native-Victory-macOS) by LakshanSivakumar, which in turn builds on [VIctory](https://github.com/Marvisak/VIctory) by Marvisak. The foundation is theirs; see [Credits](#credits).
 
 > [!IMPORTANT]
-> **Not playable at 30 fps yet, though it now loads into the prologue.** The game boots natively on a Mac, plays its boot movie, and shows the start screen and setup screens on Metal at up to ~30 fps (`26.7 fps` across boot/menus on a 24 GB Mac) with sound, keyboard, and controller input. It then loads story mode into the prologue's world at **`~0.3–2 fps`**, where remaining lock contention, runtime texture/view churn, CPU detiling, and Rosetta overhead still dominate (see [ROADMAP.md](ROADMAP.md) and [docs/ROADMAP.md](docs/ROADMAP.md)).
-> **No game files are included here, ever.** You need your own legally obtained copy of the game. Rustory VI is unofficial and not affiliated with Rockstar Games, Take-Two, Microsoft or Apple.
+> No files from the title are stored here, ever. Everyone runs against their own legally obtained copy.
 
-## Where are we?
+## Where we are
 
-<p align="center">
-  <img src="docs/images/rustory-progress.svg" alt="Progress: Boots, Draws, Menus, and Story Loads reached; World speed and stability next." width="100%">
-</p>
+The title boots, plays its opening movie, shows its start screen and every setup screen with sound and controller input, loads the story and reaches the open world: you can walk and drive, and long runs in the world work on Macs with plenty of memory. Outdoors looks close to right; indoors is still dark. It is not playable yet: the world runs far below playable speed, with picture faults, some crashes, no mouse, and 16 GB Macs run out of memory.
 
-Menus run at 20–30 fps and story mode loads into the prologue; getting the 3D world to render cleanly and hit 30 fps is what comes next. See [ROADMAP.md](ROADMAP.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
+Measured numbers (frame rate, crash rate, refused shaders, load time) are in [docs/status.md](docs/status.md), written by `tools/macos/bench.sh`. The progress table below is our own estimate, not a measurement. Work is planned by milestone in [docs/ROADMAP.md](docs/ROADMAP.md).
 
-<details>
-<summary>What the seven checkpoints and subsystems cover</summary>
+Credit: the lead for the probe tracer and the structure builder came from bulbulogludemir's [VIctory-Metal](https://github.com/bulbulogludemir/VIctory-Metal) fork, with his permission: many thanks to him.
 
-| | Checkpoint | It counts when |
-|:-:|---|---|
-| ✅ | **Boots** | the game's own code starts and runs natively on a Mac |
-| ✅ | **Draws** | frames appear in a window, rendered on Metal |
-| ✅ | **Menus** | the start screen and menus react to the keyboard |
-| ✅ | **Loads** | it gets through the loading screens into the prologue scene |
-| ⬜ | **World** | the 3D world renders cleanly without missing geometry/darkness |
-| ⬜ | **Plays** | you control a character and the world responds cleanly |
-| ⬜ | **Steady** | a long session keeps 30 fps and doesn't crash or hang |
+### Progress
 
-| Area | State |
-| --- | --- |
-| Loader: maps the game and its DLLs, TLS, exceptions, threads | ✅ Works |
-| System calls: memory, files, threads, time, C runtime, sockets, audio (XAudio2), DirectStorage | ✅ Works for everything the boot and story load use |
-| Sound | 🟡 Plays through CoreAudio (Windows Spatial Audio stream, mixed to stereo); reverb uses optional synthetic fallback (`VICTORY_GUESS_DSP=1`) |
-| Loading: DirectStorage | ✅ Works cleanly with completion semantics and queued file refs |
-| GPU: D3D12 on Metal | 🟡 Builds Metal pipelines (some inferred state, see [docs/native-host.md](docs/native-host.md)); per-heap `MTLResidencySet` + batched removals enabled by default from 24 GiB |
-| Shaders: GFX10 → DXIL → Metal | 🟡 Translates world graphics/compute/mesh shaders (cached on disk); ~38–48 unique world shaders remain refused and skipped |
-| Boot movie, menus, and input | ✅ Boot movie, menus, text/blending, keyboard, and Game Controller pads (Xbox, DualShock 4, DualSense) work |
-| Running past ~50 s | ✅ Fixed: waits stay on the CPU ([#2](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/2)) |
-| Story mode load & prologue | 🟡 Loads into the world; cold Metal compiles, CPU detiling, and occasional GPU hangs can still stall or degrade long world sessions |
-| World frame rate & memory | 🔴 **~0.3–2 fps** in world frames (~`26.7 fps` up to world entry on 24 GB). Bottlenecks documented in [docs/ROADMAP.md](docs/ROADMAP.md) |
-| Memory on 16 to 24 GB Macs | 🟡 Defaults to Xbox Series S (`--low-memory` defaults texture budget to `3072 MiB` up to 24 GB) and enables heap `MTLResidencySet` at `>= 24 GiB` (`16`/`18 GB` keep `useResource` unless `VICTORY_METAL_RESIDENCY_SETS=heap`) |
-| Apple Silicon recompilation (no Rosetta) | 🟡 Experimental upstream branch boots intro at 30 fps ([#115](https://github.com/LakshanSivakumar/Native-Victory-macOS/pull/115)); not merged yet |
+The percentages are our own estimates, not measurements. We update them when something lands. Last update: 1 December 2026.
 
-</details>
+| Area | Progress | | What is left |
+| --- | --- | --- | --- |
+| Boot, movies, menus, setup screens | `██████████` | 100% | Nothing known |
+| System calls (Windows and console APIs) | `█████████░` | 90% | A few gaps: handle duplication, thread exit, module paths |
+| Input (keyboard and controllers) | `████████░░` | 85% | No mouse yet (#611); taps get lost at very low frame rates |
+| Audio | `████████░░` | 80% | Reverb and convolution effects are silent (#26) |
+| Shader translation | `██████████` | 99% | A few hundred shaders still refused, most of them "a descriptor read only as data" (#11). Translating does not prove a shader is correct |
+| Loading into the world | `███████░░░` | 70% | Minutes to the first world frame (#19); pipeline builds can starve the frame (#605) |
+| Picture correctness in the world | `██████░░░░` | 65% | Exploded geometry (#533), objects black in some runs (#230), missing bodies and hair (#308), some draws dropped (#13) |
+| Lighting | `██████░░░░` | 60% | Indoors is dark: direct light is partly dropped by refused shaders (#11), and bounced light needs the structure builder, which crashes during loading (#54, #227) |
+| Stability in the world | `██████░░░░` | 60% | Long runs in the world work on larger Macs, but crashes remain (#366, #227, #9) and 16 GB Macs run out of GPU memory (#8) |
+| Frame rate in the world | `█░░░░░░░░░` | 15% | Far below playable speed. One host thread's serial work is the limit (#23); descriptor re-checks (#280, #537) and texture sync (#128) are being cut |
+| Running without Rosetta (arm64 recompile) | `██████░░░░` | 55% | Runs the world and is faster than Rosetta in first measurements; crashes and memory limits are being hunted down (#196) |
+| **Overall, toward a playable first hour** | `███████░░░` | **~65%** | |
 
-## How it works
+### What works
 
-<p align="center">
-  <img src="docs/images/rustory-stack.svg" alt="The game's x86-64 code runs inside Rustory VI, which provides the loader, system calls, GPU host and shader translation. Rosetta 2 runs the code and Metal runs the graphics, on an Apple Silicon Mac." width="100%">
-</p>
+- The title's x86-64 code runs in our own process under Rosetta. There is no Windows layer underneath.
+- About 1,000 Windows and console system calls are reimplemented in Rust for macOS.
+- The console's Direct3D 12 command stream is executed on Metal by our own GPU host.
+- The console's shaders are translated to DXIL and then to Metal by Apple's Metal Shader Converter.
+- Keyboard, Xbox, DualShock 4 and DualSense controllers. Sound through Core Audio.
+- The open world outdoors: roads, buildings, foliage, shadows, vehicles, the HUD and the minimap.
+- An arm64 build that runs the title's code without Rosetta (recompiled ahead of time). It runs the world and is faster than Rosetta in first measurements; making it the default is tracked in #196.
 
-The game's x86-64 code runs under Rosetta 2. We reimplement the Windows and Xbox system calls it makes, turn the console's graphics commands into Metal, and translate its shaders on the way. Fewer layers than the Wine route means fewer places to break.
+### What is broken
 
-## Quick start
+The full list is the [issue tracker](../../issues), ranked P0 to P2 and planned in [docs/ROADMAP.md](docs/ROADMAP.md). The top of it:
 
-You need an Apple Silicon Mac on macOS 15 or newer with about 20 GB free, [rustup](https://rustup.rs) (not Homebrew's `rust`), Apple's free [Metal Shader Converter](https://developer.apple.com/metal/shader-converter/) 3.0 or newer, and **your own copy of the Xbox Series game files**.
+1. **Picture faults:** exploded geometry, huge flat polygons and stray triangles (#533, #534, #535); character hair and missing bodies (#308); objects textured in one run and black in the next (#230).
+2. **Frame rate** in the world (#23).
+3. **Indoor light:** direct light is partly dropped because its shaders are still refused (#11); bounced light needs the ray-tracing structure builder, which crashes during loading when on (#54, #227).
+4. **Crashes, freezes and GPU time-outs** in the world (#366, #227, #9, #529, #530).
+5. **Dropped work:** some world draws have no pipeline (#13).
+6. **Slow loading:** minutes to the first world frame (#19).
+7. **16 GB Macs** run out of GPU memory in the world (#8).
+8. **No mouse:** keyboard and controllers only (#611).
+
+## How it is built
+
+| Layer | What we do | Code |
+| --- | --- | --- |
+| Title code (x86-64) | Loaded and run in our own process under Rosetta | `crates/baremetal-loader` |
+| System calls | Reimplemented in Rust for macOS | `crates/baremetal-hle` |
+| Graphics commands (D3D12-style) | Decoded and executed on Metal | `crates/baremetal-gpu`, `crates/baremetal-metal` |
+| Shaders (GFX10 machine code) | Translated to DXIL, then converted to Metal | `crates/baremetal-shader` |
+| App, window, input | The `baremetal` binary | `apps/baremetal` |
+
+The project builds on BareMetalVI; in the code, the crates and binary remain `baremetal*` and switches accept both `BAREMETAL_*` and legacy `VICTORY_*` names. Use `--low-memory` with `tools/macos/run-native.sh` on 16–24 GB Macs to cap texture upload memory and keep the swap/working-set guards active, or `--lifted DIR` to run without Rosetta.
+
+Deep notes live in [`docs/native-host.md`](docs/native-host.md) and [`docs/native-host-2.md`](docs/native-host-2.md) (frozen: no new entries). Every switch is listed in [`docs/switches.md`](docs/switches.md). The design of the pieces is in [`docs/architecture.md`](docs/architecture.md) and [`docs/metal-backend.md`](docs/metal-backend.md).
+
+## Get it running
+
+You need:
+
+- an Apple Silicon Mac (M1 or newer) with macOS 15 or newer and about 20 GB free;
+- [rustup](https://rustup.rs) (not Homebrew's `rust` package);
+- Apple's free [Metal Shader Converter](https://developer.apple.com/metal/shader-converter/) 3.0 or newer;
+- your own copy of the title's console files.
+
+**1. Build.**
 
 ```bash
-git clone https://github.com/starsix55/rustory-vi.git
+tools/macos/native-setup.sh
 ```
+
+The script checks Rosetta, the Xcode command line tools, rustup and the Metal Shader Converter, tells you what is missing, then builds the `baremetal` binary.
+
+**2. Run.** Point it at the folder that holds the title's main executable.
 
 ```bash
-cd rustory-vi && tools/macos/native-setup.sh
+tools/macos/run-native.sh /path/to/your/title/folder
 ```
+
+A window opens. The script presses Enter for you to get past the start screen. The log is saved under `runs/`.
+
+**3. Run into the lit world.** Today's best picture needs these switches. The default command should be the best picture, so removing each one is milestone M1 work (see [docs/ROADMAP.md](docs/ROADMAP.md)):
 
 ```bash
-tools/macos/run-native.sh /path/to/your/game/folder
+BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_METAL_RESIDENCY_SETS=1 BAREMETAL_TEXTURE_DROP_TOP_MIP=1 BAREMETAL_OUTPUT=1280x720 BAREMETAL_UPSCALER=6 BAREMETAL_STEP_OVER=pool tools/macos/run-native.sh --console series-s --seconds 480 /path/to/your/title/folder
 ```
 
-The setup script checks Rosetta, the Xcode command line tools, rustup and the Shader Converter, tells you what's missing, then builds. Point the run script at the folder that holds `game_scarlett_master.exe`: a window opens, stays black for a few seconds, then shows the boot movie and the menus. The log lands in `runs/`.
+Expect a black or slow window for the first minutes while shaders compile.
 
-<details>
-<summary>Keyboard controls and flags</summary>
+**4. Read the run.**
 
-Click the window and the keyboard drives the game's gamepad. The run script also presses Enter for you every two seconds for the first 80 s, to get past the start screen.
+```bash
+tools/macos/run-summary.sh
+```
+
+It summarises the newest log: frame rate over time, refused shaders, dropped work, GPU errors and how the run ended. `run-summary.sh --compare before.log after.log` prints a before and after table for a pull request.
+
+### Controls
 
 | Keys | Pad |
-|---|---|
+| --- | --- |
 | Enter, Space | A |
 | Escape, Backspace | B |
 | X, Y | X, Y |
 | Arrow keys | D-pad |
-| W A S D | left stick |
-| Tab | Menu (Start) |
-| Q, E | left, right shoulder |
-| Z, C | left, right trigger |
+| W A S D | Left stick |
+| Tab | Menu |
+| Q, E | Shoulders |
+| Z, C | Triggers |
 
-**Controllers.** An Xbox pad, a PS4 DualShock 4 or a PS5 DualSense connected to the Mac (USB, or Bluetooth through System Settings → Bluetooth; on a DualShock 4 hold Share and PS until the light bar flashes to pair) drives the gamepad while the window is in front. The keyboard still works alongside it. On a PlayStation pad Cross, Circle, Square and Triangle are A, B, X and Y, Options is Menu, and Share or a touchpad click is View. With several controllers connected, the one you used last wins. The run log names the controller it picked (`controller: drives the pad`); if it says none, check that macOS sees the controller in System Settings → Game Controllers.
+A connected Xbox, DualShock 4 or DualSense controller works while the window is in front.
 
-Add `--headless` to run without a window, `--seconds 240` to stop after a fixed duration, or `--low-memory` (which caps sampled textures at `3072 MiB` up to 24 GB Macs and defers texture uploads until needed). Both use the selected console profile (`--console series-s` is default up to 24 GB). `tools/macos/tester-report.sh` scrubs user/home paths from the newest log so you can share reports safely.
+## How we work
 
-On macOS, the run stops at the first Metal command-buffer error, after four seconds of unreported GPU work, or when an allocation reaches 75% of Metal's recommended working set. The run log reports these stops as `GPU guard`. The memory limit can end a run while the world is loading.
+Tasks are issues; branch from `main` and open a pull request against `main`. The rules for merging, evidence, switches, docs and agents, and the commands to run before a pull request, are in [CONTRIBUTING.md](CONTRIBUTING.md). Agents read [AGENTS.md](AGENTS.md) first. Nothing from the title goes in this repository or to any outside service; `cargo xtask policy` enforces the file rules.
 
-</details>
+## Licence and credits
 
-Then [tell us how it went](https://github.com/starsix55/rustory-vi/issues/new?template=tester-report.yml). A tester report from your Mac, whatever chip and RAM it has, helps more than you'd think.
+Licensed under the [GPL-3.0](LICENSE). If you give anyone a build, you must give them the source too.
 
-## Help us
-
-| 🧪 **Test it** | 🎨 **Graphics & Metal** | 🦀 **Rust & systems** | 🧩 **Compilers** |
-|---|---|---|---|
-| Run it on your Mac and file a [tester report](https://github.com/starsix55/rustory-vi/issues/new?template=tester-report.yml). No code needed. | Breaking `TITLE` lock contention in `execute_x`, GPU texture detiling, `typed_views` pooling, refused shaders. | Missing system calls, barrier tracking, store-site patching, tests. | Native ARM64 recompilation (`#115`, dropping Rosetta). |
-
-Pull requests are welcome from anyone, under any name. Start with [ROADMAP.md](ROADMAP.md), read [CONTRIBUTING](CONTRIBUTING.md), and ask on [Discord](https://discord.gg/E65kyCNgSS) before starting anything big.
-
-## What this repo adds
-
-Memory, residency, performance optimizations, and shader fixes on top of upstream:
-
-- DirectStorage completion semantics, and keeping file references alive for queued reads
-- Sharing host textures that alias the same title memory, and evicting unused ones under a budget (`3072 MiB` default for `--low-memory` up to 24 GB)
-- Lazy descriptor-heap realization, default heap `MTLResidencySet` on `>= 24 GiB` Macs, and batched residency removals (`Heap::retired`)
-- Lockless `with_list_only` recording for stateless/non-table DX12 list calls, `RwLock<HEAPS>`, batched `copy_simple`, in-place root constants, per-submission `remirror_tables` dedup, and shader/variant caches
-- Native Metal texture copies, sparse page-pool Mach VM aliases, plus row-pitch, mip and depth/stencil layout fixes
-- RDNA2/GFX10 shader fixes (compressed integer exports, mesh `HALF` inputs, multi-edge join structuring, `pending_masks` / `view_addresses` / `barrier_reads`)
-- Memory accounting, `VICTORY_PROFILE` / `VICTORY_TRACE_RESIDENCY` telemetry, and the [backend seam doc](docs/backend-seam.md)
-
-## Credits
-
-Rustory VI exists because other people did the hard part first.
-
-- **[Native VIctory for macOS](https://github.com/LakshanSivakumar/Native-Victory-macOS)** by [LakshanSivakumar](https://github.com/LakshanSivakumar) and contributors: the native macOS port this repo is built on.
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors: the Xbox Series emulator it all started from.
-- **[VIctory for macOS](https://github.com/pragyaangaur/VIctory-macOS)** by Pragyaan Gaur and contributors: the Wine-based Mac route that came first.
-
-Their full commit history is kept in this repository. We also studied design ideas from [Xenia](https://github.com/xenia-project/xenia), [shadPS4](https://github.com/shadps4-emu/shadPS4), [DXMT](https://github.com/3Shain/dxmt) and [XCL](https://github.com/xcl-dev/xcl); [docs/backend-seam.md](docs/backend-seam.md) says what we took and what we didn't. Licensed under the [GPL-3.0](LICENSE).
-
-## Legal
-
-This project contains no game code, assets, keys or Microsoft or Apple SDK files, and never will. You must supply your own legally obtained copy of the game. Do not post game files or links to them in issues or pull requests.
-
-Not affiliated with or endorsed by Rockstar Games, Take-Two Interactive, Microsoft or Apple. All trademarks belong to their owners.
+This project builds on [BareMetalVI](https://github.com/BareMetalVI/BareMetalVI) (founded out of Native VIctory for macOS), [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors, and [VIctory for macOS](https://github.com/pragyaangaur/VIctory-macOS) by Pragyaan Gaur and contributors; their history is kept in this repository, as the licence requires. The native macOS host, the GPU host, the Metal backend, the static arm64 recompiler, and the shader translator's split-wave work were built by BareMetalVI's maintainer and contributors, plus everyone who sent pull requests, sweeps, traces and test runs while the project was public.

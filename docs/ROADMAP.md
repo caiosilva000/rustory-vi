@@ -1,92 +1,131 @@
-# Roadmap and open problems
+# Roadmap
 
-Updated 29 November 2026. Each problem lists what is already known, so you don't have to rediscover it. The deep detail, with addresses and every diagnostic switch, is in [native-host.md](native-host.md).
+The tracker holds the work; this file holds the order. Work is grouped in milestones M0 to M5, each with its issues, an order and an exit test. Numbers for fps, crash rate and picture scores are written to [status.md](status.md) by `tools/macos/bench.sh`, and nowhere else. Every threshold marked "proposal" must be reset from the first baseline in `status.md`. M0 also sets the picture threshold used by M1 and M3 and names the baseline Mac used by M4; both are recorded in `status.md`. The house scene is the first bench scene; whether it serves as one of the three M0 scenes is decided in M0. Each milestone has an owner line; "unowned, wanted" means nobody is named yet.
 
-**Where it stands:** the game boots, plays its boot movie, shows the start screen and every setup screen, loads story mode and reaches the prologue. It crashes a few seconds into the prologue. Getting the prologue to play through is the top priority.
+Tracking issues hold no work of their own: #13 (M1), #23 (M4), #196 (M5). The rules for pull requests are in [CONTRIBUTING.md](../CONTRIBUTING.md).
 
-## 1. The prologue crash (top priority, [#15](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/15))
+## M0. Measurement harness and a trustworthy main
 
-Two problems stop it, in this order:
+Owner: unowned, wanted. Everything else waits on this milestone.
 
-1. **A stall on the first world frame trips the game's own watchdog.**
-   - At the first world frame, the game binds about 1,100 pipelines for the first time.
-   - About 69 of them are large compute shaders. Each took 0.2–0.6 s to translate, almost all of it in structurisation (`range::build`), and is then refused. Each was done in turn on the game's thread.
-   - The game's watchdog fires 30 s into the frame: a deliberate null write at `image+0x23cf683`, then the fault at `image+0x55e56f8`.
-   - **Fixed on branch `fix/prologue-crash`:** every shader is translated ahead on host worker threads as the game creates it (`VICTORY_NO_SHADER_PREWARM=1` turns it off). Being checked for memory cost before it lands.
-   - A slowdown in queue submission after merging #76 (resources named at every draw) is being fixed on `fix/fps-decay`.
-2. **Pointers read from data no shader filled in.**
-   - Once in the world, the game reads arrays of *empty* half-float bounding boxes as pointers: `0xfc007c007c007c00`, `0xfc00fc00fc007c00`, or the float32 form `0x7f8000007f800000`. It then reads null+0x10 at `image+0x5592694`.
-   - In both runs that showed it, a Metal assertion came just before: "bytes_per_row >= used_bytes_per_row". It followed the first use of a compute shader refused for "a cross-lane operation between host waves in divergent code".
-   - **Leading guess (not proven):** a refused shader's output buffer keeps its initial empty boxes, and the CPU reads it.
-   - `VICTORY_TRACE_OWNERS=1` names who owns the memory, and `VICTORY_DUMP_REFUSED=<dir>` dumps the refused shaders.
-   - **Ruled out:** linear root views (those shaders go through the page table), pool pages owned twice (fixed by #108; a pool audit finds 0 differences), and GPU command buffers that fail (their signals are now paid on the CPU).
+- [#21](../../../issues/21) Pass trace writes no pictures when the folder is missing
+- [#148](../../../issues/148) Flaky tests in local macOS runs
+- [#208](../../../issues/208) Test for #195's GDS refusal and guarded-write lanes
+- [#282](../../../issues/282) Scripted input for a fixed camera path
+- [#297](../../../issues/297) Differential equivalence fuzzer over split-LDS programs
+- [#411](../../../issues/411) dev does not compile baremetal-gpu's tests (repaired by #518)
+- [#492](../../../issues/492) Traced import stubs clobber XMM0
+- [#513](../../../issues/513) One typed switch registry
+- [#561](../../../issues/561) GPU tests: the remaining inline skip sites
+- [#562](../../../issues/562) Nightly GPU suite on one team Mac against main
+- [#563](../../../issues/563) CI: the macOS checks required under their real names
+- [#524](../../../issues/524) Audio: a switch to keep unattended runs off the speakers
+- [#539](../../../issues/539) Run summary: fatal signals, timing lines and switch docs
+- [#540](../../../issues/540) HDR decode in the target dump
 
-**Start here:** `crates/victory-gpu/src/native/shaders.rs`, `crates/victory-gpu/src/pipeline.rs`, `crates/victory-metal/src/gfx.rs`, and the run-game skill. `tools/macos/run-summary.sh <log>` shows how a run ended. `tools/macos/tester-report.sh` turns a log into a scrubbed attachment and a tester-report body.
+Work: `bench.sh` v0; scripted input for a fixed camera path (#282); pass trace and target dump fixed (#21, #540); three scenes (prologue interior, exterior daylight, character close-up); a reference picture per scene kept outside the repository; running `tools/macos/nightly-gpu.sh` nightly on a named machine (unowned, wanted); a score per scene (proposal: SSIM on the tone-mapped frame plus mean colour error on the character mask).
 
-## 2. Frame rate and memory in the world
+Exit: `bench.sh` on 3 scenes x 3 runs fills `status.md` with fps, seconds to world, refusals, draws without a pipeline, crash or hang, and picture score; the run-to-run spread of each number is recorded; CI compiles all test targets and runs all tests that need no GPU; the nightly GPU suite is green on main three nights in a row; the switch policy check is on.
 
-- In the world, fps falls from about 15 to about 7 over 4 minutes. Something grows every frame; host texture copies are the main suspect (one tester counted 26,000 by frame 4096). Being investigated on `fix/fps-decay`.
-- On a 24 GB Mac (`--console series-s --low-memory`), enabling heap `MTLResidencySet` by default (`>= 24 GiB`), batching residency removals until `use_heap_cb` (`Heap::retired`, cutting synchronous `remove_commit` calls from `2,904–7,221/s` to `0–1/s`), moving stateless/non-table list recording off `TITLE` (`with_list_only`, `RwLock<HEAPS>`, batched `mirror_range`, in-place `set_root_constants_at`, per-submission `remirror_tables` span dedup, and shader-variant caches) sped up boot/menus/loading to **`26.7 fps` overall (`frames 1..1984`, `19.7 fps` at `1920..1984`)**, cut `SetPipelineState` (`0xc8`) from `34,550 ms` to `< 340 ms` and root views/constants (`0x168`/`0x160`/`0x140`/`0x138`) from `22,987 ms` to `< 342 ms`, and avoided the `useResource` watchdog timeout. Once in 3D world frames (`frame 1753–1998+`), gameplay still drops to **`~0.3–2 fps`** (a 240s warm-cache run hit `Hang=2, Other=23, OutOfMemory=1` at `frame~2009` with `16,353 MiB` allocated; a 144s `VICTORY_PROFILE` run reached `frame 1801` with `0` GPU errors).
-- Series X can run out of GPU memory at the world load, even on 24 GB ([#8](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/8), [#79](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/79), [#110](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/110)). A byte budget on host texture copies ([#294](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/294); `VICTORY_METAL_TEXTURE_BUDGET_MB`, off unless set, defaulted to `3072 MiB` under `--low-memory` up to 24 GB) gives up copies nothing uses past a byte limit; whether that frees enough on 16 GB is not measured yet. On a 24 GB M4 Pro the world load stopped with the budget off because copies overlap: 8.5 GB of copies over 1.7 GB of distinct title memory (#301). Series S is the default on Macs with 24 GB or less. The native host now logs Metal's own recommended working set size alongside the title's declared budget at startup, so a tester's log carries the numbers needed to set a real threshold.
-- **Measured bottlenecks remaining to reach 30 fps in world gameplay** (from 24 GB `VICTORY_PROFILE=10`, `VICTORY_TRACE_TITLE_LOCKS=1`, and warm/cold Series S runs):
-  - **Global `TITLE` mutex serialization (`queue::execute_x`, `0x118[#0]`)**: earlier `VICTORY_PROFILE=10` runs spent `85,702.8 ms` holding `TITLE` (`39,002.1 ms` blocked in `0x230`), and the `09:27` profiled run (`O6MKrc`) logged `116,845.7 ms` across `25,450` `0x1c8` calls, `112,546.6 ms` across `6,040` `0x118` (`execute_x`) calls, `48,836.0 ms` in `0x1e8` (`execute_indirect`), and `41,736.4 ms` in `0x230` (`create_placed_srv`). Landed: off-lock cold shader translations & Metal PSO compiles (`glue::with_list_compiled` with `5 ms` inline cap), single `SubmissionSnapshot` per `submit`, `descriptor::record` -> `mirror_recorded` fast path (`ViewSlot` precomputed `placed_key` and `mirror_entry_with` `!t.host.knows(key) && !t.has_pending(key)` skip), `Shown::of_counts` O(1) refcounts (`Shown::waiting_entries`), cached `Tracked` metadata (`Arc<Layout>`, `sharers`, `is_depth`, `dropped_levels`), reusable `Title` scratch buffers and `give_up_covered`/`keep_named` early-outs, `CheckedTables`/`SrvViewCache` and identity `create_texture_view` fast path, `follow_title_pages` dirty-span ring filtering (`MAX_DIRTY_SPANS = 4096`), and batched `resources_named` slice/ref deduplication (`collect_table_view_refs`, `visit_view_refs_with_key`, `views_for_records`, memoized `ListTableSummary`). Live world `execute_x` `avg_hold_us` dropped `20.2%` vs `23OiCd` (`6,564.4 -> 5,237.9 µs` in `yTR38l`, `max_hold = 574.9 ms`, `create_placed_srv` `avg = 28.0 µs` / `max = 26.1 ms`), while `LAST-20s` per-exec timings dropped across `collect` (`-53.3%`, `2,026.9 -> 946.6 µs`), `named` (`-35.5%`, `997.6 -> 643.5 µs`), `apply` (`-29.6%`, `1,619.8 -> 1,140.3 µs`), and `finish` (`-24.7%`, `3,220.7 -> 2,425.6 µs`) alongside a `4.3×` drop in live `heap_allocations` at `frame 1856` (`109,505 -> 25,622` in `uUPiXa`; `26,638` at `419,374` draws on `frame 2048` in `yTR38l`). Remaining: splitting command prep/encoding (`collect`/`finish`/`prep`) and descriptor state off one global lock.
-  - **~40,000/frame plain-store descriptor writes (`#43`)**: `remirror_tables` now merges overlapping descriptor table spans (`take_uncovered_table_spans`), skips empty pending maps before `mirrored.get`, batches lookups via `views_for_records` and `table_summary_of`, borrows `resources` once in `mirror_with_input`, and stores mirrored records in `MirroredSlots` (`Vec` + bitset up to `262,144`, `HashMap` overflow). Last-~20s world `remirror_us` dropped from `9,581.1 µs/exec` (`unf0iP`) to `1,409.5 µs/exec` (`-24.5%` vs parser-matched `23OiCd` `1,866.9 µs/exec`) and `named_us` dropped from `11,126.9 µs/exec` to `643.5 µs/exec` (`yTR38l`). Remaining: patching store sites (`VICTORY_TRACE_DESCRIPTORS=sites`) and AVX masked stores (`crates/victory-loader/src/masked.rs`, #14/#50).
-  - **Runtime `typed_views` buffer-backed texture churn.** Earlier world runs recorded `44,130` to `62,701` typed writes during submission (`324,149` / `151,693` live by frame `2048` in `O6MKrc`). The Metal backend now pools up to `4,096` compatible `TypeTextureBuffer` views per buffer and skips redundant residency updates when `(MTLResource, tex_view)` matches. In-shader typed buffer format decoding remains open.
-  - **CPU texture detiling & 24 GB memory headroom**: `Layout::detile` still runs on CPU, while pre-change world runs reached `15.9–17.0 GiB` Metal allocations (`18,186 MiB` recommended working set) and triggered GPU hangs. Landed: pool-range coalescing + `PoolSlot` pool-slot migration (`pool_ranges`, eliminating `~3.56 GiB` overlap), `release_retired_heap_allocations`, read-only 2D mip-range aliasing (`mip_views` / `mip_starts`), sRGB twin sharing, placed-over-object covering, mip-selective dirty detection/staging (`MipRegions`), `known_only` `--low-memory` prewarm filtering, and `RunGuard` (`75%` working-set cap, `4s` in-flight watchdog, stop on first CB error). On 24 GB `--low-memory --headless`, `metal_mb` stays capped cleanly at `11.1–11.7 GiB` (`11,207–11,726 MiB`) with `0` GPU `OutOfMemory`/hangs/`RunGuard` trips and `0` swap growth. Remaining: GPU compute detiling (`textures.rs`).
-  - **Serial queue & encoder ordering**: when residency sets are enabled, every command buffer waits via `MTLEvent` and every encoder waits via `MTLFence` (`metal-backend.md`) instead of translating `ResourceBarrier` (`0x1a0`).
-  - **Cold Metal PSO compiles and late compute stalls.** Earlier rebuilds triggered `1,216` Metal compiles (`~551s` CPU compile in `QzDmXa`). Shared `metallibs/` and split `compute-<gpu>.metalarchive`, `mesh-<gpu>.metalarchive`, and `pipelines-<gpu>.metalarchive` archives now checkpoint past `MAX_SAVE_DEFER` (`20s`, `MAX_LARGE_SAVE_DEFER = 120s` for `>16 MiB` archives after `IDLE_QUIET = 4s`) off `inner`'s lock with `Archive::epoch` + `COMPILER.try_write()` gating, skip unrasterized/fragmentless render+mesh staging, isolate broken descriptors via `recover_staged`, and skip `>16 MiB`/busy archives at `flush_for_shutdown()` so signal stops finish cleanly in `<0.5s` (`exit 143`) instead of hitting the title's 30s shutdown watchdog. In 240s Series S runs after the `IDLE_QUIET` / `MAX_LARGE_SAVE_DEFER` archive gating, `compute pipeline from the archive` stalls dropped from `33.86s` (`n=8`, `2,542–5,819 ms` max in `23OiCd`) to `0.23s` (`n=9`, `35 ms` max, `0` stalls `> 500 ms` in `uUPiXa`) and `0.00s` (`n=0` in warm `yTR38l`, `31 / 17 / 16` cold compiles `>=20ms` in `25.4s`).
-- Live guarded `--console series-s --low-memory --headless` verification on 30 November and 1 December:
-  - `unf0iP` (240s, warm `compute` + `pipelines` archives) cleared `frame 1920..2240` at **`12.1–27.8 fps`** (`2048..2112` at `27.8 fps`, `2112..2176` at `21.6 fps`) at `metal_mb = 11,207 MiB` with `0` GPU errors (`follow_us` cut `17×` vs `eSHa6Q`), before `flush_all()` timed out past the 30s shutdown watchdog (`exit 134`).
-  - `RIbJeY` (150s) and `23OiCd` (180s, after `resources_named` batching, `MirroredSlots`, `mesh-<gpu>.metalarchive` split, and `flush_for_shutdown()`) both exited cleanly in `<0.3s` (`exit 143`) with `0` GPU errors, `0` swap growth (`1015 -> 959 MiB` in `23OiCd`), `execute_x` `max_hold_us = 396.8–430.0 ms`, `named` `610.0–1,416.9 µs/exec`, `remirror` `1,297.5–1,830.3 µs/exec`, and `follow` `173.4–357.5 µs/exec` in the last-~20s world window (`frame 1600..1792` at `17.8–29.5 fps`, `45,219` passes through `frame 1856+`). See [native host measurements](native-host.md#warm-low-memory-benchmarks-on-30-november).
-  - `uUPiXa` (240s, cold-metallib after shader-cache key bump, warm pre-translated shaders `21,956` translated / `698` refused) reached `last frame 1926` (`1856`: `221,021` recorded / `218,951` encoded / `25,622` `heap_allocations` / `metal_mb = 11,665`, `1920`: `455,164` recorded / `452,306` encoded / `26,264` `heap_allocations` / `metal_mb = 11,765`), `0` GPU errors, swap `311 -> 297 MiB`, `WORLD` (`ec=9,469`, `53,088` passes) `collect = 777.5` / `apply = 1,224.1` / `named = 703.4` / `remirror = 1,369.3` / `finish = 2,341.8 µs/exec`, `LAST-20s` (`ec=808`) `698.7` / `1,312.4` / `507.4`, and persisted `443M + 3.3M + 16M` 3-way archives; followed by warm `yTR38l` (240s), which reached **`last frame 2091`** (`1..2048: 10.6 fps`, `1856..1920: 29.6 fps`, `1984..2048: 1.0 fps` with `419,374` recorded draws and `26,638` `heap_allocations`, `metal_mb = 11,726 MiB`, `footprint_mb = 12,670`), swap `297 -> 289 MiB`, `0` GPU errors, clean shutdown (`~0.46s`, `pipeline archive written: 450 ms`, exit `143`), `WORLD` (`ec=11,430`, `61,083` passes) `avg_hold_us = 5,237.9` / `named = 639.5` / `remirror = 1,333.4` / `collect = 825.6` / `apply = 1,206.9` / `finish = 2,347.9`, and `LAST-20s` (`ec=1,159`, `6,248` passes) `named = 643.5` / `remirror = 1,409.5` / `follow = 357.4` / `collect = 946.6` / `apply = 1,140.3` / `finish = 2,425.6 µs/exec`.
-- Textures the GPU writes and the CPU reads back (the water simulation) are copied back behind `VICTORY_TEXTURE_BACK=1`, off by default ([#46](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/46)). A world run on an M5 Pro names 22 textures at no measurable cost, then crashes before boats can be seen. Needed: a run past that crash.
+## M1. Picture correctness (direct light, geometry, characters)
 
-## 3. Shader translation gaps ([#4](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/4))
+Owner: unowned, wanted.
 
-Refused shaders drop their draws and dispatches. Unique refused shaders in the story load fell from 526 to about 150 on 27 November, and further translation fixes on 29 November brought offline corpus coverage to 3,981 / 4,110 overall (129 refused; 1,715 / 1,780 world-bound shaders, zero regressions). Refusals now name their exact cause. The largest groups left:
-- a descriptor loaded from title memory at an address in a root constant (bindless; needs the host to map the address to a heap index);
-- a lane-mask join of an untracked mask;
-- cross-lane operations and LDS shared between the two host waves of a console wave, inside real per-lane branches (needs if-conversion so both host waves always arrive);
-- a whole-wave section step the simulation does not follow.
+- [#1](../../../issues/1) Prologue interior is black: the light-list compute shaders are refused
+- [#2](../../../issues/2) Cross-lane compute: a wave vote used as a branch is refused
+- [#4](../../../issues/4) Depth twin textures: the lit world still needs the depth-twin switch off
+- [#11](../../../issues/11) Shaders that read descriptor fields as numbers are refused
+- [#12](../../../issues/12) Lane-mask joins and other wave64 lowering refusals
+- [#13](../../../issues/13) Tracker: world draws with no pipeline (children #11, #12, #288)
+- [#22](../../../issues/22) Textures the GPU writes and the title reads on the CPU
+- [#67](../../../issues/67) Fine grain in interiors settles into the TAA history
+- [#230](../../../issues/230) The same objects are textured in one run and black in another
+- [#288](../../../issues/288) Lockstep: barriers in loops with an unproved trip count
+- [#308](../../../issues/308) Refused-shader dispatch drops; character hair does not render
+- [#397](../../../issues/397) Pipelines ignore AlphaToCoverageEnable
+- [#465](../../../issues/465) A texture that inherits a shared copy is filed under the released owner's address
+- [#476](../../../issues/476) The mesh conversion cache key misses the unaligned-typed-buffer switch
+- [#489](../../../issues/489) After a CPU Unmap of a barrier-owned texture, zero levels are not uploaded
+- [#533](../../../issues/533) Exploded character geometry and zeroed mesh data in the world
+- [#534](../../../issues/534) Huge flat polygons with the ray-tracing builder on
+- [#535](../../../issues/535) Stray detached triangles on walls and characters
+- [#536](../../../issues/536) Descriptor entries are mirrored at submission instead of at recording
 
-Fixed on 27 November: compute root constants, sized from the root signature's `Num32BitValues` (#114); `v_pk_fmac_f16` constants; wave64 lane-mask joins; `s_absdiff_i32`; signed BC6H; ExecuteIndirect with a count buffer. A batch on `fix/shader-refusals-2` also covers samplers built from constant bit masks, the thread-group info SGPR, and LDS behind uniform branches; it is being merged.
+Order: run-to-run flakes first (#230, #465, #489), because nothing can be scored against a picture that changes by itself; then the default flips (#4, and rule 5 of "Switches" in CONTRIBUTING.md); then refusals (#1, #2, #11, #12, #288, #476) and the geometry faults (#533, #534, #535, #536); then #308, #67, #397, #22.
 
-Since then: image stores of some channels (#94), whole-wave float products (`WaveActiveProduct`, `v_mul_f32`), Wave32 64-bit pair move/XOR swaps carrying half-masks, restored-mask `v_writelane_b32`/`v_readlane_b32` spill paths, dominated `unneeded_edges` propagation, promoted derived mask-phi joins, arrayed image `GetDimensions` `dword 5`, lowered `EXEC == 0` skips, edge phi-mask seeding, `v_fma_mix*`/`v_cvt_f32_ubyte*` `dead_on_edge` clearing, low-16 `v_and_b32`/`v_bfe_*` reads of first-half interpolation registers, `v_mov_b32` forwarding in `Halves::sites`, mesh primitive-byte budget accounting / `copy_params` preservation under the 32 KiB limit, compressed color exports dropping unwritten `the first half of an interpolation` (`half_export_dword`, clearing `cc3641fb60f9cd09 + 8f558b6de8357ee3`), and loop-enclosed dominated join `same_visit` checks in `unneeded_edges` (clearing all 4 `8efb423390afb806` pairs and reducing live world shader refusals from `49` in `23OiCd` to `44` in `uUPiXa` / `47` across extended `frame 2091` in `yTR38l`).
+Exit: with the default launcher command and no switches, the exterior and character scenes reach the picture threshold in 5 of 5 runs; black skin in 0 of 20 runs; no refused program is reached in the three scenes; draws without a pipeline under 0.1% (proposal; the baseline is in `status.md`). The interior scene is judged on G-buffer targets only until M3.
 
-Translated shaders, pipelines and refusals are cached on disk between runs.
+## M2. Stability
 
-**Start here:** `crates/victory-shader/src/emit/`. Tests use hand-assembled GFX10 code (`gfx_refusal_tests.rs`), so a refusal shape can be fixed without the game.
+Owner: unowned, wanted.
 
-## 4. Running without Rosetta (arm64 recompilation)
+- [#8](../../../issues/8) Metal runs out of GPU memory on 16 GB Macs after the menus
+- [#9](../../../issues/9) World freezes about 2 minutes in: a job thread spins on a lookup for a freed object
+- [#18](../../../issues/18) Metal's compiler service crashes on some world pipelines
+- [#28](../../../issues/28) The title's Building pool fills up at low frame rates
+- [#227](../../../issues/227) Runs crash during the world load: title pointers overwritten with floats
+- [#366](../../../issues/366) Runs crash in the world after 7 to 24 minutes
+- [#466](../../../issues/466) The fast recording path skips the #20 work caps
+- [#477](../../../issues/477) Present drops an open render encoder when the pipeline fails
+- [#478](../../../issues/478) The queue order event signals before the refused-fills blit
+- [#484](../../../issues/484) A submission that never committed pays its fills on the CPU
+- [#486](../../../issues/486) Queue or fence creation failure drops work with no log
+- [#501](../../../issues/501) Depth-state allocation is unwrapped while encoding
+- [#505](../../../issues/505) Mutation through shared references (soundness)
+- [#529](../../../issues/529) GPU hangs and time-outs in the world
+- [#530](../../../issues/530) A stop strands about 20 GB of GPU memory
+- [#531](../../../issues/531) Crash at the intro mission prestream (check against #28 first)
+- [#532](../../../issues/532) A refused submission loses its fence signals
+- [#541](../../../issues/541) Stack-overflow fault ends the run with a silent exit 139
+- [#542](../../../issues/542) AVX and AVX2 are reported on the Rosetta path
+- [#528](../../../issues/528) Code-review findings waiting for a failing test (includes the three memory-safety claims; each gets a failing test or is dropped)
 
-The whole game executable (about 440,000 functions) lifts to C in seconds and compiles to arm64 (about 80 minutes at 6 jobs). A contributor's branch ([#115](https://github.com/LakshanSivakumar/Native-Victory-macOS/pull/115)) boots it to the intro at 30 fps. It is being tested here, and it is 85 commits behind main.
+Exit: 10 of 10 scripted 30-minute world runs on a 16 GB Mac end without a crash, hang, GPU time-out or title breakpoint; after a stop, process memory is gone within 10 s (no stranded 20 GB); the nightly crash rate is in `status.md`.
 
-## 5. Everything after that
+## M3. Ray tracing and interior light
 
-- Reverb: the audio DSP's convolution has a synthetic CPU fallback behind `VICTORY_GUESS_DSP=1` (a fixed decaying-noise tail, not the title's own impulse response); default behaviour is unchanged (silence) until a real run judges whether it sounds right ([#17](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/17)). The hardware's impulse-response layout is still undocumented; `VICTORY_TRACE_DSP=1` logs the title's own `ir` data to help settle it.
-- The Brightness logo draws as half a rectangle ([#16](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/16)): direct and indirect indexed rectangle-list draws now run via `DrawCall::IndexedRects` and the Metal `rect_gather` compute pass (`an_indexed_rectangle_list_draws_both_direct_and_indirect_with_offsets`); live visual confirmation on the Brightness screen and non-identity `SV_VertexID`-only indexed rects without vertex streams remain open.
-- Mesh-shader pipelines: direct and indirect mesh dispatches run on the native host (#353 for the direct ones), under a guessed record layout and a guessed `DispatchMeshX` group count.
-- Sparse title buffer views spanning unmapped gaps now back valid `PagePool` (`memory_entry`) subranges via zero-filled-gap Mach-VM aliases on macOS instead of falling back to null views.
-- Culling, depth, stencil and write mask in guessed pipelines are still partly guessed.
+Owner: unowned, wanted.
 
-## Solved recently
+- [#54](../../../issues/54) Interiors get no indirect light: the structure builder is off and the irradiance cache stays empty
+- [#329](../../../issues/329) The house scene can still turn white with the builder enabled
+- [#496](../../../issues/496) Check the compacted-size read-back for overflows into title memory
 
-- **26–27 November:**
-  - The Metal GPU timeout at about 53 s ([#2](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/2)): waits stay on the CPU until the GPU work is observed done.
-  - Failed command buffers now still signal their fences ([#80](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/80)).
-  - The black window on M1/M2 ([#26](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/26), #91).
-  - The boot movie's green frames and stutter.
-  - Pool pages owned twice after `VirtualFree` (#108); physical page numbers reused (#124); decommit keeps page views (#126).
-- **Earlier:**
-  - Black content draws.
-  - The present pass.
-  - Boxed glyphs (#6).
-  - The "press A" start screen, now with keyboard and controller input.
-  - The story-load deadlock.
+Exit: the structure builder is on by default; the irradiance cache is non-empty (a counter in the run summary); the interior scene reaches the picture threshold in 5 of 5 runs; the house scene (the first bench scene; whether it serves as one of the three M0 scenes is decided in M0) never turns white in 20 runs; the compacted-size read-back is covered by a guard-page test; the fps cost of the builder is in `status.md`.
 
-## Good first contributions
+## M4. Performance
 
-- Run the game on your Mac and file a tester report; different chips and RAM sizes help, especially runs that reach the prologue.
-- Pick a refused shader shape from section 3. It's self-contained and testable without the game.
-- Turn a finding in native-host.md into a unit test.
-- Improve `tools/macos/native-setup.sh` and `run-native.sh` for setups we haven't seen.
+Owner: unowned, wanted.
+
+- [#19](../../../issues/19) The world takes minutes to appear, and every translator change makes the next run cold
+- [#23](../../../issues/23) Tracker: measure where a frame goes, then speed it up
+- [#128](../../../issues/128) Texture sync under the host lock
+- [#202](../../../issues/202) Command recording stalls under the lock
+- [#280](../../../issues/280) Descriptor heap entries as 8-byte gpuResourceIDs
+- [#283](../../../issues/283) MetalFX for the output
+- [#487](../../../issues/487) `one_rect_indices` allocates the title's whole index buffer before it checks the count
+- [#500](../../../issues/500) Zero-copy textures for linear single-mip textures
+- [#537](../../../issues/537) About 40k plain-store descriptor writes a frame
+
+Candidate levers, closed into #23 until the frame budget shows their phase in the top five: #493, #494, #498, #502.
+
+Order: a per-phase frame budget from the harness first; then the largest phase each week; #283 (MetalFX) last, since it hides cost instead of removing it.
+
+Exit (proposal): world scene median 15 fps at native output without an upscaler and 30 fps with one, on the baseline Mac; cold start to world under 90 s, warm under 30 s; no M1 to M3 exit number regresses.
+
+## M5. arm64 without Rosetta
+
+Owner: unowned, wanted.
+
+- [#196](../../../issues/196) Tracker: arm64 (no Rosetta), stability and memory
+- [#543](../../../issues/543) arm64 recompiled path: open risks
+
+No other issue yet; issues open when the harness runs on it.
+
+Exit: on the recompiled path the harness matches the Rosetta path on picture score, passes the M2 exit, and fps is equal or better; then it becomes the default.
+
+This work is in loader, recomp and rt, away from the GPU hot files, so one person can carry it beside M1 without conflicts.
+
+## Not on the critical path
+
+- [#26](../../../issues/26) Audio: reverb and convolution effects are silent
+- [#314](../../../issues/314) macOS: give the running app a recognizable Dock icon (PR #448)

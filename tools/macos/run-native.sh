@@ -1,20 +1,23 @@
 #!/bin/bash
-# Runs Rustory VI and saves a log for the run.
-# Usage: tools/macos/run-native.sh [--headless] [--low-memory] [--seconds N] [--console series-x|series-s] <game folder or .exe>
+# Runs Rustory VI and saves a log you can attach to a tester report.
+# Usage: tools/macos/run-native.sh [--headless] [--low-memory] [--seconds N] [--console series-x|series-s] [--lifted DIR] [game folder or .exe]
+#        tools/macos/run-native.sh --settings
 #   --headless            no window; frames go to an offscreen layer
-#   --low-memory          defer texture uploads until needed (defaults VICTORY_METAL_TEXTURE_BUDGET_MB=3072 on <=24 GB, else 6144)
+#   --low-memory          cap host texture copies (BAREMETAL_METAL_TEXTURE_BUDGET_MB=3072 on <=24 GB, else 6144) and evict cold heap textures
 #   --seconds N, --seconds=N stop the run after N decimal seconds (default: run until you close it)
-#   --console MODEL       console model reported to the game (default: series-s on <=24 GB Macs, else series-x)
-# Extra VICTORY_* variables in your environment are passed through
+#   --console MODEL       override the saved console (Automatic: series-s on <=24 GB Macs, else series-x)
+#   --lifted DIR          run the arm64 build (no Rosetta) on the recompiled title in DIR (docs/recompiler.md)
+#   --self-test           check the swap guard arithmetic without starting the game
+# Extra BAREMETAL_* variables in your environment are passed through
 # (see docs/native-host.md, "Bring-up diagnostics").
-# VICTORY_SWAP_LIMIT_MB=N stops the run (and says so in the log) when system
-# swap passes N MiB: a safety guard, not a successful test result.
-# VICTORY_SWAP_GROWTH_MB=N (default 4096, 0 off) stops it when system swap has
-# grown by more than N MiB since the run started.
-# VICTORY_MSC_DYLIB=path names Apple's Metal Shader Converter (3.0 or newer, with an
-# x86_64 slice); without it a copy is looked for on this Mac.
-# --self-test checks the guard arithmetic without starting the game.
+# BAREMETAL_SWAP_LIMIT_MB=N / BAREMETAL_SWAP_GROWTH_MB=N (default 4096, 0 off) stop the run if system swap rises past limit.
+# BAREMETAL_MSC_DYLIB=path (or VICTORY_MSC_DYLIB) names Apple's Metal Shader Converter; auto-discovered if unset.
 set -uo pipefail
+
+if [[ "${1:-}" == --settings ]]; then
+  [[ $# -eq 1 ]] || { echo "--settings takes no game path or launch options" >&2; exit 2; }
+  exec /bin/bash "$(dirname "$0")/launcher-settings.sh"
+fi
 
 # True when system swap grew from START to CURRENT by more than LIMIT MiB.
 swap_growth_exceeded() {
@@ -31,9 +34,12 @@ self_test() {
   echo "swap guard arithmetic: ok"
 }
 
+initial_directory="$PWD"
+launch_args=("$@")
 headless=()
 seconds=0
 console=""
+lifted=""
 low_memory=0
 self_test_only=0
 while [[ $# -gt 0 ]]; do
@@ -50,6 +56,9 @@ while [[ $# -gt 0 ]]; do
       console="$2"; shift 2 ;;
     --console=) echo "--console requires a model" >&2; exit 2 ;;
     --console=*) console="${1#--console=}"; shift ;;
+    --lifted)
+      [[ -d "${2:-}" ]] || { echo "--lifted requires the folder of the recompiled title" >&2; exit 2; }
+      lifted="$(cd "$2" && pwd)"; shift 2 ;;
     -h|--help) sed -n 2,16p "$0"; exit 0 ;;
     *) break ;;
   esac
@@ -62,11 +71,16 @@ fi
 decimal_seconds=$((10#$seconds))
 # Bash silently wraps overflowing integers, which could disable or shorten the timer.
 [[ "$seconds" =~ ^0*$decimal_seconds$ ]] || { echo "--seconds exceeds the timer range" >&2; exit 2; }
-[[ $# -eq 1 ]] || { sed -n 2,16p "$0"; exit 2; }
+[[ $# -le 1 ]] || { sed -n 2,16p "$0"; exit 2; }
+script_dir=$(cd "$(dirname "$0")" && pwd) || exit 2
+source "$script_dir/native-binary.sh"
+settings_dir=$(launcher_settings_dir)
 
-ram_gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
-
-target="$1"
+target="${1:-}"
+if [[ $# -eq 0 ]]; then
+  [[ ! -f "$settings_dir/GamePath" ]] || target=$(cat "$settings_dir/GamePath")
+  [[ -n "$target" ]] || { echo "Choose a game folder with --settings or pass a game path." >&2; exit 2; }
+fi
 if [[ -d "$target" ]]; then
   exe=$(find "$target" -maxdepth 1 -iname 'game_*master.exe' | head -1)
   [[ -n "$exe" ]] || { echo "No game_*master.exe found in $target"; exit 2; }
@@ -76,87 +90,93 @@ fi
 [[ -f "$exe" ]] || { echo "Not a file: $exe"; exit 2; }
 # Absolute before moving to the repo root, so a relative game path still works.
 exe="$(cd "$(dirname "$exe")" && pwd)/$(basename "$exe")"
-cd "$(dirname "$0")/../.."
+if [[ -d "$target" ]]; then
+  target=$(cd "$target" && pwd) || exit 2
+else
+  target="$exe"
+fi
+cd "$script_dir/../.." || exit 2
 
-source tools/macos/native-binary.sh
-if (( low_memory )); then
-  export VICTORY_LAZY_TEXTURES=1
-  if [[ -z "${VICTORY_METAL_TEXTURE_BUDGET_MB:-}" ]]; then
-    export VICTORY_METAL_TEXTURE_BUDGET_MB=$(default_texture_budget "$ram_gb")
-  fi
+ram_gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+if [[ -z "$console" && -f "$settings_dir/Console" ]]; then
+  saved_console=$(cat "$settings_dir/Console")
+  case "$saved_console" in series-s|series-x) console="$saved_console" ;; esac
 fi
 [[ -n "$console" ]] || console=$(default_console "$ram_gb")
 bin=$(native_binary) || exit 2
-[[ -x "$bin" ]] || { echo "victory is not executable at $bin: run tools/macos/native-setup.sh first"; exit 2; }
-
-# A run that is still alive, or hung, keeps its wired GPU memory, and a second run on top of it
-# pushes the Mac into swap (a hung game froze an M1 Max with 32 GB in VIctory-macOS PR 500).
-# VICTORY_ALLOW_PARALLEL=1 starts one anyway.
-if [[ -z "${VICTORY_ALLOW_PARALLEL:-}" ]]; then
-  alive=$(pgrep -f "$bin run --execute" | tr '\n' ' ')
-  if [[ -n "${alive// /}" ]]; then
-    echo "Another victory run is alive (pid ${alive% }). It still holds its GPU memory: stop it first, or set VICTORY_ALLOW_PARALLEL=1." >&2
-    exit 4
+msc_arch="x86_64"
+if [[ -n "$lifted" ]]; then
+  # The native arm64 build: cargo build --release -p baremetal
+  bin="${bin%/x86_64-apple-darwin/release/baremetal}/release/baremetal"
+  export BAREMETAL_LIFT_DIR="$lifted"
+  msc_arch="$(uname -m)"
+fi
+[[ -x "$bin" ]] || { echo "baremetal is not executable at $bin: run tools/macos/native-setup.sh first"; exit 2; }
+if (( low_memory )); then
+  export BAREMETAL_COLD_HEAP_EVICT="${BAREMETAL_COLD_HEAP_EVICT:-1}"
+  if [[ -z "${BAREMETAL_METAL_TEXTURE_BUDGET_MB:-}" ]]; then
+    export BAREMETAL_METAL_TEXTURE_BUDGET_MB=$(default_texture_budget "$ram_gb")
   fi
 fi
 
-# The title's shaders are converted with Apple's Metal Shader Converter, loaded when the first one is
-# needed. The host needs version 3.0 or newer (it exports IRCompilerSetFunctionConstantResourceSpace;
-# older ones leave every texture shader reading nothing, upstream #295) and loads it as x86_64, like
-# the game. Copies of the toolkit's D3DMetal.framework qualify (they are x86_64 only); the Parallels
-# one is older. Without a usable one a run starts and then drops every shader, so look first.
+# Verify Apple's Metal Shader Converter (>= 3.0) with a matching slice; auto-discover if unset.
 msc_usable() {
   [[ -f "$1" ]] \
     && nm -gU "$1" 2>/dev/null | grep -q IRCompilerSetFunctionConstantResourceSpace \
-    && lipo -archs "$1" 2>/dev/null | grep -qw x86_64
+    && lipo -archs "$1" 2>/dev/null | grep -qw "$msc_arch"
 }
-msc="${VICTORY_MSC_DYLIB:-/usr/local/lib/libmetalirconverter.dylib}"
+msc="${BAREMETAL_MSC_DYLIB:-${VICTORY_MSC_DYLIB:-/usr/local/lib/libmetalirconverter.dylib}}"
 if ! msc_usable "$msc"; then
-  if [[ -z "${VICTORY_MSC_DYLIB:-}" ]]; then
-    # Not named: take the first copy on this Mac that qualifies.
+  if [[ -z "${BAREMETAL_MSC_DYLIB:-${VICTORY_MSC_DYLIB:-}}" ]]; then
     while IFS= read -r candidate; do
       if msc_usable "$candidate"; then msc="$candidate"; break; fi
-    done < <(find /Applications "$HOME/Library/Application Support" "$HOME/leonida-local" -maxdepth 9 -name libmetalirconverter.dylib 2>/dev/null)
+    done < <(find "$HOME/leonida-local" "/Library/Application Support" "$HOME/Library/Application Support" /Applications -maxdepth 9 -name libmetalirconverter.dylib 2>/dev/null)
   fi
   if msc_usable "$msc"; then
-    export VICTORY_MSC_DYLIB="$msc"
+    export BAREMETAL_MSC_DYLIB="$msc"
     echo "Shader converter: $msc"
   else
-    echo "No usable Metal Shader Converter (3.0 or newer, with an x86_64 slice) was found${VICTORY_MSC_DYLIB:+ at $VICTORY_MSC_DYLIB}." >&2
-    echo "Install Apple's from https://developer.apple.com/metal/shader-converter/, or set VICTORY_MSC_DYLIB to a copy that has it (the one in a recent D3DMetal.framework, for example)." >&2
+    echo "No usable Metal Shader Converter (3.0 or newer, with a $msc_arch slice) was found${BAREMETAL_MSC_DYLIB:+ at $BAREMETAL_MSC_DYLIB}." >&2
+    echo "Install Apple's from https://developer.apple.com/metal/shader-converter/, or set BAREMETAL_MSC_DYLIB / VICTORY_MSC_DYLIB." >&2
     exit 5
   fi
+elif [[ -n "${VICTORY_MSC_DYLIB:-}" && -z "${BAREMETAL_MSC_DYLIB:-}" ]]; then
+  export BAREMETAL_MSC_DYLIB="$msc"
 fi
 
-# Advice only, nothing is stopped: how much memory the Mac can make free right now, and which apps
-# hold the most. The game locks about 7 GB of memory for the GPU on top of its own 3 GB; when little
-# is free the Mac has to squeeze other apps and the game's own pages to make room, which shows as
-# freezes in the first minute (27 November: 0.12 GB free, a 1.6 s stall).
-memory_advice() {
-  local need_gb=12 have_gb
-  [[ "$console" == "series-x" ]] && need_gb=20
-  have_gb=$(vm_stat | awk '/page size of/ {p=$8} /^Pages free/ {f=$3} /^Pages inactive/ {i=$3} /^Pages speculative/ {s=$3} END {printf "%.1f", (f+i+s)*p/1073741824}')
-  if awk -v have="$have_gb" -v need="$need_gb" 'BEGIN {exit !(have < need)}'; then
-    echo "Memory: about ${have_gb} GB can be made free right now; the game likes ${need_gb} GB. Close some apps first if it stutters. The biggest:"
-    ps -axo rss=,command= | awk '
-      { if (match($0, /[^\/]+\.app/)) sum[substr($0, RSTART, RLENGTH - 4)] += $1 }
-      END { for (n in sum) printf "%d\t%s\n", sum[n], n }' | sort -rn | head -6 |
-      awk -F'\t' '{ printf "  %5.1f GB  %s\n", $1 / 1048576, $2 }'
-  fi
-}
-memory_advice
+app_bin=$(stage_native_bundle "$bin") || { echo "Failed to stage Game Mode bundle for $bin" >&2; exit 1; }
 
 mkdir -p runs || exit 1
 run_dir=$(mktemp -d "runs/$(date +%Y%m%d-%H%M%S)-XXXXXX") || exit 1
-log="$run_dir/victory.log"
+log="$run_dir/baremetal.log"
+# Persist an explicit valid launch path. Reading the saved path never rewrites it.
+if [[ $# -eq 1 ]]; then
+  remember_game_path "$target" || echo "Could not remember the game path." >&2
+fi
 {
   echo "# $(sw_vers -productName) $(sw_vers -productVersion), $(sysctl -n machdep.cpu.brand_string), ${ram_gb} GB, console=${console}"
   echo "# commit $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  [[ -z "$lifted" ]] || echo "# arm64, recompiled title in $lifted"
 } > "$log"
 
-export VICTORY_GUESS_GRAPHICS="${VICTORY_GUESS_GRAPHICS:-1}"
-# Press Enter (the pad's A) every 2 s from 4 s to 80 s unless VICTORY_KEYS is set.
-export VICTORY_KEYS="${VICTORY_KEYS:-$(seq 4 2 80 | sed 's/$/:Enter/' | paste -sd, -)}"
+# Native loads can outlast the console watchdog; an explicit 0 keeps it enabled.
+export BAREMETAL_NO_HANG_WATCHDOG="${BAREMETAL_NO_HANG_WATCHDOG:-1}"
+export BAREMETAL_GUESS_GRAPHICS="${BAREMETAL_GUESS_GRAPHICS:-1}"
+# Press Enter (the pad's A) every 2 s from 4 s to 80 s unless BAREMETAL_KEYS is set.
+if [[ -z "${BAREMETAL_KEYS+x}" ]]; then
+  export BAREMETAL_KEYS="$(seq 4 2 80 | sed 's/$/:Enter/' | paste -sd, -)"
+fi
+export BAREMETAL_SETTINGS_SCRIPT="$PWD/tools/macos/launcher-settings.sh"
+export BAREMETAL_SETTINGS_BINARY="$bin"
+export BAREMETAL_SETTINGS_ICON_PATH="$settings_dir/AppIcon.icns"
+export BAREMETAL_SETTINGS_HUD_PATH="$settings_dir/StatsHUD"
+export BAREMETAL_SETTINGS_WINDOW_FRAME_PATH="$settings_dir/RememberWindowFrame"
+export BAREMETAL_SETTINGS_RESTART_PATH="$PWD/$run_dir/restart-requested"
+export BAREMETAL_SETTINGS_WINDOW_MODE=windowed
+if [[ -z "${headless[0]:-}" && -f "$settings_dir/WindowMode" &&
+      $(cat "$settings_dir/WindowMode") == fullscreen ]]; then
+  export BAREMETAL_SETTINGS_WINDOW_MODE=fullscreen
+fi
 
 swap_used_mb() {
   local used
@@ -170,18 +190,18 @@ swap_used_mb() {
   fi
 }
 
-growth_limit="${VICTORY_SWAP_GROWTH_MB:-4096}"
+growth_limit="${BAREMETAL_SWAP_GROWTH_MB:-4096}"
 if [[ ! "$growth_limit" =~ ^[0-9]+$ ]]; then
-  echo "VICTORY_SWAP_GROWTH_MB must be a whole number of MiB (0 turns it off)" >&2
+  echo "BAREMETAL_SWAP_GROWTH_MB must be a whole number of MiB (0 turns it off)" >&2
   exit 2
 fi
 swap_start=$(swap_used_mb)
 echo "# system swap at start: ${swap_start} MiB, growth limit ${growth_limit} MiB" >> "$log"
 
-if [[ -n "${VICTORY_SWAP_LIMIT_MB:-}" ]]; then
+if [[ -n "${BAREMETAL_SWAP_LIMIT_MB:-}" ]]; then
   used=$(swap_used_mb)
-  if (( used + 512 >= VICTORY_SWAP_LIMIT_MB )); then
-    echo "swap guard: refusing to start: system swap ${used} MiB leaves less than 512 MiB below ${VICTORY_SWAP_LIMIT_MB} MiB" | tee -a "$log"
+  if (( used + 512 >= BAREMETAL_SWAP_LIMIT_MB )); then
+    echo "swap guard: refusing to start: system swap ${used} MiB leaves less than 512 MiB below ${BAREMETAL_SWAP_LIMIT_MB} MiB" | tee -a "$log"
     exit 3
   fi
 fi
@@ -189,7 +209,7 @@ fi
 echo "Rustory VI is running $exe (console=$console)"
 echo "Log: $log"
 
-"$bin" run --execute --console "$console" ${headless[@]+"${headless[@]}"} --unimplemented zero "$exe" >> "$log" 2>&1 &
+"$app_bin" run --execute --console "$console" ${headless[@]+"${headless[@]}"} --unimplemented zero "$exe" >> "$log" 2>&1 &
 pid=$!
 timer=""
 if (( decimal_seconds > 0 )); then
@@ -198,18 +218,14 @@ if (( decimal_seconds > 0 )); then
   timer=$!
 fi
 guard=""
-if [[ -n "${VICTORY_SWAP_LIMIT_MB:-}" ]] || (( growth_limit > 0 )); then
-  # Safety: stop this run (never report it as a success) before system swap makes the whole Mac
-  # unresponsive: past an absolute limit if one is set, and past a growth since the start
-  # (4096 MiB unless VICTORY_SWAP_GROWTH_MB says otherwise). The pre-flight check above refuses to
-  # start without headroom; the poll bounds overshoot after it trips.
+if [[ -n "${BAREMETAL_SWAP_LIMIT_MB:-}" ]] || (( growth_limit > 0 )); then
   (
     while kill -0 "$pid" 2>/dev/null; do
       used=$(swap_used_mb)
-      if [[ -n "${VICTORY_SWAP_LIMIT_MB:-}" ]] && (( used > VICTORY_SWAP_LIMIT_MB )); then
-        echo "swap guard: system swap ${used} MiB > ${VICTORY_SWAP_LIMIT_MB} MiB; stopping the run" >> "$log"
+      if [[ -n "${BAREMETAL_SWAP_LIMIT_MB:-}" ]] && (( used > BAREMETAL_SWAP_LIMIT_MB )); then
+        echo "swap guard: system swap ${used} MiB > ${BAREMETAL_SWAP_LIMIT_MB} MiB; stopping the run" >> "$log"
         kill -TERM "$pid" 2>/dev/null
-        sleep 0.5
+        /bin/sleep 0.5
         kill -KILL "$pid" 2>/dev/null
         break
       fi
@@ -217,11 +233,11 @@ if [[ -n "${VICTORY_SWAP_LIMIT_MB:-}" ]] || (( growth_limit > 0 )); then
         grown=$(( used - swap_start ))
         echo "swap growth guard: system swap grew ${grown} MiB (${swap_start} -> ${used}) > ${growth_limit} MiB; stopping the run" >> "$log"
         kill -TERM "$pid" 2>/dev/null
-        sleep 0.5
+        /bin/sleep 0.5
         kill -KILL "$pid" 2>/dev/null
         break
       fi
-      sleep 0.25
+      /bin/sleep 0.25
     done
   ) &
   guard=$!
@@ -241,6 +257,10 @@ rc=$?
 echo "# exit code $rc" >> "$log"
 stop_timer
 stop_guard
+if [[ "$rc" == 0 && -f "$BAREMETAL_SETTINGS_RESTART_PATH" ]]; then
+  cd "$initial_directory" || exit 1
+  exec /bin/bash "$script_dir/run-native.sh" ${launch_args[@]+"${launch_args[@]}"}
+fi
 
 echo
 echo "Exit code $rc. Last lines of the log:"

@@ -1,11 +1,7 @@
 # Code of conduct
 
-This is a friendly place to work on a hard problem. In short:
+This project follows the [Contributor Covenant, version 2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct/).
 
-- Be patient with newcomers and assume good faith.
-- Keep the discussion about the code.
-- Respect anonymity. Don't try to find out who someone is behind their handle, and never post anyone's personal details.
-- No harassment of any kind.
-- No game files, and no links to them. See [CONTRIBUTING](CONTRIBUTING.md).
-
-Maintainers may edit or remove comments and block people who don't follow this. To report a problem, message a maintainer on [Discord](https://discord.gg/E65kyCNgSS).
+Report unacceptable behaviour privately to the maintainers through a
+[private security advisory](https://github.com/BareMetalVI/BareMetalVI/security/advisories/new)
+marked "Code of conduct", or by direct message to a maintainer. Reports are kept confidential.
