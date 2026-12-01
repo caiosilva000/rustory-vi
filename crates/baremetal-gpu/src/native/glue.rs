@@ -1082,12 +1082,15 @@ fn submit_now(queue: This, lists: &Lists) {
                     t.gpu_written(key);
                 }
             }
-            if t.names_wanted() {
-                let segs = segments(t);
-                named = t.keep_named(segs.iter().map(|(l, _)| l));
-                t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
-            } else {
-                super::list_local::keep_heap_draw_sources_for_lists(t, lists);
+            {
+                let _named = Timer::new(Metric::SyncNamed);
+                if t.names_wanted() {
+                    let segs = segments(t);
+                    named = t.keep_named(segs.iter().map(|(l, _)| l));
+                    t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
+                } else {
+                    super::list_local::keep_heap_draw_sources_for_lists(t, lists);
+                }
             }
             if let Some(w) = worker {
                 let mut jobs = Vec::new();
